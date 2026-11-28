@@ -1,5 +1,6 @@
 import { chromium, type Browser, type ConnectOverCDPTransport } from 'playwright-core';
 
+import { createPopupFence } from './actions/popup-fence.js';
 import { cdpNetworkLogs, createCdpNetworkLog } from './cdp-network-log.js';
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
@@ -33,28 +34,39 @@ export async function connectOverPinnedCdp(
   let closeReason: string | undefined;
   let closeNotified = false;
   let nextInternalId = -10_000;
-  const pendingResumes = new Map<number, string>();
+  const internalReplies = new Map<number, (message: Record<string, unknown>) => void>();
   const attachedPageTargets = new Map<string, string>();
   const pendingSessionCommands = new Map<number, { sessionId: string; sentAt: number }>();
+  const heldResumes = new Map<string, Promise<void>>();
   let initializing = true;
+  const rejectInternalReplies = (): void => {
+    const replies = [...internalReplies.values()];
+    internalReplies.clear();
+    for (const reply of replies) reply({ error: { message: 'CDP transport closed' } });
+  };
   const close = (reason = 'CDP socket closed'): void => {
     if (closeReason !== undefined) return;
     closeReason = reason;
     pending.length = 0;
-    pendingResumes.clear();
+    heldResumes.clear();
+    rejectInternalReplies();
+    popupFence.close();
     networkLog.clear();
     closeCdpSocket(socket);
   };
   const notifyClose = (reason: string): void => {
     setImmediate(() => {
       closeReason ??= reason;
+      heldResumes.clear();
+      rejectInternalReplies();
+      popupFence.close();
       networkLog.clear();
       if (closeNotified || !onClose) return;
       closeNotified = true;
       onClose(closeReason);
     });
   };
-  const scheduleMessage = (message: object): void => {
+  const scheduleMessage = (message: object, afterDispatch?: () => void): void => {
     setImmediate(() => {
       if (closeReason !== undefined) return;
       if (!onMessage) {
@@ -69,23 +81,60 @@ export async function connectOverPinnedCdp(
       } catch (error) {
         close(error instanceof Error ? error.message : String(error));
       }
+      afterDispatch?.();
     });
+  };
+  const deliver = (message: Record<string, unknown>): void => {
+    networkLog.receive(message);
+    const detachedTarget =
+      message.method === 'Target.detachedFromTarget' && typeof message.sessionId !== 'string'
+        ? record(message.params)?.targetId
+        : undefined;
+    scheduleMessage(
+      message,
+      typeof detachedTarget === 'string'
+        ? () => {
+            popupFence.delivered(detachedTarget);
+          }
+        : undefined,
+    );
+  };
+  const forward = (message: object): void => {
+    const command = record(message);
+    const id = command?.id;
+    const sessionId = command?.sessionId;
+    if (initializing && typeof id === 'number' && id > 0 && typeof sessionId === 'string' && sessionId !== '')
+      pendingSessionCommands.set(id, { sessionId, sentAt: Date.now() });
+    try {
+      socket.send(JSON.stringify(message));
+    } catch (error) {
+      if (typeof id === 'number') pendingSessionCommands.delete(id);
+      close();
+      throw error;
+    }
   };
   const transport: ConnectOverCDPTransport = {
     send(message) {
       if (closeReason !== undefined) throw new Error('CDP transport closed');
       const command = record(message);
-      const id = command?.id;
-      const sessionId = command?.sessionId;
-      if (initializing && typeof id === 'number' && id > 0 && typeof sessionId === 'string' && sessionId !== '')
-        pendingSessionCommands.set(id, { sessionId, sentAt: Date.now() });
-      try {
-        socket.send(JSON.stringify(message));
-      } catch (error) {
-        if (typeof id === 'number') pendingSessionCommands.delete(id);
-        close();
-        throw error;
+      const hold =
+        command?.method === 'Runtime.runIfWaitingForDebugger' && typeof command.sessionId === 'string'
+          ? heldResumes.get(command.sessionId)
+          : undefined;
+      if (!hold) {
+        forward(message);
+        return;
       }
+      void hold.then(() => {
+        if (closeReason !== undefined) return;
+        try {
+          forward(message);
+        } catch (error) {
+          console.warn(
+            `[browserclaw] could not release a tab the page opened: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      });
     },
     close,
     get onmessage() {
@@ -103,11 +152,34 @@ export async function connectOverPinnedCdp(
       if (handler && closeReason !== undefined) notifyClose(closeReason);
     },
   };
-  const sendInternal = (method: string, sessionId: string, params?: object): number => {
+  const sendInternal = (
+    method: string,
+    params?: object,
+    sessionId?: string,
+    onReply?: (message: Record<string, unknown>) => void,
+  ): void => {
     const id = nextInternalId--;
-    socket.send(JSON.stringify({ id, method, sessionId, params }));
-    return id;
+    socket.send(JSON.stringify({ id, method, ...(sessionId !== undefined ? { sessionId } : {}), params }));
+    if (onReply) internalReplies.set(id, onReply);
   };
+  const popupFence = createPopupFence({
+    send: (method, params, sessionId) =>
+      new Promise((resolve, reject) => {
+        if (closeReason !== undefined) {
+          reject(new Error('CDP transport closed'));
+          return;
+        }
+        try {
+          sendInternal(method, params, sessionId, (reply) => {
+            const error = record(reply.error);
+            if (error) reject(new Error(`${method}: ${typeof error.message === 'string' ? error.message : 'failed'}`));
+            else resolve(record(reply.result) ?? {});
+          });
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      }),
+  });
   socket.on('message', (raw) => {
     if (closeReason !== undefined) return;
     try {
@@ -117,13 +189,9 @@ export async function connectOverPinnedCdp(
         return;
       }
       if (typeof message.id === 'number' && message.id <= -10_000) {
-        const sessionId = pendingResumes.get(message.id);
-        if (sessionId !== undefined) {
-          pendingResumes.delete(message.id);
-          socket.send(
-            JSON.stringify({ id: nextInternalId--, method: 'Target.detachFromTarget', params: { sessionId } }),
-          );
-        }
+        const reply = internalReplies.get(message.id);
+        internalReplies.delete(message.id);
+        reply?.(message);
         return;
       }
       if (typeof message.id === 'number') pendingSessionCommands.delete(message.id);
@@ -147,10 +215,9 @@ export async function connectOverPinnedCdp(
             if (command.sessionId === detached) pendingSessionCommands.delete(id);
         }
       }
-      if (
-        message.method === 'Target.attachedToTarget' &&
-        (typeof message.sessionId !== 'string' || message.sessionId === '')
-      ) {
+      if (popupFence.receive(message)) return;
+      const root = typeof message.sessionId !== 'string' || message.sessionId === '';
+      if (message.method === 'Target.attachedToTarget' && root) {
         const params = record(message.params);
         const target = record(params?.targetInfo);
         const sessionId = params?.sessionId;
@@ -159,13 +226,26 @@ export async function connectOverPinnedCdp(
           (typeof target?.browserContextId !== 'string' || target.browserContextId === '')
         ) {
           if (typeof sessionId === 'string' && sessionId !== '') {
-            pendingResumes.set(sendInternal('Runtime.runIfWaitingForDebugger', sessionId), sessionId);
+            sendInternal('Runtime.runIfWaitingForDebugger', undefined, sessionId, () => {
+              sendInternal('Target.detachFromTarget', { sessionId });
+            });
           }
           return;
         }
       }
-      networkLog.receive(message);
-      scheduleMessage(message);
+      if (message.method === 'Target.attachedToTarget' && root) {
+        const params = record(message.params);
+        const sessionId = params?.sessionId;
+        const hold =
+          params && typeof sessionId === 'string' && sessionId !== '' ? popupFence.attach(params) : undefined;
+        if (hold && typeof sessionId === 'string') {
+          heldResumes.set(sessionId, hold);
+          void hold.then(() => {
+            if (heldResumes.get(sessionId) === hold) heldResumes.delete(sessionId);
+          });
+        }
+      }
+      deliver(message);
     } catch {
       close();
     }
@@ -179,6 +259,7 @@ export async function connectOverPinnedCdp(
   try {
     const browser = await chromium.connectOverCDP(transport, { timeout: Math.max(1, deadline - Date.now()) });
     cdpNetworkLogs.set(browser, networkLog);
+    popupFence.bind(browser);
     initializing = false;
     attachedPageTargets.clear();
     pendingSessionCommands.clear();

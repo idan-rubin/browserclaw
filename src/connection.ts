@@ -26,7 +26,7 @@ import {
   setDialogHandlerOnPage,
   type ObserveOptions,
 } from './page-utils.js';
-import { clearRoleRefsForCdpUrl, normalizeCdpUrl } from './ref-resolver.js';
+import { normalizeCdpUrl } from './ref-resolver.js';
 import {
   BrowserCdpEndpointBlockedError,
   InvalidBrowserNavigationUrlError,
@@ -60,22 +60,23 @@ export {
 } from './page-utils.js';
 
 export {
-  rememberRoleRefsForTarget,
-  storeRoleRefsForTarget,
-  clearRoleRefsForCdpUrl,
+  refRegistryFor,
   parseRoleRef,
   requireRef,
   requireRefOrSelector,
   resolveInteractionTimeoutMs,
-  createActionDeadline,
   resolveBoundedDelayMs,
-  refLocator,
+  resolveRefLocator,
+  createActionDeadline,
+  interactionDeadline,
+  raceDeadline,
 } from './ref-resolver.js';
 export type { ActionDeadline } from './ref-resolver.js';
 
 // ── Errors ──
 
 export {
+  AmbiguousTargetError,
   BrowserTabNotFoundError,
   StaleRefError,
   SnapshotHydrationError,
@@ -97,21 +98,31 @@ export {
  */
 export type PageWithAI = Page & {
   _snapshotForAI?: (opts: { timeout: number }) => Promise<{ full?: string }>;
-  ariaSnapshot?: (opts: { timeout?: number; mode?: string }) => Promise<string>;
+  ariaSnapshot?: (opts: { timeout?: number; mode?: string; boxes?: boolean; signal?: AbortSignal }) => Promise<string>;
 };
 
 /**
  * Take an AI-mode snapshot using whichever API the installed playwright-core exposes.
- * Returns the raw snapshot text (the `e1`/`e2` ref-style aria tree).
+ * Returns the raw snapshot text (the `e1`/`e2` ref-style aria tree). `boxes` adds
+ * `[box=x,y,w,h]` to each element line; the legacy API ignores `boxes` and `signal`.
  */
-export async function takeAiSnapshotText(page: Page, timeoutMs: number): Promise<string> {
+export async function takeAiSnapshotText(
+  page: Page,
+  timeoutMs: number,
+  opts: { boxes?: boolean; signal?: AbortSignal } = {},
+): Promise<string> {
   const pageWithAI = page as PageWithAI;
   if (typeof pageWithAI._snapshotForAI === 'function') {
     const result = await pageWithAI._snapshotForAI({ timeout: timeoutMs });
     return result.full ?? '';
   }
   if (typeof pageWithAI.ariaSnapshot === 'function') {
-    return await pageWithAI.ariaSnapshot({ timeout: timeoutMs, mode: 'ai' });
+    return await pageWithAI.ariaSnapshot({
+      timeout: timeoutMs,
+      mode: 'ai',
+      ...(opts.boxes === true ? { boxes: true } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
   }
   throw new Error(
     'AI snapshot API not available. Install playwright-core >=1.50 (uses _snapshotForAI) or >=1.59 (uses ariaSnapshot with mode: "ai").',
@@ -642,7 +653,6 @@ function takeCachedConnection(normalized: string, expectedBrowser?: Browser): Ca
   const pending = connectingByCdpUrl.get(normalized);
   if (pending) pending.attempt.cancelled = true;
   connectingByCdpUrl.delete(normalized);
-  clearRoleRefsForCdpUrl(normalized);
   if (connection?.onDisconnected) connection.browser.off('disconnected', connection.onDisconnected);
   return connection;
 }
@@ -833,7 +843,6 @@ export async function connectBrowser(
           if (cachedByCdpUrl.get(normalized)?.browser === browser) {
             markBrowserForLeaseTransfer(normalized, browser);
             cachedByCdpUrl.delete(normalized);
-            clearRoleRefsForCdpUrl(normalized);
           }
         };
         const connected: CachedConnection = { browser, cdpUrl: normalized, onDisconnected };

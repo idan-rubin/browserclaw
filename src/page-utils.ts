@@ -4,6 +4,7 @@ import type { Page, Frame, BrowserContext, Browser, Dialog } from 'playwright-co
 
 import { BlockedBrowserTargetError } from './connection.js';
 import {
+  AmbiguousTargetError,
   BrowserTabNotFoundError,
   FieldValueRejectedError,
   NavigationRaceError,
@@ -306,16 +307,13 @@ export function ensurePageState(page: Page): PageState {
       });
     });
 
-    const invalidateFrameRefs = (frame: Frame) => {
-      if (frame !== page.mainFrame() && state.roleRefsMode !== 'aria' && frame !== state.roleRefsFrame) return;
-      state.roleRefs = undefined;
-      state.roleRefsMode = undefined;
-      state.roleRefsFrame = undefined;
-      state.roleRefsFrameSelector = undefined;
-      state.roleRefsStoredAt = undefined;
-    };
-    page.on('framenavigated', invalidateFrameRefs);
-    page.on('framedetached', invalidateFrameRefs);
+    // Synchronous on purpose: a listener returning a promise turns its rejection into a process crash.
+    page.on('framenavigated', (frame: Frame) => {
+      state.refs?.frameNavigated(frame);
+    });
+    page.on('framedetached', (frame: Frame) => {
+      state.refs?.frameDetached(frame);
+    });
 
     page.on('close', () => {
       pageStates.delete(page);
@@ -489,6 +487,7 @@ export function toAIFriendlyError(error: unknown, selector: string, timeoutMs?: 
     error instanceof StaleRefError ||
     error instanceof TargetNotFoundError ||
     error instanceof FieldValueRejectedError ||
+    error instanceof AmbiguousTargetError ||
     error instanceof InvalidBrowserNavigationUrlError ||
     error instanceof BrowserCdpEndpointBlockedError ||
     error instanceof BlockedBrowserTargetError

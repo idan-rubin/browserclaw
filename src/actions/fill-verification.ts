@@ -88,7 +88,7 @@ export async function readFieldState(
           return { kind: 'other', type: '', value: '', maxLength: -1 };
         },
         undefined,
-        { timeout: deadline.remainingMs(), signal },
+        { timeout: deadline.remaining(), signal },
       ),
     );
     if (!outcome.timedOut) return outcome.value as FieldState;
@@ -161,7 +161,7 @@ async function fieldHasFocus(locator: Locator, deadline: ActionDeadline): Promis
         return active === el && el.ownerDocument.hasFocus();
       },
       undefined,
-      { timeout: deadline.remainingMs() },
+      { timeout: deadline.remaining() },
     ),
   );
   return !outcome.timedOut && outcome.value;
@@ -177,7 +177,7 @@ export async function fillAndVerify(opts: {
 }): Promise<void> {
   const { page, locator, text, label, deadline, signal } = opts;
   const before = await readFieldState(locator, deadline, label, signal);
-  await locator.fill(text, { timeout: deadline.remainingMs(), signal });
+  await locator.fill(text, { timeout: deadline.remaining(), signal });
   if (before === undefined || before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
   const first = await settledOutcome(locator, before, text, deadline, label, signal);
   if (first === undefined || !isRejected(first)) return;
@@ -199,7 +199,7 @@ export async function fillAndVerify(opts: {
     if ((await deadline.race(input)).timedOut) throw rejected(first, 1, outOfTime);
   };
   signal?.throwIfAborted();
-  await locator.click({ timeout: deadline.remainingMs(), signal });
+  await locator.click({ timeout: deadline.remaining(), signal });
   signal?.throwIfAborted();
   if (!(await fieldHasFocus(locator, deadline))) throw rejected(first, 1, deadline.expired() ? outOfTime : focusLost);
   await withinBudget(page.keyboard.press('ControlOrMeta+a'));

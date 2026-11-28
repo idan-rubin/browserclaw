@@ -181,16 +181,22 @@ export async function redactAiSnapshotFieldValues(
   return lines.join('\n');
 }
 
-// Selectors are matched outside the page's JavaScript world, so page code cannot change the answer.
-export const ORDINARY_FIELD_SELECTOR = `:not(${[
+export const SENSITIVE_FIELD_SELECTOR = [
   'input[type="password" i]',
   ...[...SENSITIVE_AUTOCOMPLETE_TOKENS].map((token) => `[autocomplete~="${token}" i]`),
-].join(', ')})`;
+].join(', ');
 
-export async function takeRedactedAiSnapshotText(page: Page, timeoutMs: number): Promise<string> {
+// Selectors are matched outside the page's JavaScript world, so page code cannot change the answer.
+export const ORDINARY_FIELD_SELECTOR = `:not(${SENSITIVE_FIELD_SELECTOR})`;
+
+export async function takeRedactedAiSnapshotText(
+  page: Page,
+  timeoutMs: number,
+  opts: { boxes?: boolean; signal?: AbortSignal } = {},
+): Promise<string> {
   const deadline = performance.now() + timeoutMs;
   let warned = false;
-  return await redactAiSnapshotFieldValues(await takeAiSnapshotText(page, timeoutMs), async (ref) => {
+  return await redactAiSnapshotFieldValues(await takeAiSnapshotText(page, timeoutMs, opts), async (ref) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const ordinary = await Promise.race([

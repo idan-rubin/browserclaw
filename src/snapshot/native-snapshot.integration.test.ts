@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type * as Connection from '../connection.js';
 import { takeAiSnapshotText } from '../connection.js';
 import { getPageState } from '../page-utils.js';
-import { refLocator } from '../ref-resolver.js';
+import { createActionDeadline, resolveRefLocator } from '../ref-resolver.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
 vi.mock('../connection.js', async (importOriginal) => ({
@@ -25,6 +25,8 @@ const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.
 describe.skipIf(executablePath === undefined)('native snapshot capture (real Chromium)', () => {
   let browser: Browser;
   let page: Page;
+  const locate = async (ref: string) =>
+    (await resolveRefLocator(page, ref, { deadline: createActionDeadline(2000) })).locator;
   beforeAll(async () => {
     browser = await chromium.launch({ headless: true, executablePath });
   });
@@ -48,7 +50,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
     expect(entry).toBeDefined();
     expect(Object.values(result.refs).filter((info) => info.name === 'Save')).toHaveLength(1);
     expect(entry?.[1].domMarker).toBe(true);
-    await refLocator(page, entry?.[0] ?? '').click();
+    await (await locate(entry?.[0] ?? '')).click();
     expect(await page.locator('#scope button').innerText()).toBe('Clicked');
     expect(await page.locator('body > button').innerText()).toBe('Save');
   });
@@ -59,12 +61,12 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
     const result = await snapshotRole({ cdpUrl: 'test', frameSelector: '#frame' });
     const entry = Object.entries(result.refs).find(([, info]) => info.name === 'Inside');
     expect(entry).toBeDefined();
-    expect(getPageState(page)?.roleRefsFrame).toBe(page.frames()[1]);
-    expect(await refLocator(page, entry?.[0] ?? '').innerText()).toBe('Inside');
+    expect(getPageState(page)?.refs?.entry(entry?.[0] ?? '')?.frame).toBe(page.frames()[1]);
+    expect(await (await locate(entry?.[0] ?? '')).innerText()).toBe('Inside');
     await page.locator('#frame').evaluate((element) => {
       element.outerHTML = '<iframe id="frame" srcdoc="<button>Replacement</button>"></iframe>';
     });
-    expect(() => refLocator(page, entry?.[0] ?? '')).toThrow('Unknown ref');
+    await expect(locate(entry?.[0] ?? '')).rejects.toMatchObject({ name: 'StaleRefError', reason: 'frame-detached' });
   });
 
   it('returns a selector no-match promptly and does not capture unrelated controls', async () => {
@@ -81,9 +83,9 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
     const result = await snapshotAria({ cdpUrl: 'test' });
     const node = result.nodes.find((entry) => entry.name === 'Native' && entry.role === 'button');
     expect(node).toBeDefined();
-    expect(await refLocator(page, node?.ref ?? '').innerText()).toBe('Native');
+    expect(await (await locate(node?.ref ?? '')).innerText()).toBe('Native');
     await page.reload();
-    expect(() => refLocator(page, node?.ref ?? '')).toThrow('Unknown ref');
+    await expect(locate(node?.ref ?? '')).rejects.toMatchObject({ name: 'StaleRefError', reason: 'document-replaced' });
   });
 
   it('preserves enrichment and applies the final budget to both native and AI output', async () => {

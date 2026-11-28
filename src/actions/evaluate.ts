@@ -1,14 +1,15 @@
-import type { Page } from 'playwright-core';
+import type { Locator, Page } from 'playwright-core';
 
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import {
   getPageForTargetId,
   ensurePageState,
-  refLocator,
-  normalizeTimeoutMs,
+  resolveRefLocator,
   createActionDeadline,
+  normalizeTimeoutMs,
 } from '../connection.js';
 import { EvaluateTimeoutError } from '../errors.js';
+import { isDeadlineExceededError } from '../ref-resolver.js';
 import {
   assertBrowserNavigationResultAllowed,
   InvalidBrowserNavigationUrlError,
@@ -417,15 +418,26 @@ export async function evaluateViaPlaywright(opts: {
     }
   }
 
+  const elementWaitTimeout = async (): Promise<EvaluateTimeoutError> =>
+    new EvaluateTimeoutError({
+      timeoutMs: outerTimeout,
+      executionStopped: false,
+      mayHaveLateEffects: false,
+      pageResponsive: await tabAnswers(page),
+      message: `evaluate timed out after ${String(outerTimeout)}ms waiting for its element; the script did not run.`,
+    });
+
   // Node-side deadline: a synchronous loop never lets the in-page timer fire. The guard attached the fence first.
-  const runEvaluation = async (evaluate: (elementWaitMs: number) => Promise<unknown>): Promise<unknown> => {
+  const runEvaluation = async (
+    evaluate: (elementWaitMs: number) => Promise<unknown>,
+    deadline = createActionDeadline(outerTimeout),
+  ): Promise<unknown> => {
     signal?.throwIfAborted();
-    const deadline = createActionDeadline(outerTimeout);
     const started = startEvaluation(page);
     running = started.entry;
     try {
       // Playwright must give up on the element before the deadline, or the script could run after the timeout.
-      const evaluation = evaluate(Math.max(1, deadline.remainingMs() - ELEMENT_WAIT_MARGIN_MS));
+      const evaluation = evaluate(Math.max(1, deadline.remaining() - ELEMENT_WAIT_MARGIN_MS));
       trackScript(started.entry, evaluation);
       // The script keeps running after a timeout; its later rejection is already reported as the timeout.
       evaluation.catch(() => undefined);
@@ -436,14 +448,7 @@ export async function evaluateViaPlaywright(opts: {
       }
       return outcome.value;
     } catch (error) {
-      if (error instanceof Error && error.name === 'TimeoutError')
-        throw new EvaluateTimeoutError({
-          timeoutMs: outerTimeout,
-          executionStopped: false,
-          mayHaveLateEffects: false,
-          pageResponsive: await tabAnswers(page),
-          message: `evaluate timed out after ${String(outerTimeout)}ms waiting for its element; the script did not run.`,
-        });
+      if (error instanceof Error && error.name === 'TimeoutError') throw await elementWaitTimeout();
       if (isInPageTimeout(error))
         throw new EvaluateTimeoutError({ timeoutMs: outerTimeout, executionStopped: false, pageResponsive: true });
       throw error;
@@ -456,16 +461,26 @@ export async function evaluateViaPlaywright(opts: {
   const previousUrl = page.url();
   try {
     if (opts.ref !== undefined && opts.ref !== '') {
-      const locator = refLocator(page, opts.ref);
+      const ref = opts.ref;
       return await assertInteractionNavigationCompletedSafely({
-        action: () =>
-          runEvaluation((elementWaitMs) =>
-            locator.evaluate(
-              ELEMENT_EVALUATOR as (...args: unknown[]) => unknown,
-              { fnBody: fnText, timeoutMs: evaluateTimeout },
-              { timeout: elementWaitMs },
-            ),
-          ),
+        action: async () => {
+          const deadline = createActionDeadline(outerTimeout);
+          let locator: Locator;
+          try {
+            ({ locator } = await resolveRefLocator(page, ref, { deadline, signal }));
+          } catch (error) {
+            throw isDeadlineExceededError(error) ? await elementWaitTimeout() : error;
+          }
+          return await runEvaluation(
+            (elementWaitMs) =>
+              locator.evaluate(
+                ELEMENT_EVALUATOR as (...args: unknown[]) => unknown,
+                { fnBody: fnText, timeoutMs: evaluateTimeout },
+                { timeout: elementWaitMs },
+              ),
+            deadline,
+          );
+        },
         abortPromise,
         cdpUrl: opts.cdpUrl,
         page,

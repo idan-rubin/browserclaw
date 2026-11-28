@@ -1,6 +1,6 @@
 import type { RoleRefInfo, RoleRefs } from '../types.js';
 
-function parseStateFromSuffix(suffix: string): Pick<RoleRefInfo, 'disabled' | 'checked'> {
+export function parseStateFromSuffix(suffix: string): Pick<RoleRefInfo, 'disabled' | 'checked'> {
   const state: Pick<RoleRefInfo, 'disabled' | 'checked'> = {};
   if (/\[disabled\]/i.test(suffix)) state.disabled = true;
   if (/\[checked\s*=\s*"?mixed"?\]/i.test(suffix)) state.checked = 'mixed';
@@ -68,7 +68,7 @@ export function getIndentLevel(line: string): number {
   return match ? Math.floor(match[1].length / 2) : 0;
 }
 
-interface ParsedSnapshotLine {
+export interface ParsedSnapshotLine {
   prefix: string;
   roleRaw: string;
   role: string;
@@ -189,10 +189,13 @@ function compactTree(tree: string): string {
   for (const line of lines) {
     const indent = getIndentLevel(line);
     while (stack.length > 0 && stack[stack.length - 1].indent >= indent) finishEntry();
+    const parsed = parseSnapshotLine(line);
+    // An interactive line without a ref is a control the capture could not bind; it still belongs in the outline.
+    const anchor = Boolean(parsed?.ref) || (parsed !== null && INTERACTIVE_ROLES.has(parsed.role));
     const entry: CompactTreeEntry = {
       line,
-      keep: Boolean(parseSnapshotLine(line)?.ref) || (line.includes(':') && !line.trimEnd().endsWith(':')),
-      hasRef: Boolean(parseSnapshotLine(line)?.ref),
+      keep: anchor || (line.includes(':') && !line.trimEnd().endsWith(':')),
+      hasRef: anchor,
       indent,
     };
     entries.push(entry);
@@ -294,9 +297,19 @@ export function buildRoleSnapshotFromAriaSnapshot(
   return { snapshot: options.compact === true ? compactTree(tree) : tree, refs };
 }
 
+function hasPointerCursor(suffix: string): boolean {
+  return /^(?:\s+\[[^\][]*\])*/.exec(suffix)?.[0].includes('[cursor=pointer]') === true;
+}
+
+function hasNameOrText(parsed: ParsedSnapshotLine, line: string, withText: string): boolean {
+  if (parsed.name !== undefined && parsed.name !== '') return true;
+  const attributes = /^(?:\s+\[[^\][]*\])*/.exec(parsed.suffix)?.[0] ?? '';
+  return /^: \S/.test(parsed.suffix.slice(attributes.length)) || withText !== line;
+}
+
 /**
- * Build a role snapshot from Playwright's AI snapshot output.
- * Preserves Playwright's own aria-ref ids (e.g. ref=e13).
+ * Build a role snapshot from an aria capture whose refs browserclaw already assigned.
+ * Lines without a ref stay without one: the capture leaves out refs it cannot resolve.
  *
  * Does not parse the `selector` field used by DOM-enriched refs — enriched
  * refs must be merged in by the caller (see `mergeSnapshotWithEnrichment`).
@@ -311,51 +324,28 @@ export function buildRoleSnapshotFromAiSnapshot(
   const refs: RoleRefs = {};
 
   if (options.interactive === true) {
-    let interactiveMaxRef = 0;
-    for (const line of lines) {
-      const refMatch = /^e(\d+)$/.exec(parseSnapshotLine(line)?.ref ?? '');
-      if (refMatch) interactiveMaxRef = Math.max(interactiveMaxRef, Number.parseInt(refMatch[1], 10));
-    }
-    let interactiveCounter = interactiveMaxRef;
-    const nextInteractiveRef = () => {
-      interactiveCounter++;
-      return `e${String(interactiveCounter)}`;
-    };
-
     const out: string[] = [];
     for (const [index, line] of lines.entries()) {
       const parsed = matchInteractiveSnapshotLine(line, options);
       if (!parsed) continue;
       const { prefix, roleRaw, role, name, suffix } = parsed;
-      if (!INTERACTIVE_ROLES.has(role)) continue;
       const ref = parseAiSnapshotRef(parsed.ref);
+      const withText = withNestedText(line, lines, index);
+      const pointer =
+        !INTERACTIVE_ROLES.has(role) &&
+        ref !== null &&
+        hasPointerCursor(suffix) &&
+        hasNameOrText(parsed, line, withText);
+      if (!INTERACTIVE_ROLES.has(role) && !pointer) continue;
       const state = parseStateFromSuffix(suffix);
       let enhanced = `${prefix}${roleRaw}`;
       if (name !== undefined && name !== '') enhanced += ` ${JSON.stringify(name)}`;
-      if (ref !== null) {
-        refs[ref] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...state };
-        enhanced += suffix;
-      } else {
-        const generatedRef = nextInteractiveRef();
-        refs[generatedRef] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...state };
-        enhanced += ` [ref=${generatedRef}]`;
-        if (suffix.trim() !== '') enhanced += suffix;
-      }
+      if (ref !== null) refs[ref] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...state };
+      enhanced += suffix;
       out.push(withNestedText(enhanced, lines, index));
     }
     return { snapshot: out.join('\n') || '(no interactive elements)', refs };
   }
-
-  let maxRef = 0;
-  for (const line of lines) {
-    const refMatch = /^e(\d+)$/.exec(parseSnapshotLine(line)?.ref ?? '');
-    if (refMatch) maxRef = Math.max(maxRef, Number.parseInt(refMatch[1], 10));
-  }
-  let generatedCounter = maxRef;
-  const nextGeneratedRef = () => {
-    generatedCounter++;
-    return `e${String(generatedCounter)}`;
-  };
 
   const out: string[] = [];
   for (const line of lines) {
@@ -366,25 +356,19 @@ export function buildRoleSnapshotFromAiSnapshot(
       out.push(line);
       continue;
     }
-    const { prefix, roleRaw, role, name, suffix } = parsed;
-    const isStructural = STRUCTURAL_ROLES.has(role);
-    if (options.compact === true && isStructural && (name === undefined || name === '')) continue;
+    const { role, name, suffix } = parsed;
     const ref = parseAiSnapshotRef(parsed.ref);
-    const state = parseStateFromSuffix(suffix);
-    if (ref !== null) {
-      refs[ref] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...state };
-      out.push(line);
-    } else if (INTERACTIVE_ROLES.has(role)) {
-      const generatedRef = nextGeneratedRef();
-      refs[generatedRef] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...state };
-      let enhanced = `${prefix}${roleRaw}`;
-      if (name !== undefined && name !== '') enhanced += ` ${JSON.stringify(name)}`;
-      enhanced += ` [ref=${generatedRef}]`;
-      if (suffix.trim() !== '') enhanced += suffix;
-      out.push(enhanced);
-    } else {
-      out.push(line);
-    }
+    const isStructural = STRUCTURAL_ROLES.has(role);
+    if (
+      options.compact === true &&
+      isStructural &&
+      (name === undefined || name === '') &&
+      !(ref !== null && hasPointerCursor(suffix))
+    )
+      continue;
+    if (ref !== null)
+      refs[ref] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...parseStateFromSuffix(suffix) };
+    out.push(line);
   }
   const tree = out.join('\n') || '(empty)';
   return { snapshot: options.compact === true ? compactTree(tree) : tree, refs };

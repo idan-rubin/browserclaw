@@ -74,6 +74,14 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
       ),
     );
     site.page('/eval', html('<p>eval</p>'));
+    site.page(
+      '/reveal',
+      html(
+        `<style>@keyframes reveal { from { visibility: hidden } to { visibility: visible } }
+         #soon { animation: reveal 1ms 1800ms both }</style>
+         <button id="soon" onclick="document.body.dataset.clicked = 'yes'">Reveal me</button>`,
+      ),
+    );
     site.page('/late-element', html('<button id="late">Late</button>'));
     site.route('/poll', (_request, response) => {
       response.writeHead(200, { 'content-type': 'text/plain' });
@@ -222,6 +230,12 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     await expect(page.clickByRole('button', 'Nothing like this')).rejects.toBeInstanceOf(TargetNotFoundError);
   });
 
+  it('waits for text that is on the page but still hidden', async () => {
+    await page.goto(`${site.origin}/reveal`);
+    await page.clickByText('Reveal me');
+    expect(await page.evaluate('() => document.body.dataset.clicked')).toBe('yes');
+  });
+
   it('waits for a target a timer or a late response creates', async () => {
     await page.goto(`${site.origin}/late`);
     await page.clickBySelector('#late');
@@ -298,14 +312,14 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     expect(await page.evaluate('() => 1 + 1')).toBe(2);
   });
 
-  it('never runs a script whose element appears after the evaluate timeout', async () => {
+  it('never runs a script on a removed element that comes back later', async () => {
     await page.goto(`${site.origin}/late-element`);
     const { refs } = await page.snapshot();
     const ref = Object.entries(refs).find(([, info]) => info.name === 'Late')?.[0] ?? '';
     await page.evaluate('() => { window.late = document.querySelector("#late"); window.late.remove(); }');
     await expect(page.evaluate('() => { document.title = "ran"; }', { ref, timeoutMs: 1000 })).rejects.toMatchObject({
-      name: 'EvaluateTimeoutError',
-      mayHaveLateEffects: false,
+      name: 'StaleRefError',
+      reason: 'removed',
     });
     await page.evaluate('() => { document.body.append(window.late); }');
     await new Promise((resolve) => setTimeout(resolve, 1000));

@@ -43,14 +43,21 @@ export async function withNativeSnapshotRoot<T>(opts: {
   }
 }
 
-/** Initialize and mutate DOM identities only through the session that owns the capture. */
+/**
+ * Initialize and mutate DOM identities only through the session that owns the capture.
+ * Clears `attribute` document-wide, then stamps `refs` plus `keep` (earlier entries that must keep their marker).
+ * Returns the refs that carry their marker; the others could not take one.
+ */
 export async function markNativeRefs(opts: {
   session: CDPSession;
   rootBackendNodeId?: number;
+  attribute?: string;
   refs: { ref: string; backendDOMNodeId: number }[];
+  keep?: { ref: string; backendDOMNodeId: number }[];
   assertCurrent: () => void;
 }): Promise<Set<string>> {
   const { session, assertCurrent } = opts;
+  const attribute = opts.attribute ?? BROWSER_REF_MARKER_ATTRIBUTE;
   const marked = new Set<string>();
   assertCurrent();
   const { root } = await session.send('DOM.getDocument', { depth: 0 });
@@ -73,32 +80,38 @@ export async function markNativeRefs(opts: {
           }
         }
       }`,
-      arguments: [{ value: BROWSER_REF_MARKER_ATTRIBUTE }],
+      arguments: [{ value: attribute }],
     });
     assertCurrent();
     if (cleared.exceptionDetails) throw new Error('Snapshot markers could not be cleared; retry.');
   } finally {
     if (object.objectId !== undefined && object.objectId !== '')
-      await session.send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => undefined);
+      await session.send('Runtime.releaseObject', { objectId: object.objectId }).catch((error: unknown) => {
+        console.warn(
+          `[browserclaw] could not release a snapshot root (${error instanceof Error ? error.name : 'error'})`,
+        );
+      });
   }
   assertCurrent();
-  if (!opts.refs.length) return marked;
-  const backendNodeIds = [...new Set(opts.refs.map(({ backendDOMNodeId }) => backendDOMNodeId))];
+  const fresh = new Set(opts.refs.map(({ ref }) => ref));
+  const all = [...opts.refs, ...(opts.keep ?? []).filter(({ ref }) => !fresh.has(ref))];
+  if (!all.length) return marked;
+  const backendNodeIds = [...new Set(all.map(({ backendDOMNodeId }) => backendDOMNodeId))];
   const { nodeIds } = await session.send('DOM.pushNodesByBackendIdsToFrontend', { backendNodeIds });
   assertCurrent();
   const frontendIds = new Map(backendNodeIds.map((id, index) => [id, nodeIds[index]]));
-  for (const { ref, backendDOMNodeId } of opts.refs) {
-    const nodeId = frontendIds.get(backendDOMNodeId);
-    if (nodeId === undefined || nodeId <= 0) continue;
-    assertCurrent();
-    try {
-      await session.send('DOM.setAttributeValue', { nodeId, name: BROWSER_REF_MARKER_ATTRIBUTE, value: ref });
-      marked.add(ref);
-    } catch {
-      // Raw AX trees include text/document nodes that cannot carry attributes.
-      // Native role capture separately requires every actionable ref to bind.
-    }
-    assertCurrent();
-  }
+  await Promise.all(
+    all.map(async ({ ref, backendDOMNodeId }) => {
+      const nodeId = frontendIds.get(backendDOMNodeId);
+      if (nodeId === undefined || nodeId <= 0) return;
+      // Raw AX trees include text/document nodes that cannot carry attributes; the caller decides what a miss means.
+      const set = await session
+        .send('DOM.setAttributeValue', { nodeId, name: attribute, value: ref })
+        .then(() => true)
+        .catch(() => false);
+      if (set) marked.add(ref);
+    }),
+  );
+  assertCurrent();
   return marked;
 }

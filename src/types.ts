@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import type { lookup as dnsLookup } from 'node:dns';
 
-import type { Frame } from 'playwright-core';
+import type { RefRegistry } from './ref-registry.js';
 
 // ── SSRF Policy ──
 
@@ -218,6 +218,8 @@ export interface RoleRefInfo {
    * resolution instead of falling back to role+name+nth.
    */
   domMarker?: boolean;
+  /** Durable locator for this element (`loc=…`), set when the snapshot asked for `locators`. */
+  loc?: string;
 }
 
 /** Map of ref IDs (e.g. `'e1'`, `'e2'`) to their element information. */
@@ -316,7 +318,31 @@ export interface SnapshotOptions {
    * hydrated when `waitForHydration` is enabled. Default: 1.
    */
   minInteractiveRefs?: number;
+  /**
+   * Which part of the page the snapshot lists. Defaults to `'full_page'`.
+   * `'viewport'` lists only what is on screen and ends with a line saying whether more content
+   * is above or below; refs seen earlier keep working after you scroll. Needs the default aria
+   * snapshot. `'subtree'` lists `root` and its descendants.
+   */
+  scope?: SnapshotScope;
+  /**
+   * Ref from an earlier snapshot whose element and descendants to list. Implies `scope: 'subtree'`.
+   * A ref from a role-mode snapshot needs `mode: 'role'`.
+   */
+  root?: string;
+  /**
+   * Print a durable locator next to each element that has one, e.g.
+   * `[loc=role:button[name="Save"]]` or `[loc=css:[data-testid="save"]]`, and set
+   * `refs[id].loc`. A hint is printed only when it matched exactly that element when the
+   * snapshot was taken. Pass it anywhere a ref is accepted (`click('loc=role:button[name="Save"]')`).
+   * Unlike refs, hints keep working after reloads and in new sessions. Off by default because
+   * hints make snapshots noticeably larger. Needs the default aria snapshot.
+   */
+  locators?: boolean;
 }
+
+/** Which part of the page a snapshot lists. */
+export type SnapshotScope = 'full_page' | 'viewport' | 'subtree';
 
 /** A node in the raw ARIA accessibility tree. */
 export interface AriaNode {
@@ -735,12 +761,7 @@ export interface PageState {
   requests: NetworkRequest[];
   requestIds: WeakMap<object, string>;
   nextRequestId: number;
-  roleRefs?: RoleRefs;
-  roleRefsFrameSelector?: string;
-  roleRefsFrame?: Frame;
-  roleRefsMode?: 'role' | 'aria';
-  roleRefsStoredAt?: number;
-  roleRefsStaleWarned?: number;
+  refs?: RefRegistry;
   armIdUpload: number;
   armIdDialog: number;
   armIdDownload: number;

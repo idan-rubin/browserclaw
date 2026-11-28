@@ -20,24 +20,89 @@ export class BrowserTabNotFoundError extends Error {
   }
 }
 
+/** Why a ref from an earlier snapshot no longer resolves. */
+export type StaleRefReason = 'unknown' | 'expired' | 'removed' | 'document-replaced' | 'frame-detached';
+
+const STALE_REF_CAUSES: Record<Exclude<StaleRefReason, 'unknown'>, string> = {
+  expired: 'it is not in the latest snapshot (the element was removed or its role or name changed)',
+  removed: 'the element is no longer on the page',
+  'document-replaced': 'the page navigated or reloaded since that snapshot',
+  'frame-detached': 'the frame it was in has been removed',
+};
+
 /**
  * Thrown when a ref from a prior snapshot can no longer be resolved on the page.
  *
- * Typical causes: the page re-rendered (SPA route change, modal close, data
- * refresh), the element was removed, or the snapshot is too old. Recovery is
- * almost always to take a fresh snapshot and use the new refs.
+ * Refs stay valid while their element is on the page. `reason` says why this
+ * one stopped resolving. Recovery is to take a fresh snapshot and use its refs.
  */
 export class StaleRefError extends Error {
   /** The ref ID that could not be resolved. */
   readonly ref: string;
-  constructor(ref: string, message?: string) {
+  /** Why the ref no longer resolves. */
+  readonly reason: StaleRefReason;
+  constructor(ref: string, message?: string, reason: StaleRefReason = 'unknown') {
     super(
       message ??
-        `Unknown ref "${ref}". Run a new snapshot and use a ref from that snapshot (the page may have re-rendered).`,
+        (reason === 'unknown'
+          ? `Unknown ref ${ref}. Take a new snapshot and use a ref from it.`
+          : `Stale ref ${ref}: ${STALE_REF_CAUSES[reason]}. Take a new snapshot.`),
     );
     this.name = 'StaleRefError';
     this.ref = ref;
+    this.reason = reason;
   }
+}
+
+/** One element listed by `AmbiguousTargetError`. */
+export interface AmbiguousTargetCandidate {
+  /** Pass this back as `index` to pick this element. */
+  index: number;
+  tag: string;
+  role?: string;
+  /** Visible name, `[redacted]` for sensitive fields. */
+  name: string;
+  disabled: boolean;
+}
+
+/**
+ * Thrown when a target matched more than one element and nothing says which one to use.
+ *
+ * `candidates` lists up to five of the matches. Pick one with `{ index: N }` where the
+ * method accepts it, or take a snapshot and use a ref.
+ */
+export class AmbiguousTargetError extends Error {
+  /** What was searched for, e.g. `text "Save"`, `role button "Save"` or `ref e12`. */
+  readonly target: string;
+  /** Number of matches. */
+  readonly count: number;
+  readonly candidates: readonly AmbiguousTargetCandidate[];
+  constructor(opts: {
+    target: string;
+    count: number;
+    candidates: readonly AmbiguousTargetCandidate[];
+    message?: string;
+  }) {
+    super(
+      opts.message ??
+        `${opts.target} matched ${String(opts.count)} elements. ${formatAmbiguousCandidates(opts.candidates, opts.count)} Take a new snapshot and use a ref.`,
+    );
+    this.name = 'AmbiguousTargetError';
+    this.target = opts.target;
+    this.count = opts.count;
+    this.candidates = opts.candidates;
+  }
+}
+
+/** @internal */
+export function formatAmbiguousCandidates(candidates: readonly AmbiguousTargetCandidate[], count: number): string {
+  const listed = candidates.map((candidate) => {
+    const role = candidate.role !== undefined && candidate.role !== candidate.tag ? ` role=${candidate.role}` : '';
+    const name = candidate.name !== '' ? ` ${JSON.stringify(candidate.name)}` : '';
+    return `[${String(candidate.index)}] ${candidate.tag}${role}${name}${candidate.disabled ? ' (disabled)' : ''}`;
+  });
+  const more = count > candidates.length ? `; and ${String(count - candidates.length)} more` : '';
+  return `Candidates: ${listed.join('; ')}${more}.`;
 }
 
 /**
@@ -76,10 +141,11 @@ export class NavigationRaceError extends Error {
   readonly fromUrl: string;
   /** URL the page ended up on. */
   readonly toUrl: string;
-  constructor(opts: { fromUrl: string; toUrl: string; message?: string }) {
+  constructor(opts: { fromUrl: string; toUrl: string; message?: string; cause?: unknown }) {
     super(
       opts.message ??
         `Page navigated from "${opts.fromUrl}" to "${opts.toUrl}" during the operation. Re-snapshot before retrying.`,
+      opts.cause === undefined ? undefined : { cause: opts.cause },
     );
     this.name = 'NavigationRaceError';
     this.fromUrl = opts.fromUrl;

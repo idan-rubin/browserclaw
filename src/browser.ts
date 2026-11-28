@@ -95,6 +95,7 @@ import type {
   ConnectOptions,
   SnapshotResult,
   SnapshotOptions,
+  SnapshotScope,
   AriaSnapshotResult,
   BrowserTab,
   FormField,
@@ -131,6 +132,30 @@ import type {
   ExitReason,
   RunTelemetry,
 } from './types.js';
+
+// Adapted from ego lite (MIT): src/page-model.ts
+function validateSnapshotScope(opts: SnapshotOptions = {}): SnapshotScope {
+  const { root, scope } = opts;
+  if (scope !== undefined && !['full_page', 'viewport', 'subtree'].includes(scope))
+    throw new Error(`Unknown snapshot scope ${JSON.stringify(scope)}: use "full_page", "viewport" or "subtree".`);
+  if (root !== undefined && (scope === 'full_page' || scope === 'viewport'))
+    throw new Error(`root lists one element's subtree; it cannot be combined with scope "${scope}".`);
+  if (scope === 'subtree' && root === undefined)
+    throw new Error('scope "subtree" needs a root ref, e.g. { root: "e12" }.');
+  if (root !== undefined && !/^e\d+$/.test(root))
+    throw new Error(`root must be a ref from an earlier snapshot, like "e12" (got ${JSON.stringify(root)}).`);
+  if (
+    root !== undefined &&
+    ((opts.selector !== undefined && opts.selector !== '') ||
+      (opts.frameSelector !== undefined && opts.frameSelector !== ''))
+  )
+    throw new Error('root cannot be combined with selector or frameSelector.');
+  if (scope === 'viewport' && opts.mode === 'role' && opts.refsMode !== 'aria')
+    throw new Error('scope "viewport" needs the default aria snapshot; role mode supports "full_page" and "subtree".');
+  if (opts.locators === true && opts.mode === 'role' && opts.refsMode !== 'aria')
+    throw new Error('locators needs the default aria snapshot; role mode does not print locator hints.');
+  return root !== undefined ? 'subtree' : (scope ?? 'full_page');
+}
 
 /**
  * Represents a single browser page/tab with ref-based automation.
@@ -261,9 +286,16 @@ export class CrawlPage {
    *
    * // Role-based mode (uses native DOM identity resolution)
    * const result = await page.snapshot({ mode: 'role' });
+   *
+   * // Only what is on screen, ending with a line that says whether more is above or below
+   * const onScreen = await page.snapshot({ scope: 'viewport', interactive: true });
+   *
+   * // One container and its descendants (a ref from an earlier snapshot)
+   * const dialog = await page.snapshot({ root: 'e12' });
    * ```
    */
   async snapshot(opts?: SnapshotOptions): Promise<SnapshotResult> {
+    const scope = validateSnapshotScope(opts);
     if (opts?.mode === 'role') {
       return snapshotRole({
         cdpUrl: this.cdpUrl,
@@ -271,6 +303,9 @@ export class CrawlPage {
         selector: opts.selector,
         frameSelector: opts.frameSelector,
         refsMode: opts.refsMode,
+        scope,
+        root: opts.root,
+        locators: opts.locators,
         signal: opts.signal,
         timeoutMs: opts.timeoutMs,
         maxChars: opts.maxChars,
@@ -302,6 +337,9 @@ export class CrawlPage {
         maxDepth: opts?.maxDepth,
         waitForHydration: opts?.waitForHydration,
         minInteractiveRefs: opts?.minInteractiveRefs,
+        scope,
+        root: opts?.root,
+        locators: opts?.locators,
       },
       ssrfPolicy: this.ssrfPolicy,
     });
@@ -332,7 +370,7 @@ export class CrawlPage {
   /**
    * Click an element by ref.
    *
-   * @param ref - Ref ID from a snapshot (e.g. `'e1'`)
+   * @param ref - A ref from `snapshot()` (`'e1'`), or a locator hint from `snapshot({ locators: true })` (`'loc=…'`)
    * @param opts - Click options (double-click, button, modifiers)
    *
    * @example
@@ -542,21 +580,26 @@ export class CrawlPage {
   /**
    * Click an element by its visible text content (no snapshot/ref needed).
    *
-   * Finds and clicks atomically — no stale ref problem.
+   * An exact text match wins, then an exact `title`, then substring matches. Only visible
+   * elements in the main document count. Several matches in the deciding tier throw
+   * `AmbiguousTargetError` listing the candidates; pass `index` to pick one.
    *
    * @param text - Text content to match
-   * @param opts - Options (exact: require full match, button, modifiers)
+   * @param opts - Options (exact: only exact matches, index: 0-based among the visible matches, button, modifiers)
    *
    * @example
    * ```ts
    * await page.clickByText('Submit');
    * await page.clickByText('Save Changes', { exact: true });
+   * await page.clickByText('Remove', { index: 1 });
    * ```
    */
   async clickByText(
     text: string,
     opts?: {
       exact?: boolean;
+      /** 0-based index among the visible matches; skips the ambiguity error. */
+      index?: number;
       button?: 'left' | 'right' | 'middle';
       modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
       timeoutMs?: number;
@@ -567,6 +610,7 @@ export class CrawlPage {
       targetId: this._targetId,
       text,
       exact: opts?.exact,
+      index: opts?.index,
       button: opts?.button,
       modifiers: opts?.modifiers,
       timeoutMs: opts?.timeoutMs,
@@ -577,23 +621,26 @@ export class CrawlPage {
   /**
    * Click an element by its ARIA role and accessible name (no snapshot/ref needed).
    *
-   * Finds and clicks atomically — no stale ref problem.
+   * An exact name match wins over substring matches. Only visible elements in the main
+   * document count. Several matches in the deciding tier throw `AmbiguousTargetError`
+   * listing the candidates; pass `index` to pick one.
    *
    * @param role - ARIA role (e.g. `'button'`, `'link'`, `'menuitem'`)
    * @param name - Accessible name to match (optional)
-   * @param opts - Click options
+   * @param opts - Click options (index: 0-based among the visible matches)
    *
    * @example
    * ```ts
    * await page.clickByRole('button', 'Save');
    * await page.clickByRole('link', 'Settings');
-   * await page.clickByRole('menuitem', 'Delete');
+   * await page.clickByRole('menuitem', 'Delete', { index: 1 });
    * ```
    */
   async clickByRole(
     role: string,
     name?: string,
     opts?: {
+      /** 0-based index among the visible matches; skips the ambiguity error. */
       index?: number;
       button?: 'left' | 'right' | 'middle';
       modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
@@ -619,7 +666,7 @@ export class CrawlPage {
    * By default, uses Playwright's `fill()` for instant input. Use `slowly: true`
    * to simulate real keystroke typing with a 75ms delay per character.
    *
-   * @param ref - Ref ID of the input element (e.g. `'e3'`)
+   * @param ref - Ref ID of the input element (e.g. `'e3'`, or a `loc=…` locator hint)
    * @param text - Text to type
    * @param opts - Type options (submit, slowly)
    *
@@ -647,7 +694,7 @@ export class CrawlPage {
   /**
    * Hover over an element by ref.
    *
-   * @param ref - Ref ID from a snapshot
+   * @param ref - Ref ID from a snapshot (or a `loc=…` locator hint)
    * @param opts - Timeout options
    */
   async hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ActionReceipt> {
@@ -664,7 +711,7 @@ export class CrawlPage {
   /**
    * Select option(s) in a `<select>` dropdown by ref.
    *
-   * @param ref - Ref ID of the select element
+   * @param ref - Ref ID of the select element (or a `loc=…` locator hint)
    * @param values - One or more option labels/values to select
    *
    * @example
@@ -699,8 +746,8 @@ export class CrawlPage {
   /**
    * Drag one element to another.
    *
-   * @param startRef - Ref ID of the element to drag
-   * @param endRef - Ref ID of the drop target
+   * @param startRef - Ref ID of the element to drag (or a `loc=…` locator hint)
+   * @param endRef - Ref ID of the drop target (or a `loc=…` locator hint)
    * @param opts - Timeout options
    */
   async drag(
@@ -748,7 +795,7 @@ export class CrawlPage {
   /**
    * Scroll an element into the visible viewport.
    *
-   * @param ref - Ref ID of the element to scroll to
+   * @param ref - Ref ID of the element to scroll to (or a `loc=…` locator hint)
    * @param opts - Timeout options
    */
   async scrollIntoView(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
@@ -765,7 +812,7 @@ export class CrawlPage {
   /**
    * Highlight an element in the browser (Playwright built-in highlight).
    *
-   * @param ref - Ref ID of the element to highlight
+   * @param ref - Ref ID of the element to highlight (or a `loc=…` locator hint)
    */
   async highlight(ref: string): Promise<void> {
     return highlightViaPlaywright({
@@ -779,7 +826,7 @@ export class CrawlPage {
   /**
    * Set files on an `<input type="file">` element.
    *
-   * @param ref - Ref ID of the file input element
+   * @param ref - Ref ID of the file input element (or a `loc=…` locator hint)
    * @param paths - Array of file paths to upload
    */
   async uploadFile(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
@@ -1547,7 +1594,7 @@ export class CrawlPage {
   /**
    * Click a ref and save the resulting file download.
    *
-   * @param ref - Ref ID of the element that triggers the download
+   * @param ref - Ref ID of the element that triggers the download (or a `loc=…` locator hint)
    * @param path - Local file path to save the download to
    * @param opts - Timeout options
    * @returns Download result with URL, suggested filename, and saved path

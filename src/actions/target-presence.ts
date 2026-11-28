@@ -3,10 +3,12 @@ import type { Frame, Page } from 'playwright-core';
 import { networkActivityForState } from '../cdp-network-log.js';
 import { TargetNotFoundError } from '../errors.js';
 import { ensurePageState } from '../page-utils.js';
-import type { ActionDeadline } from '../ref-resolver.js';
+import { deadlineExceededError, isDeadlineExceededError, type ActionDeadline } from '../ref-resolver.js';
 
 const PRESENCE_POLL_MS = 50;
 const IDLE_WINDOW_MS = 500;
+const FIRST_POLL_MS = 100;
+const MAX_POLL_MS = 250;
 
 interface QuietWindow {
   quiet: boolean;
@@ -58,12 +60,6 @@ function quietWindow(windowMs: number): Promise<QuietWindow> {
   });
 }
 
-function presenceTimeoutError(deadline: ActionDeadline): Error {
-  const error = new Error(`Timeout ${String(deadline.timeoutMs)}ms exceeded.`);
-  error.name = 'TimeoutError';
-  return error;
-}
-
 /** True for a selector that enters an iframe: the idle probe would watch the wrong document. */
 export function selectorEntersFrame(selector: string): boolean {
   return selector.includes('internal:control=enter-frame');
@@ -88,10 +84,10 @@ export async function pollTargetPresence(opts: TargetPresenceOptions): Promise<v
   let warned = false;
   const counted = async (): Promise<number | 'failed'> => {
     opts.signal?.throwIfAborted();
-    if (deadline.expired()) throw presenceTimeoutError(deadline);
+    if (deadline.expired()) throw deadlineExceededError(deadline);
     const outcome = await deadline.race((async () => await opts.count())().catch(() => 'failed' as const));
     opts.signal?.throwIfAborted();
-    if (outcome.timedOut) throw presenceTimeoutError(deadline);
+    if (outcome.timedOut) throw deadlineExceededError(deadline);
     return outcome.value;
   };
   const first = await counted();
@@ -156,5 +152,45 @@ export async function pollTargetPresence(opts: TargetPresenceOptions): Promise<v
         idleMs: now - Math.max(probe.startedAt, network.lastActivityAt),
       });
     probe = startProbe();
+  }
+}
+
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason as Error);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Poll `probe` until it returns a value or the deadline passes. The one presence loop for
+ * refs, strict text/role targets and locator hints; at the deadline it throws today's timeout wording.
+ */
+export async function waitForTargetPresence<T>(
+  probe: () => Promise<T | undefined>,
+  opts: { deadline: ActionDeadline; signal?: AbortSignal; onDeadline?: () => Error },
+): Promise<T> {
+  let interval = FIRST_POLL_MS;
+  for (;;) {
+    opts.signal?.throwIfAborted();
+    let found: T | undefined;
+    try {
+      found = await probe();
+    } catch (error) {
+      if (isDeadlineExceededError(error) && opts.onDeadline) throw opts.onDeadline();
+      throw error;
+    }
+    if (found !== undefined) return found;
+    const left = opts.deadline.at - Date.now();
+    if (left <= 0) throw opts.onDeadline?.() ?? deadlineExceededError(opts.deadline);
+    await pause(Math.min(interval, left), opts.signal);
+    interval = Math.min(MAX_POLL_MS, interval + 50);
   }
 }

@@ -2,11 +2,11 @@
 // cdp-fetch-interception.ts.
 import { EventEmitter } from 'node:events';
 
-import type { CDPSession, Page } from 'playwright-core';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 
 import { assertBrowserNavigationAllowed, type BrowserNavigationPolicyOptions } from '../security.js';
 
-const NAVIGATION_AUTHORITY_TIMEOUT_MS = 20_000;
+export const NAVIGATION_AUTHORITY_TIMEOUT_MS = 20_000;
 const RESPONSIVE_PROBE_MS = 500;
 const RECOVERY_COMMAND_MS = 1000;
 
@@ -71,6 +71,45 @@ export interface FencedDocumentRequest {
 
 export type FencedDocumentHandler = (controls: FencedDocumentControls, request: FencedDocumentRequest) => Promise<void>;
 
+export interface FenceSession {
+  send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+  on: (event: string, listener: (payload: unknown) => void) => void;
+  off: (event: string, listener: (payload: unknown) => void) => void;
+  detach: () => Promise<void>;
+}
+
+export interface FenceOwner {
+  isClosed: () => boolean;
+  onClose: (listener: () => void) => () => void;
+}
+
+export interface PopupOpener {
+  claimers: () => FenceInvocation[];
+  standingPolicy: () => BrowserNavigationPolicyOptions | undefined;
+  reportClosedPopup: (error: unknown) => void;
+  notify: () => void;
+  /** A tab this page is opening; an action's settle waits for it, within its cap, until `tabSettled`. */
+  tabOpening: (tab: object) => void;
+  tabSettled: (tab: object) => void;
+}
+
+export interface PopupFenceRegistry {
+  register: (targetId: string, opener: PopupOpener) => Promise<void>;
+  unregister: (targetId: string, opener: PopupOpener) => void;
+  hasBirthFences: () => boolean;
+  takeBirthFence: (targetId: string) => TabFence | undefined;
+}
+
+export const popupFenceRegistries = new WeakMap<Browser, PopupFenceRegistry>();
+
+interface BirthOptions {
+  targetId: string;
+  opener: PopupOpener;
+  closeTab: () => Promise<void>;
+  /** The tab's first page committed, stopped loading or went away. */
+  onSettled: () => void;
+}
+
 interface FenceInvocation {
   policy: BrowserNavigationPolicyOptions;
   handleDocument?: FencedDocumentHandler;
@@ -123,6 +162,8 @@ function networkOrigin(url: string): string | undefined {
   return origin !== 'null' ? origin : undefined;
 }
 
+type StandingNavigationPolicy = ReturnType<typeof createStandingNavigationPolicy>;
+
 function createStandingNavigationPolicy() {
   let policy: BrowserNavigationPolicyOptions | undefined;
   let policyKey: string | undefined;
@@ -150,6 +191,13 @@ function createStandingNavigationPolicy() {
       if (key !== policyKey) checkedOrigins.clear();
       policyKey = key;
       policy = next;
+    },
+    current(): BrowserNavigationPolicyOptions | undefined {
+      if (!policy) return undefined;
+      return {
+        standingSsrfPolicy: policy.ssrfPolicy,
+        ...(policy.browserProxyMode ? { browserProxyMode: policy.browserProxyMode } : {}),
+      };
     },
     frameCommitted,
     seed,
@@ -194,6 +242,7 @@ function createStandingNavigationPolicy() {
       frameId?: string;
       mainFrameId?: string;
       pageRequested: boolean;
+      report?: (error: unknown) => void;
     }): Promise<FailureReason | undefined> {
       const { frameId, mainFrameId, pageRequested } = request;
       if (!policy) return undefined;
@@ -217,7 +266,8 @@ function createStandingNavigationPolicy() {
           if (origin !== undefined) checkedOrigins.add(origin);
           return undefined;
         }
-        if (!warned) {
+        if (request.report) request.report(refusal.error);
+        else if (!warned) {
           warned = true;
           console.warn(
             `[browserclaw] stopped a document the page requested between browser actions (${refusal.error instanceof Error ? refusal.error.name : 'error'})`,
@@ -239,17 +289,135 @@ async function settleInterception(target: FenceTarget, method: string, params: R
   }
 }
 
-type TabFence = ReturnType<typeof createTabFence>;
+export function createOpenedTabStanding(opener: PopupOpener): StandingNavigationPolicy {
+  const standing = createStandingNavigationPolicy();
+  const policy = opener.standingPolicy();
+  if (policy) standing.set(policy);
+  return standing;
+}
+
+export interface OpenedDocument {
+  url: string;
+  headers: Record<string, string>;
+  frameId?: string;
+  mainFrameId?: string;
+  pageRequested: boolean;
+  closesTab: boolean;
+}
+
+export interface OpenedDocumentSettlement {
+  continue: () => Promise<void>;
+  stop: () => Promise<void>;
+}
+
+export function decideOpenedDocument(
+  opener: PopupOpener,
+  document: OpenedDocument,
+  standing: StandingNavigationPolicy,
+  settle: OpenedDocumentSettlement,
+): Promise<void> {
+  const chain = async (remaining: FenceInvocation[]): Promise<void> => {
+    if (remaining.length === 0) {
+      await settle.continue();
+      return;
+    }
+    const [invocation, ...rest] = remaining;
+    try {
+      if (invocation.isOpen()) {
+        const next = async (): Promise<void> => {
+          invocation.assertTargetCurrent();
+          await chain(rest);
+        };
+        if (invocation.handleDocument) {
+          await invocation.handleDocument(
+            { continue: next, fallback: next, abort: settle.stop, preserve: settle.stop },
+            { url: () => document.url, isTopLevel: () => false },
+          );
+          return;
+        }
+        await assertBrowserNavigationAllowed({ url: document.url, ...invocation.policy });
+        if (invocation.isOpen()) {
+          await chain(rest);
+          return;
+        }
+      }
+    } catch (error) {
+      invocation.fail(error);
+    }
+    await settle.stop().catch((error: unknown) => {
+      invocation.fail(error);
+    });
+  };
+  const decideStanding = async (): Promise<void> => {
+    const refused = await standing.denial({
+      url: document.url,
+      headers: document.headers,
+      ...(document.frameId !== undefined ? { frameId: document.frameId } : {}),
+      ...(document.mainFrameId !== undefined ? { mainFrameId: document.mainFrameId } : {}),
+      pageRequested: document.pageRequested,
+      ...(document.closesTab ? { report: opener.reportClosedPopup } : {}),
+    });
+    await (refused === undefined ? settle.continue() : settle.stop());
+  };
+  const claiming = opener.claimers();
+  const operation = (claiming.length > 0 ? chain(claiming) : decideStanding()).catch((error: unknown) => {
+    console.warn(
+      `[browserclaw] navigation fence decision failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  });
+  for (const invocation of claiming) invocation.inFlight.add(operation);
+  void operation.then(() => {
+    for (const invocation of claiming) invocation.inFlight.delete(operation);
+    opener.notify();
+  });
+  return operation;
+}
+
+export type TabFence = ReturnType<typeof createTabFence>;
 
 const tabFences = new WeakMap<Page, TabFence>();
 
-function createTabFence(page: Page, session: CDPSession) {
+async function readTargetId(session: Pick<FenceSession, 'send'>): Promise<string | undefined> {
+  const reply = (await session.send('Target.getTargetInfo')) as { targetInfo?: { targetId?: unknown } } | undefined;
+  const targetId = reply?.targetInfo?.targetId;
+  return typeof targetId === 'string' && targetId !== '' ? targetId : undefined;
+}
+
+function popupFenceRegistry(page: Page): PopupFenceRegistry | undefined {
+  const context = page.context() as Partial<BrowserContext>;
+  const browser = typeof context.browser === 'function' ? context.browser() : null;
+  return browser ? popupFenceRegistries.get(browser) : undefined;
+}
+
+function pageOwner(page: Page): FenceOwner {
+  return {
+    isClosed: () => page.isClosed(),
+    onClose: (listener) => {
+      page.on('close', listener);
+      return () => {
+        page.off('close', listener);
+      };
+    },
+  };
+}
+
+export function createTabFence(
+  initialOwner: FenceOwner,
+  session: FenceSession,
+  options: { page?: Page; targetId?: string; birth?: BirthOptions; registry?: PopupFenceRegistry } = {},
+) {
+  const { birth, registry } = options;
+  let owner = initialOwner;
+  let boundPage = options.page;
   let mainFrameId: string | undefined;
+  let committed = birth === undefined;
+  let registeredId: string | undefined;
+  let warnedClosedPopup = false;
   const states = new Map<FenceTarget, TargetState>();
   const invocations = new Set<FenceInvocation>();
   let released: Promise<unknown> = Promise.resolve();
   let change = createDeferred<undefined>();
-  const standing = createStandingNavigationPolicy();
+  const standing = birth ? createOpenedTabStanding(birth.opener) : createStandingNavigationPolicy();
   const notify = (): void => {
     change.resolve(undefined);
     change = createDeferred<undefined>();
@@ -434,6 +602,32 @@ function createTabFence(page: Page, session: CDPSession) {
       const frameId = event.frameId ?? (target.parent ? target.frameId : mainFrameId);
       const pageRequested = standing.pageRequested(frameId, event);
       const claiming = [...invocations].filter((invocation) => invocation.admitsDocuments());
+      if (claiming.length === 0 && birth && !committed) {
+        const closesTab = !target.parent && (event.frameId === undefined || event.frameId === mainFrameId);
+        void decideOpenedDocument(
+          birth.opener,
+          {
+            url: event.request.url,
+            headers: event.request.headers,
+            ...(frameId !== undefined ? { frameId } : {}),
+            ...(mainFrameId !== undefined ? { mainFrameId } : {}),
+            pageRequested,
+            closesTab,
+          },
+          standing,
+          {
+            continue: () => settleInterception(target, 'Fetch.continueRequest', { requestId: event.requestId }),
+            stop: async () => {
+              await settleInterception(target, 'Fetch.failRequest', {
+                requestId: event.requestId,
+                errorReason: 'Aborted',
+              });
+              if (closesTab) await birth.closeTab();
+            },
+          },
+        );
+        return;
+      }
       const operation = (
         claiming.length > 0 ? decide(event, claiming) : decideStanding(target, event, frameId, pageRequested)
       ).catch((error: unknown) => {
@@ -480,17 +674,29 @@ function createTabFence(page: Page, session: CDPSession) {
         }
     }
     notify();
+    // A popup held for its debugger answers renderer commands only after it is released.
+    if (birth && !target.parent) {
+      void target.send('Page.enable').catch((error: unknown) => {
+        if (states.has(target))
+          console.warn(
+            `[browserclaw] could not observe a tab the page opened: ${error instanceof Error ? error.message : String(error)}`,
+          );
+      });
+      await enableFetch(target);
+      return;
+    }
     await target.send('Page.enable');
     if (invocations.size > 0) await enableNetwork(target);
     await enableFetch(target);
   };
   const dispose = (): void => {
-    tabFences.delete(page);
+    if (boundPage) tabFences.delete(boundPage);
+    if (registeredId !== undefined) registry?.unregister(registeredId, opener);
     for (const state of states.values()) state.removeListeners();
     for (const disposer of disposers) disposer();
     disposers.clear();
     states.clear();
-    page.off('close', onPageClose);
+    stopOwning();
     void session.detach().catch(() => undefined);
   };
   const detachTarget = (target: FenceTarget): void => {
@@ -498,7 +704,7 @@ function createTabFence(page: Page, session: CDPSession) {
     states.delete(target);
     if (target.parent && target.frameId !== undefined)
       states.get(target.parent)?.transferredFrames.delete(target.frameId);
-    else if (!page.isClosed()) {
+    else if (!owner.isClosed()) {
       dispose();
       failInvocations(new Error('Browser navigation authority target detached'));
     }
@@ -508,11 +714,7 @@ function createTabFence(page: Page, session: CDPSession) {
   const initialization = new Set<Promise<void>>();
   const disposers = new Set<() => void>();
   const rootEvents = new EventEmitter();
-  const rawSession = session as unknown as {
-    send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
-    on: (event: string, listener: (payload: unknown) => void) => void;
-    off: (event: string, listener: (payload: unknown) => void) => void;
-  };
+  const rawSession = session;
   const rootTarget: FenceTarget = {
     events: rootEvents,
     send: (method, params) => rawSession.send(method, params),
@@ -542,6 +744,7 @@ function createTabFence(page: Page, session: CDPSession) {
   // A main-frame navigation the page requested stays pending here until it commits, stops or its frame goes away.
   let requestSeq = 0;
   const requestedMain = new Map<number, string>();
+  const openingTabs = new Map<object, number>();
   const onRequestedNavigation = (event: { frameId?: string; disposition?: string }): void => {
     if (event.frameId === undefined || event.frameId !== mainFrameId) return;
     if (event.disposition !== undefined && event.disposition !== 'currentTab') return;
@@ -576,7 +779,7 @@ function createTabFence(page: Page, session: CDPSession) {
   });
   // Adapted from ego lite (MIT): src/page-model.ts
   const settle = async (sinceSeq: number, capMs: number): Promise<void> => {
-    if (page.isClosed()) return;
+    if (owner.isClosed()) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const cap = new Promise<'cap'>((resolve) => {
       timer = setTimeout(() => {
@@ -592,13 +795,14 @@ function createTabFence(page: Page, session: CDPSession) {
       ).then(
         () => 'answered' as const,
         (error: unknown) => {
-          if (!page.isClosed() && !isClosedTargetError(error))
+          if (!owner.isClosed() && !isClosedTargetError(error))
             console.warn(`[browserclaw] could not settle the action: ${describeError(error)}`);
           return 'failed' as const;
         },
       );
       if ((await Promise.race([barrier, cap])) !== 'answered') return;
-      const awaitingCommit = (): boolean => !page.isClosed() && [...requestedMain.keys()].some((seq) => seq > sinceSeq);
+      const awaitingCommit = (): boolean =>
+        !owner.isClosed() && [...requestedMain.keys(), ...openingTabs.values()].some((seq) => seq > sinceSeq);
       while (awaitingCommit()) {
         if ((await Promise.race([change.promise.then(() => 'changed' as const), cap])) === 'cap') return;
       }
@@ -613,7 +817,7 @@ function createTabFence(page: Page, session: CDPSession) {
         operation.then(
           () => true,
           (error: unknown) => {
-            if (!page.isClosed() && !isClosedTargetError(error))
+            if (!owner.isClosed() && !isClosedTargetError(error))
               console.warn(`[browserclaw] could not ${action}: ${describeError(error)}`);
             return false;
           },
@@ -644,7 +848,7 @@ function createTabFence(page: Page, session: CDPSession) {
     navigationStopped: boolean;
     pageResponsive: boolean;
   }> => {
-    if (page.isClosed()) return { executionStopped: false, navigationStopped: false, pageResponsive: false };
+    if (owner.isClosed()) return { executionStopped: false, navigationStopped: false, pageResponsive: false };
     const targets = [...states.keys()];
     // Chrome holds a target's renderer commands while its document is pending, so stop that document first.
     const pending = targets.filter((target) => states.get(target)?.documentPending() === true);
@@ -800,8 +1004,61 @@ function createTabFence(page: Page, session: CDPSession) {
     dispose();
     notify();
   };
-  page.on('close', onPageClose);
+  let stopOwning = owner.onClose(onPageClose);
+  const opener: PopupOpener = {
+    claimers: () => {
+      const own = [...invocations].filter((invocation) => invocation.admitsDocuments());
+      return own.length > 0 || !birth || committed ? own : birth.opener.claimers();
+    },
+    standingPolicy: () => standing.current(),
+    reportClosedPopup: (error) => {
+      if (warnedClosedPopup) return;
+      warnedClosedPopup = true;
+      console.warn(
+        `[browserclaw] closed a tab the page opened to a blocked address (${error instanceof Error ? error.name : 'error'})`,
+      );
+    },
+    notify,
+    tabOpening: (tab) => {
+      if (!openingTabs.has(tab)) openingTabs.set(tab, ++requestSeq);
+    },
+    tabSettled: (tab) => {
+      if (openingTabs.delete(tab)) notify();
+    },
+  };
+  if (birth) {
+    const onCommitted = (event: { frame: { id: string; url: string } }): void => {
+      if (event.frame.id !== mainFrameId || !/^https?:/i.test(event.frame.url)) return;
+      committed = true;
+      birth.onSettled();
+    };
+    const onStoppedLoading = (event: { frameId: string }): void => {
+      if (event.frameId === mainFrameId) birth.onSettled();
+    };
+    rootEvents.on('Page.frameNavigated', onCommitted);
+    rootEvents.on('Page.frameStoppedLoading', onStoppedLoading);
+    disposers.add(() => {
+      rootEvents.off('Page.frameNavigated', onCommitted);
+      rootEvents.off('Page.frameStoppedLoading', onStoppedLoading);
+      birth.onSettled();
+    });
+  }
+  const register = async (targetId: string): Promise<void> => {
+    if (!registry) return;
+    registeredId = targetId;
+    await registry.register(targetId, opener);
+  };
   const ready = (async () => {
+    if (birth) {
+      mainFrameId = birth.targetId;
+      await adoptTarget(rootTarget);
+      await register(birth.targetId);
+      return;
+    }
+    if (registry) {
+      const own = options.targetId ?? (await readTargetId(rootTarget));
+      if (own !== undefined) await register(own);
+    }
     const tree = (await rootTarget.send('Page.getFrameTree')) as { frameTree: FrameTree };
     mainFrameId = tree.frameTree.frame.id;
     standing.seed(tree.frameTree);
@@ -816,6 +1073,16 @@ function createTabFence(page: Page, session: CDPSession) {
     standing,
     ready,
     notify,
+    opener,
+    committed: () => committed,
+    bind: (page: Page): void => {
+      if (boundPage === page) return;
+      stopOwning();
+      owner = pageOwner(page);
+      boundPage = page;
+      stopOwning = owner.onClose(onPageClose);
+      if (page.isClosed()) onPageClose();
+    },
     changed: () => change.promise,
     answeredUnlessHeld,
     requestSeq: (): number => requestSeq,
@@ -865,11 +1132,23 @@ export type NavigationAuthorityRelease = ((options?: {
 async function tabFenceFor(page: Page): Promise<TabFence> {
   let fence = tabFences.get(page);
   if (!fence) {
-    const session = await page.context().newCDPSession(page);
+    const registry = popupFenceRegistry(page);
+    const session = (await page.context().newCDPSession(page)) as unknown as FenceSession;
+    const targetId = registry?.hasBirthFences() === true ? await readTargetId(session) : undefined;
     fence = tabFences.get(page);
+    const born = fence === undefined && targetId !== undefined ? registry?.takeBirthFence(targetId) : undefined;
+    if (born) {
+      born.bind(page);
+      tabFences.set(page, born);
+      fence = born;
+    }
     if (fence) void session.detach().catch(() => undefined);
     else {
-      fence = createTabFence(page, session);
+      fence = createTabFence(pageOwner(page), session, {
+        page,
+        ...(targetId !== undefined ? { targetId } : {}),
+        ...(registry ? { registry } : {}),
+      });
       tabFences.set(page, fence);
     }
   }

@@ -1,6 +1,11 @@
 import { describe, it, expect } from 'vitest';
 
-import { buildDomEnrichedLines, mergeSnapshotWithEnrichment, nextRefCounter } from './dom-enrichment.js';
+import {
+  buildDomEnrichedLines,
+  enrichmentAnnotations,
+  enrichmentRole,
+  mergeSnapshotWithEnrichment,
+} from './dom-enrichment.js';
 import type { DomEnrichedElement } from './dom-enrichment.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -378,35 +383,38 @@ describe('mergeSnapshotWithEnrichment', () => {
   });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// nextRefCounter
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('nextRefCounter', () => {
-  it('returns 1 for an empty ref map', () => {
-    expect(nextRefCounter({})).toBe(1);
+describe('enrichmentRole', () => {
+  const element = (extra: Partial<DomEnrichedElement>): DomEnrichedElement => ({
+    ref: 'e1',
+    tagName: 'input',
+    explicitRole: null,
+    id: 'x',
+    inputType: null,
+    dataAttrs: [],
+    ...extra,
   });
 
-  it('returns max ref number + 1', () => {
-    const refs = {
-      e1: { role: 'button' },
-      e5: { role: 'link' },
-      e12: { role: 'textbox' },
-    };
-    expect(nextRefCounter(refs)).toBe(13);
+  it.each([
+    [{ inputType: 'search' }, 'searchbox'],
+    [{ inputType: 'number' }, 'spinbutton'],
+    [{ inputType: 'range' }, 'slider'],
+    [{ inputType: 'text', hasList: true }, 'combobox'],
+    [{ tagName: 'select', multiple: true }, 'listbox'],
+    [{ tagName: 'select', size: 4 }, 'listbox'],
+    [{ tagName: 'select' }, 'combobox'],
+  ] as const)('gives %o the role the aria snapshot prints (%s)', (extra, role) => {
+    expect(enrichmentRole(element(extra))).toBe(role);
   });
 
-  it('handles a ref map with a single entry', () => {
-    expect(nextRefCounter({ e7: { role: 'button' } })).toBe(8);
-  });
-
-  it('is not confused by non-numeric suffixes', () => {
-    // Keys that don't match eN are ignored; only valid eN keys count
-    const refs = {
-      e3: { role: 'button' },
-      ax1: { role: 'generic' }, // aria snapshot ref — different namespace
-    } as Record<string, { role: string }>;
-    // ax1 → parseInt('x1') = NaN → skipped; max is 3
-    expect(nextRefCounter(refs)).toBe(4);
+  it('prints the id and data-* values for the aria line, masked for a sensitive field', () => {
+    const attrs = [{ name: 'data-typed', value: '246810' }];
+    expect(enrichmentAnnotations(element({ id: 'otp', autocomplete: 'one-time-code', dataAttrs: attrs }))).toEqual([
+      '[id="otp"]',
+      '[data-typed="redacted"]',
+    ]);
+    expect(enrichmentAnnotations(element({ id: 'city', inputType: 'text', dataAttrs: attrs }))).toEqual([
+      '[id="city"]',
+      '[data-typed="246810"]',
+    ]);
   });
 });

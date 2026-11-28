@@ -1,22 +1,35 @@
-import type { Frame, Page } from 'playwright-core';
+import type { ElementHandle, Frame, Page } from 'playwright-core';
 
 import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
 import {
   getPageForTargetId,
   ensurePageState,
-  storeRoleRefsForTarget,
   withPlaywrightPageCdpSession,
+  refRegistryFor,
+  createActionDeadline,
+  raceDeadline,
 } from '../connection.js';
-import type { SnapshotResult, AriaSnapshotResult, AriaNode, RoleRefs, SnapshotOptions, SsrfPolicy } from '../types.js';
+import { StaleRefError } from '../errors.js';
+import type { RefEntry } from '../ref-registry.js';
+import { AX_REF_MARKER_ATTRIBUTE, resolveRefLocator } from '../ref-resolver.js';
+import type {
+  SnapshotResult,
+  AriaSnapshotResult,
+  AriaNode,
+  RoleRefs,
+  SnapshotOptions,
+  SsrfPolicy,
+  SnapshotScope,
+} from '../types.js';
 
-import { withSnapshotFrameGuard } from './capture-guard.js';
-import { enrichSnapshotFromDom, mergeSnapshotWithEnrichment, nextRefCounter } from './dom-enrichment.js';
+import { captureAriaSnapshot } from './aria-capture.js';
+import { withSnapshotFrameGuard, withSnapshotNavigationRetry } from './capture-guard.js';
+import { enrichSnapshotFromDom, mergeSnapshotWithEnrichment } from './dom-enrichment.js';
 import { finalizeSnapshot } from './finalize.js';
 import { captureNativeRoleSnapshot } from './native-capture.js';
 import { markNativeRefs } from './native-markers.js';
 import { axValue, type AXNode } from './native-tree.js';
-import { buildRoleSnapshotFromAiSnapshot } from './ref-map.js';
-import { redactSensitiveAXNodeValues, takeRedactedAiSnapshotText } from './sensitive-field-values.js';
+import { redactSensitiveAXNodeValues } from './sensitive-field-values.js';
 
 interface SnapshotPageOptions {
   cdpUrl: string;
@@ -67,136 +80,309 @@ async function resolveSnapshotFrame(
   });
 }
 
+/** The frame an iframe ref shows, found before the capture so the guard can watch it. */
+async function resolveRootContentFrame(
+  page: Page,
+  root: RefEntry,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Frame> {
+  return await withSnapshotFrameGuard({
+    page,
+    frame: root.frame,
+    signal,
+    timeoutMs,
+    run: async (assertCurrent, captureSignal) => {
+      const deadline = createActionDeadline(timeoutMs);
+      const { locator } = await resolveRefLocator(page, root.id, { deadline, signal: captureSignal });
+      const element = await locator.elementHandle({ timeout: deadline.remaining() });
+      try {
+        assertCurrent();
+        const frame = await element.contentFrame();
+        assertCurrent();
+        if (!frame) throw new StaleRefError(root.id, undefined, 'removed');
+        return frame;
+      } finally {
+        await element.dispose();
+      }
+    },
+  });
+}
+
+/** Run attempts of one snapshot one after another on the page, retrying once across a document commit. */
+async function withSnapshotAttempts<T>(
+  opts: SnapshotPageOptions,
+  timeoutMs: number,
+  attempt: (page: Page, remainingMs: number) => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  opts.signal?.throwIfAborted();
+  const first = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: opts.ssrfPolicy });
+  const release = await refRegistryFor(first).lock({ deadline, signal: opts.signal });
+  try {
+    return await withSnapshotNavigationRetry({
+      page: first,
+      deadline,
+      signal: opts.signal,
+      attempt: async () => {
+        // Checked after the lock wait, so the check covers the document this attempt captures.
+        const page = await prepareSnapshotPage(opts);
+        return await attempt(page, Math.max(1, deadline - Date.now()));
+      },
+    });
+  } finally {
+    release();
+  }
+}
+
 /** Capture a native, document-bound AX tree, or preserve Playwright AI refs in aria mode. */
 export async function snapshotRole(
   opts: SnapshotPageOptions & {
     selector?: string;
     frameSelector?: string;
     refsMode?: 'role' | 'aria';
+    scope?: SnapshotScope;
+    root?: string;
+    locators?: boolean;
     maxChars?: number;
     options?: Pick<SnapshotOptions, 'interactive' | 'compact' | 'maxDepth'>;
   },
 ): Promise<SnapshotResult> {
-  const page = await prepareSnapshotPage(opts);
   const timeoutMs = snapshotTimeout(opts.timeoutMs);
-  const deadline = Date.now() + timeoutMs;
   const frameSelector = opts.frameSelector?.trim() ?? '';
   const selector = opts.selector?.trim() ?? '';
   if (opts.refsMode === 'aria' && (selector || frameSelector))
     throw new Error('refs=aria does not support selector/frame snapshots yet.');
-  const frame = await resolveSnapshotFrame(page, frameSelector, timeoutMs, opts.signal);
-  return await withSnapshotFrameGuard({
-    page,
-    frame: opts.refsMode === 'aria' ? undefined : (frame ?? page.mainFrame()),
-    signal: opts.signal,
-    timeoutMs: Math.max(1, deadline - Date.now()),
-    run: async (assertCurrent) => {
-      const sourceUrl = page.url();
-      const remaining = () => {
-        assertCurrent();
-        return Math.max(1, deadline - Date.now());
-      };
-      let built: { snapshot: string; refs: RoleRefs; truncated?: boolean };
-      if (opts.refsMode === 'aria') {
-        built = buildRoleSnapshotFromAiSnapshot(await takeRedactedAiSnapshotText(page, remaining()), opts.options);
-      } else {
-        const locator = (frame ?? page).locator(selector || ':root');
-        if (selector && (await locator.count()) === 0) {
+  if (opts.root !== undefined && (selector || frameSelector))
+    throw new Error('root cannot be combined with selector or frameSelector.');
+  if (opts.scope === 'viewport' && opts.refsMode !== 'aria')
+    throw new Error('scope "viewport" needs the default aria snapshot; role mode supports "full_page" and "subtree".');
+  if (opts.locators === true && opts.refsMode !== 'aria')
+    throw new Error('locators needs the default aria snapshot; role mode does not print locator hints.');
+  return await withSnapshotAttempts(opts, timeoutMs, async (page, remainingMs) => {
+    const deadline = Date.now() + remainingMs;
+    const registry = refRegistryFor(page);
+    const rootEntry = opts.root !== undefined ? registry.entry(opts.root) : undefined;
+    if (opts.root !== undefined && rootEntry?.active !== true) throw registry.staleError(opts.root);
+    const frame =
+      opts.refsMode === 'aria'
+        ? undefined
+        : rootEntry
+          ? rootEntry.frame
+          : await resolveSnapshotFrame(page, frameSelector, remainingMs, opts.signal);
+    const rootContent =
+      opts.refsMode !== 'aria' && rootEntry?.info.role === 'iframe'
+        ? await resolveRootContentFrame(page, rootEntry, Math.max(1, deadline - Date.now()), opts.signal)
+        : undefined;
+    return await withSnapshotFrameGuard({
+      page,
+      frame: opts.refsMode === 'aria' ? undefined : (rootContent ?? frame ?? page.mainFrame()),
+      signal: opts.signal,
+      timeoutMs: Math.max(1, deadline - Date.now()),
+      run: async (assertCurrent, captureSignal) => {
+        const sourceUrl = page.url();
+        const remaining = () => {
           assertCurrent();
-          const empty = finalizeSnapshot(
-            opts.options?.interactive === true ? '(no interactive elements)' : '(empty)',
-            {},
-            opts.maxChars,
-          );
-          storeRoleRefsForTarget({
-            ...opts,
-            page,
-            frame,
-            frameSelector: frameSelector || undefined,
-            refs: {},
-            mode: 'role',
-          });
-          return {
-            ...empty,
-            untrusted: true,
-            contentMeta: { sourceUrl, contentType: 'browser-snapshot', capturedAt: new Date().toISOString() },
-          };
-        }
-        built = await captureNativeRoleSnapshot({
-          page,
-          frame,
-          locator,
-          remaining,
-          assertCurrent,
-          options: opts.options,
+          return Math.max(1, deadline - Date.now());
+        };
+        const meta = () => ({
+          untrusted: true as const,
+          contentMeta: { sourceUrl, contentType: 'browser-snapshot', capturedAt: new Date().toISOString() },
         });
-      }
-      assertCurrent();
-      const enriched = await enrichSnapshotFromDom(page, nextRefCounter(built.refs), {
-        rootSelector: selector,
-        frame,
-        skipNativeMarkedElements: opts.refsMode !== 'aria',
-      });
-      assertCurrent();
-      const merged = mergeSnapshotWithEnrichment(built, enriched);
-      const finalized = finalizeSnapshot(merged.snapshot, merged.refs, opts.maxChars);
-      assertCurrent();
-      storeRoleRefsForTarget({
-        ...opts,
-        page,
-        frame,
-        frameSelector: frameSelector || undefined,
-        refs: finalized.refs,
-        mode: opts.refsMode ?? 'role',
-      });
-      return {
-        ...finalized,
-        ...(built.truncated === true ? { truncated: true } : {}),
-        untrusted: true,
-        contentMeta: { sourceUrl, contentType: 'browser-snapshot', capturedAt: new Date().toISOString() },
-      };
-    },
+        const actionDeadline = createActionDeadline(remaining());
+        const complete = opts.refsMode === 'aria' || (!selector && !frameSelector && opts.root === undefined);
+        const capture = registry.beginCapture({
+          complete,
+          namespace: 'e',
+          ...(opts.root !== undefined ? { spare: 'dom' as const } : {}),
+        });
+        try {
+          if (opts.refsMode === 'aria') {
+            const { result } = await captureAriaSnapshot({
+              page,
+              capture,
+              options: { ...opts.options, scope: opts.scope, root: opts.root, locators: opts.locators },
+              maxChars: opts.maxChars,
+              deadline: actionDeadline,
+              signal: captureSignal,
+              assertCurrent,
+            });
+            assertCurrent();
+            capture.commit();
+            return { ...result, ...meta() };
+          }
+          const race = <T>(work: Promise<T>, onLate?: (value: T) => void): Promise<T> =>
+            raceDeadline(work, actionDeadline, { signal: captureSignal, onLate });
+          const ownFrame = frame ?? page.mainFrame();
+          const { epoch } = await registry.documentEpoch(ownFrame, race);
+          let rootHandle: ElementHandle | undefined;
+          let locator = (frame ?? page).locator(selector || ':root');
+          let rootFrame = frame;
+          if (rootEntry) {
+            if (!rootEntry.active || rootEntry.epoch !== epoch)
+              throw new StaleRefError(rootEntry.id, undefined, 'document-replaced');
+            if (rootContent) {
+              rootFrame = rootContent;
+              locator = rootContent.locator(':root');
+            } else {
+              const { locator: resolved } = await resolveRefLocator(page, rootEntry.id, {
+                deadline: actionDeadline,
+                signal: captureSignal,
+              });
+              locator = resolved;
+              rootHandle = await resolved.elementHandle({ timeout: remaining() });
+            }
+          }
+          const nativeFrame = rootFrame ?? page.mainFrame();
+          const nativeEpoch =
+            nativeFrame === ownFrame ? epoch : (await registry.documentEpoch(nativeFrame, race)).epoch;
+          try {
+            if (selector && (await race(locator.count())) === 0) {
+              assertCurrent();
+              capture.commit();
+              const empty = finalizeSnapshot(
+                opts.options?.interactive === true ? '(no interactive elements)' : '(empty)',
+                {},
+                opts.maxChars,
+              );
+              return { ...empty, ...meta() };
+            }
+            const built = await captureNativeRoleSnapshot({
+              page,
+              frame: rootFrame,
+              locator,
+              remaining,
+              assertCurrent,
+              options: opts.options,
+              assignRef: (backendNodeId, info) =>
+                capture.register({
+                  kind: 'native',
+                  frame: nativeFrame,
+                  epoch: nativeEpoch,
+                  identity: String(backendNodeId),
+                  backendNodeId,
+                  info,
+                }),
+              keep: () => (complete ? [] : registry.activeNative(nativeFrame, nativeEpoch)),
+              onLost: (refs) => {
+                for (const ref of refs) registry.markRemoved(ref);
+                console.warn(
+                  `[browserclaw] ${String(refs.length)} earlier ref(s) lost their element during the snapshot: ${refs.slice(0, 5).join(', ')}`,
+                );
+              },
+            });
+            assertCurrent();
+            const enriched = await enrichSnapshotFromDom(page, {
+              rootSelector: selector,
+              frame: nativeFrame,
+              skipNativeMarkedElements: true,
+              capture,
+              deadline: actionDeadline,
+              signal: captureSignal,
+              ...(rootHandle ? { rootHandle } : {}),
+            });
+            assertCurrent();
+            const merged = mergeSnapshotWithEnrichment(built, enriched);
+            const finalized = finalizeSnapshot(merged.snapshot, merged.refs, opts.maxChars);
+            assertCurrent();
+            capture.commit();
+            return {
+              ...finalized,
+              ...(built.truncated === true ? { truncated: true } : {}),
+              ...meta(),
+            };
+          } finally {
+            await rootHandle?.dispose().catch((error: unknown) => {
+              console.warn(
+                `[browserclaw] could not release a snapshot root (${error instanceof Error ? error.name : 'error'})`,
+              );
+            });
+          }
+        } finally {
+          capture.abandon();
+        }
+      },
+    });
   });
 }
 
+const TEXT_AX_ROLES = new Set(['StaticText', 'InlineTextBox', 'LineBreak', 'RootWebArea', 'WebArea']);
+
 /** Capture and bind a raw accessibility tree through one owned, bounded CDP session. */
 export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number }): Promise<AriaSnapshotResult> {
-  const page = await prepareSnapshotPage(opts);
   const timeoutMs = snapshotTimeout(opts.timeoutMs);
   const limit = Math.max(1, Math.min(2000, Math.floor(opts.limit ?? 500)));
-  return await withSnapshotFrameGuard({
-    page,
-    frame: page.mainFrame(),
-    signal: opts.signal,
-    timeoutMs,
-    run: async (assertCurrent) => {
-      const sourceUrl = page.url();
-      const { nodes, refs } = await withPlaywrightPageCdpSession(
-        page,
-        async (session) => {
-          await session.send('Accessibility.enable');
-          const response = await session.send('Accessibility.getFullAXTree');
-          await redactSensitiveAXNodeValues(session, response.nodes);
-          assertCurrent();
-          const nodes = formatAriaNodes(response.nodes, limit);
-          const backendRefs = nodes.flatMap((node) =>
-            node.backendDOMNodeId !== undefined && node.backendDOMNodeId > 0
-              ? [{ ref: node.ref, backendDOMNodeId: node.backendDOMNodeId }]
-              : [],
+  return await withSnapshotAttempts(opts, timeoutMs, async (page, remainingMs) => {
+    const registry = refRegistryFor(page);
+    const frame = page.mainFrame();
+    return await withSnapshotFrameGuard({
+      page,
+      frame,
+      signal: opts.signal,
+      timeoutMs: remainingMs,
+      run: async (assertCurrent, captureSignal) => {
+        const sourceUrl = page.url();
+        const deadline = createActionDeadline(remainingMs);
+        const { epoch } = await registry.documentEpoch(frame, (work, onLate) =>
+          raceDeadline(work, deadline, { signal: captureSignal, onLate }),
+        );
+        const capture = registry.beginCapture({ complete: true, namespace: 'ax' });
+        try {
+          const nodes = await withPlaywrightPageCdpSession(
+            page,
+            async (session) => {
+              await session.send('Accessibility.enable');
+              const response = await session.send('Accessibility.getFullAXTree');
+              await redactSensitiveAXNodeValues(session, response.nodes);
+              assertCurrent();
+              const nodes = formatAriaNodes(response.nodes, limit);
+              const markable = nodes.flatMap((node) =>
+                node.backendDOMNodeId !== undefined && node.backendDOMNodeId > 0 && !TEXT_AX_ROLES.has(node.role)
+                  ? [{ ref: node.ref, backendDOMNodeId: node.backendDOMNodeId }]
+                  : [],
+              );
+              const marked = await markNativeRefs({
+                session,
+                attribute: AX_REF_MARKER_ATTRIBUTE,
+                refs: markable,
+                assertCurrent,
+              });
+              const unmarked = markable.length - markable.filter(({ ref }) => marked.has(ref)).length;
+              if (unmarked > 0)
+                console.warn(
+                  `[browserclaw] ${String(unmarked)} ariaSnapshot node(s) could not take a marker; their refs resolve by role and name`,
+                );
+              const refs = buildAriaSnapshotRefs(nodes, marked);
+              for (const node of nodes) {
+                capture.register({
+                  kind: 'ax',
+                  frame,
+                  epoch,
+                  id: node.ref,
+                  identity:
+                    node.backendDOMNodeId !== undefined
+                      ? `${String(node.backendDOMNodeId)}|${refs[node.ref].role}|${refs[node.ref].name ?? ''}`
+                      : `${node.ref}|${refs[node.ref].role}|${refs[node.ref].name ?? ''}`,
+                  ...(node.backendDOMNodeId !== undefined ? { backendNodeId: node.backendDOMNodeId } : {}),
+                  info: refs[node.ref],
+                });
+              }
+              return nodes;
+            },
+            remainingMs,
           );
-          const marked = await markNativeRefs({ session, refs: backendRefs, assertCurrent });
-          return { nodes, refs: buildAriaSnapshotRefs(nodes, marked) };
-        },
-        timeoutMs,
-      );
-      assertCurrent();
-      storeRoleRefsForTarget({ ...opts, page, refs, mode: 'role' });
-      return {
-        nodes,
-        untrusted: true,
-        contentMeta: { sourceUrl, contentType: 'browser-aria-tree', capturedAt: new Date().toISOString() },
-      };
-    },
+          assertCurrent();
+          capture.commit();
+          return {
+            nodes,
+            untrusted: true,
+            contentMeta: { sourceUrl, contentType: 'browser-aria-tree', capturedAt: new Date().toISOString() },
+          };
+        } finally {
+          capture.abandon();
+        }
+      },
+    });
   });
 }
 

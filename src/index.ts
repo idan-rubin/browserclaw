@@ -45,6 +45,7 @@ export {
   BrowserTabNotFoundError,
   BlockedBrowserTargetError,
   StaleRefError,
+  AmbiguousTargetError,
   SnapshotHydrationError,
   NavigationRaceError,
   UnresponsiveCdpTargetError,
@@ -61,6 +62,7 @@ export { pollTargetPresence } from './actions/target-presence.js';
 export type { TargetPresenceOptions } from './actions/target-presence.js';
 export { pressAndHoldViaCdp, uploadViaPlaywright } from './actions/interaction.js';
 export type { UploadOptions } from './actions/upload-files.js';
+export type { StaleRefReason, AmbiguousTargetCandidate } from './errors.js';
 export type { FrameEvalResult } from './actions/evaluate.js';
 export { batchViaPlaywright, executeSingleAction } from './actions/batch.js';
 export type { BatchAction, BatchActionOk, BatchActionResult } from './actions/batch.js';
@@ -72,6 +74,7 @@ export type {
   ConnectOptions,
   SnapshotResult,
   SnapshotOptions,
+  SnapshotScope,
   SnapshotStats,
   UntrustedContentMeta,
   AriaSnapshotResult,

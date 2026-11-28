@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Page } from 'playwright-core';
+import type { Locator, Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as connection from '../connection.js';
@@ -40,9 +40,9 @@ function fixture() {
   });
   vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page as unknown as Page);
   vi.spyOn(connection, 'getRestoredPageForTarget').mockResolvedValue(page as unknown as Page);
-  vi.spyOn(connection, 'refLocator').mockReturnValue({ click, evaluate } as unknown as ReturnType<
-    typeof connection.refLocator
-  >);
+  vi.spyOn(connection, 'resolveRefLocator').mockResolvedValue({
+    locator: { click, evaluate } as unknown as Locator,
+  });
   return {
     page,
     fence,
