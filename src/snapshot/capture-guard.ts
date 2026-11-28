@@ -2,6 +2,10 @@ import type { Frame, Page } from 'playwright-core';
 
 import { NavigationRaceError } from '../errors.js';
 
+const MIN_RETRY_BUDGET_MS = 500;
+const COMMIT_WAIT_MS = 1000;
+const COMMIT_RACE = /Execution context was destroyed|Frame was detached|Cannot find context with specified id/i;
+
 /** Keep every stage of a capture bound to the same document, including same-URL reloads. */
 export async function withSnapshotFrameGuard<T>(opts: {
   page: Page;
@@ -9,21 +13,25 @@ export async function withSnapshotFrameGuard<T>(opts: {
   timeoutMs?: number;
   sourceUrl?: string;
   signal?: AbortSignal;
-  run: (assertCurrent: () => void) => Promise<T>;
+  run: (assertCurrent: () => void, captureSignal: AbortSignal) => Promise<T>;
 }): Promise<T> {
   const sourceUrl = opts.sourceUrl ?? opts.page.url();
   const deadline = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
   let current = true;
+  const documentChanged = new AbortController();
+  const captureSignal = opts.signal ? AbortSignal.any([opts.signal, documentChanged.signal]) : documentChanged.signal;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: () => void = () => undefined;
+  const raceError = (cause?: unknown) =>
+    new NavigationRaceError({ fromUrl: sourceUrl, toUrl: opts.page.url(), ...(cause === undefined ? {} : { cause }) });
   const onFrameChanged = (frame: Frame) => {
-    if (!opts.frame || frame === opts.frame || frame === opts.page.mainFrame()) current = false;
+    if (opts.frame && frame !== opts.frame && frame !== opts.page.mainFrame()) return;
+    current = false;
+    documentChanged.abort(raceError());
   };
   const assertCurrent = () => {
     opts.signal?.throwIfAborted();
-    if (!current || opts.frame?.isDetached() === true) {
-      throw new NavigationRaceError({ fromUrl: sourceUrl, toUrl: opts.page.url() });
-    }
+    if (!current || opts.frame?.isDetached() === true) throw raceError();
     if (deadline !== undefined && Date.now() >= deadline) throw new Error('Browser snapshot capture timed out.');
   };
   opts.page.on('framenavigated', onFrameChanged);
@@ -43,9 +51,15 @@ export async function withSnapshotFrameGuard<T>(opts: {
       );
     }
     pending.push(
-      Promise.resolve().then(() => {
+      Promise.resolve().then(async () => {
         assertCurrent();
-        return opts.run(assertCurrent);
+        try {
+          return await opts.run(assertCurrent, captureSignal);
+        } catch (error) {
+          if (opts.signal?.aborted === true || error instanceof NavigationRaceError) throw error;
+          if (documentChanged.signal.aborted) throw raceError(error);
+          throw error;
+        }
       }),
     );
     if (opts.timeoutMs !== undefined) {
@@ -65,5 +79,63 @@ export async function withSnapshotFrameGuard<T>(opts: {
     opts.signal?.removeEventListener('abort', onAbort);
     opts.page.off('framenavigated', onFrameChanged);
     opts.page.off('framedetached', onFrameChanged);
+  }
+}
+
+// Adapted from ego lite (MIT): src/page-model.ts
+/** Capture once more when a document commit lands inside the first capture. */
+export async function withSnapshotNavigationRetry<T>(opts: {
+  page: Page;
+  deadline: number;
+  signal?: AbortSignal;
+  attempt: (remainingMs: number) => Promise<T>;
+}): Promise<T> {
+  let committed = false;
+  let onCommitted: () => void = () => undefined;
+  const onFrameNavigated = (frame: Frame) => {
+    if (frame !== opts.page.mainFrame()) return;
+    committed = true;
+    onCommitted();
+  };
+  opts.page.on('framenavigated', onFrameNavigated);
+  try {
+    let first: unknown;
+    try {
+      return await opts.attempt(Math.max(1, opts.deadline - Date.now()));
+    } catch (error) {
+      if (opts.signal?.aborted === true) throw error;
+      const commitRace = error instanceof Error && COMMIT_RACE.test(error.message);
+      if (!(error instanceof NavigationRaceError) && !commitRace) throw error;
+      first = error;
+      // Runtime.executionContextDestroyed reaches us before Page.frameNavigated.
+      const waitMs = Math.min(COMMIT_WAIT_MS, opts.deadline - Date.now() - MIN_RETRY_BUDGET_MS);
+      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Set by the framenavigated listener.
+      if (commitRace && !committed && waitMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, waitMs);
+          onCommitted = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+      if (opts.deadline - Date.now() < MIN_RETRY_BUDGET_MS) throw asRaceError(error);
+      opts.signal?.throwIfAborted();
+    }
+    try {
+      return await opts.attempt(opts.deadline - Date.now());
+    } catch (error) {
+      if (error instanceof Error && !(error instanceof NavigationRaceError) && COMMIT_RACE.test(error.message))
+        throw asRaceError(error, first);
+      throw error;
+    }
+  } finally {
+    opts.page.off('framenavigated', onFrameNavigated);
+  }
+
+  function asRaceError(error: unknown, earlier?: unknown): unknown {
+    if (error instanceof NavigationRaceError || !(error instanceof Error)) return error;
+    const fromUrl = earlier instanceof NavigationRaceError ? earlier.fromUrl : opts.page.url();
+    return new NavigationRaceError({ fromUrl, toUrl: opts.page.url(), cause: error });
   }
 }

@@ -3,6 +3,8 @@ import { EventEmitter } from 'node:events';
 import type { CDPSession, Page } from 'playwright-core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+import type * as Connection from '../connection.js';
+
 import { buildRoleSnapshotFromAriaSnapshot } from './ref-map.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -41,17 +43,15 @@ vi.mock('../actions/navigation.js', () => ({
   assertPageNavigationCompletedSafely: () => Promise.resolve(),
 }));
 
-const { mockGetPageForTargetId, mockWithCdpSession, mockStoreRoleRefsForTarget } = vi.hoisted(() => ({
+const { mockGetPageForTargetId, mockWithCdpSession } = vi.hoisted(() => ({
   mockGetPageForTargetId: vi.fn<(opts: unknown) => Promise<Page>>(),
   mockWithCdpSession: vi.fn(),
-  mockStoreRoleRefsForTarget: vi.fn(),
 }));
 
-vi.mock('../connection.js', () => ({
+vi.mock('../connection.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof Connection>()),
   getPageForTargetId: mockGetPageForTargetId,
   ensurePageState: () => ({}),
-  storeRoleRefsForTarget: mockStoreRoleRefsForTarget,
-  normalizeTimeoutMs: (timeoutMs: number | undefined, fallback: number) => timeoutMs ?? fallback,
   withPlaywrightPageCdpSession: mockWithCdpSession,
   takeAiSnapshotText: () => Promise.resolve(''),
 }));
@@ -59,7 +59,10 @@ vi.mock('../connection.js', () => ({
 const { snapshotAria, snapshotRole } = await import('./aria-snapshot.js');
 
 function makeMockPage(): Page {
-  const frame = { isDetached: () => false };
+  const frame = {
+    isDetached: () => false,
+    evaluateHandle: () => Promise.resolve({ evaluate: () => Promise.resolve(true), dispose: () => Promise.resolve() }),
+  };
   return Object.assign(new EventEmitter(), {
     url: () => 'https://example.test/',
     mainFrame: () => frame,
@@ -87,7 +90,6 @@ describe('snapshotAria timeout', () => {
   beforeEach(() => {
     mockGetPageForTargetId.mockReset();
     mockWithCdpSession.mockReset();
-    mockStoreRoleRefsForTarget.mockReset();
     mockGetPageForTargetId.mockResolvedValue(makeMockPage());
   });
 
@@ -101,7 +103,6 @@ describe('snapshotAria timeout', () => {
       return fn(session);
     });
     await expect(snapshotAria({ cdpUrl: 'test', signal: controller.signal })).rejects.toBe(reason);
-    expect(mockStoreRoleRefsForTarget).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalledWith('DOM.getDocument', expect.anything());
     mockWithCdpSession.mockClear();
     await expect(snapshotAria({ cdpUrl: 'test', signal: controller.signal })).rejects.toBe(reason);
@@ -138,7 +139,6 @@ describe('snapshotAria timeout', () => {
         },
         { timeout: 100 },
       );
-      expect(mockStoreRoleRefsForTarget).not.toHaveBeenCalled();
     } finally {
       release({ contentFrame, dispose });
       await operation.catch(() => undefined);
@@ -158,8 +158,9 @@ describe('snapshotAria timeout', () => {
     );
 
     // The shared bounded helper owns detach, including late session attachment.
-    expect(mockWithCdpSession).toHaveBeenCalledWith(expect.anything(), expect.any(Function), 500);
-    expect(mockStoreRoleRefsForTarget).not.toHaveBeenCalled();
+    const budget = mockWithCdpSession.mock.calls[0]?.[2] as number;
+    expect(budget).toBeLessThanOrEqual(500);
+    expect(budget).toBeGreaterThan(400);
   });
 
   it('resolves and does not force-detach when the tree returns before the timeout', async () => {
@@ -170,7 +171,6 @@ describe('snapshotAria timeout', () => {
 
     expect(result.nodes).toEqual([]);
     expect(detach).not.toHaveBeenCalled();
-    expect(mockStoreRoleRefsForTarget).toHaveBeenCalledTimes(1);
   });
 
   it('uses a bounded 5000ms default when timeoutMs is omitted', async () => {
@@ -181,6 +181,8 @@ describe('snapshotAria timeout', () => {
 
     expect(result.nodes).toEqual([]);
     expect(detach).not.toHaveBeenCalled();
-    expect(mockWithCdpSession).toHaveBeenCalledWith(expect.anything(), expect.any(Function), 5000);
+    const budget = mockWithCdpSession.mock.calls[0]?.[2] as number;
+    expect(budget).toBeLessThanOrEqual(5000);
+    expect(budget).toBeGreaterThan(4900);
   });
 });

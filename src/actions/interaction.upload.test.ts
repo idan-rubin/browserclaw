@@ -13,7 +13,8 @@ vi.mock('../connection.js', async (importOriginal) => ({
   ...(await importOriginal<typeof Connection>()),
   getPageForTargetId: mocks.page,
   getRestoredPageForTarget: mocks.restored,
-  refLocator: mocks.locator,
+  resolveRefLocator: (page: unknown, ref: string) =>
+    Promise.resolve().then(() => ({ locator: mocks.locator(page, ref) as unknown })),
 }));
 vi.mock('./upload-files.js', async (importOriginal) => ({
   ...(await importOriginal<typeof UploadFiles>()),

@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 
-import type { Page } from 'playwright-core';
+import type { Locator, Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as connection from '../connection.js';
@@ -40,9 +40,9 @@ describe('evaluate navigation guard lifetime', () => {
       context: () => ({ newCDPSession: fence.newCDPSession }),
     }) as unknown as Page;
     vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page);
-    vi.spyOn(connection, 'refLocator').mockReturnValue({ evaluate } as unknown as ReturnType<
-      typeof connection.refLocator
-    >);
+    vi.spyOn(connection, 'resolveRefLocator').mockResolvedValue({
+      locator: { evaluate } as unknown as Locator,
+    });
     vi.spyOn(connection, 'tryTerminateExecutionForPage').mockResolvedValue(undefined);
     const controller = new AbortController();
     const reason = new Error('cancel before dispatch');
@@ -95,9 +95,9 @@ describe('evaluate navigation guard lifetime', () => {
       context: () => ({ newCDPSession: fence.newCDPSession }),
     }) as unknown as Page;
     vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page);
-    vi.spyOn(connection, 'refLocator').mockReturnValue({ evaluate } as unknown as ReturnType<
-      typeof connection.refLocator
-    >);
+    vi.spyOn(connection, 'resolveRefLocator').mockResolvedValue({
+      locator: { evaluate } as unknown as Locator,
+    });
     const terminate = vi
       .spyOn(connection, 'tryTerminateExecutionForPage')
       .mockRejectedValue(new Error('CDP unavailable'));

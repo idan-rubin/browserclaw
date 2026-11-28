@@ -1,104 +1,22 @@
-import type { Frame, Page } from 'playwright-core';
+import type { Frame, JSHandle, Locator, Page } from 'playwright-core';
 
-import { StaleRefError } from './errors.js';
+import { waitForTargetPresence } from './actions/target-presence.js';
+import { AmbiguousTargetError, StaleRefError, formatAmbiguousCandidates } from './errors.js';
+import { resolveLocatorHint } from './locator-hint.js';
 import { ensurePageState, getPageState } from './page-utils.js';
-import type { RoleRefs } from './types.js';
-
-// ── Ref cache: keyed by "cdpUrl::targetId" ──
-
-const REFS_STALENESS_THRESHOLD_MS = 30_000;
-
-const roleRefsByTarget = new Map<
-  string,
-  {
-    refs: RoleRefs;
-    frameSelector?: string;
-    mode?: 'role' | 'aria';
-    storedAt: number;
-  }
->();
-// FIFO eviction (not LRU) — sufficient because refs are short-lived and frequently
-// overwritten per-target. An LRU would add complexity without meaningful benefit here.
-const MAX_ROLE_REFS_CACHE = 50;
+import { RefRegistry, refIdIssued, type RefEntry } from './ref-registry.js';
+import { describeTargetCandidates } from './target-candidates.js';
+import type { RoleRefInfo } from './types.js';
 
 export function normalizeCdpUrl(raw: string): string {
   return raw.replace(/\/$/, '');
 }
 
-function roleRefsKey(cdpUrl: string, targetId: string): string {
-  return `${normalizeCdpUrl(cdpUrl)}::${targetId}`;
-}
-
-// ── Role Refs Storage ──
-
-/**
- * Remember role refs in the target cache (without storing on page state).
- * Used to persist refs across page reconnections.
- */
-export function rememberRoleRefsForTarget(opts: {
-  cdpUrl: string;
-  targetId: string;
-  refs: RoleRefs;
-  frameSelector?: string;
-  mode?: 'role' | 'aria';
-}): void {
-  const targetId = opts.targetId.trim();
-  if (targetId === '') return;
-  roleRefsByTarget.set(roleRefsKey(opts.cdpUrl, targetId), {
-    refs: opts.refs,
-    ...(opts.frameSelector !== undefined && opts.frameSelector !== '' ? { frameSelector: opts.frameSelector } : {}),
-    ...(opts.mode !== undefined ? { mode: opts.mode } : {}),
-    storedAt: Date.now(),
-  });
-  while (roleRefsByTarget.size > MAX_ROLE_REFS_CACHE) {
-    const first = roleRefsByTarget.keys().next();
-    if (first.done === true) break;
-    roleRefsByTarget.delete(first.value);
-  }
-}
-
-export function storeRoleRefsForTarget(opts: {
-  page: Page;
-  cdpUrl: string;
-  targetId?: string;
-  refs: RoleRefs;
-  frameSelector?: string;
-  frame?: Frame;
-  mode: 'role' | 'aria';
-}): void {
-  if (opts.frameSelector !== undefined && opts.frameSelector !== '' && !opts.frame) {
-    throw new Error('Frame-scoped role refs require their resolved frame.');
-  }
-  const state = ensurePageState(opts.page);
-  state.roleRefs = opts.refs;
-  state.roleRefsFrameSelector = opts.frameSelector;
-  state.roleRefsFrame = opts.frame;
-  state.roleRefsMode = opts.mode;
-  state.roleRefsStoredAt = Date.now();
-
-  if (opts.targetId === undefined || opts.targetId.trim() === '') return;
-  if (opts.frame) {
-    roleRefsByTarget.delete(roleRefsKey(opts.cdpUrl, opts.targetId.trim()));
-    return;
-  }
-  rememberRoleRefsForTarget({
-    cdpUrl: opts.cdpUrl,
-    targetId: opts.targetId,
-    refs: opts.refs,
-    frameSelector: opts.frameSelector,
-    mode: opts.mode,
-  });
-}
-
-/**
- * Clear role refs for all targets associated with a CDP URL.
- * Called when a browser disconnects.
- */
-export function clearRoleRefsForCdpUrl(cdpUrl: string): void {
-  const normalized = normalizeCdpUrl(cdpUrl);
-  for (const key of roleRefsByTarget.keys()) {
-    if (key.startsWith(normalized + '::')) roleRefsByTarget.delete(key);
-  }
+/** The page's ref registry, created on first use. */
+export function refRegistryFor(page: Page): RefRegistry {
+  const state = ensurePageState(page);
+  state.refs ??= new RefRegistry();
+  return state.refs;
 }
 
 // ── Ref Parsing ──
@@ -153,51 +71,269 @@ export function resolveBoundedDelayMs(value: number | undefined, label: string, 
   return normalized;
 }
 
-// ── Ref Locator ──
+// ── Action deadline ──
 
-const AX_REF_PATTERN = /^ax\d+$/;
-export const BROWSER_REF_MARKER_ATTRIBUTE = 'data-browserclaw-ref';
+/** One budget shared by ref resolution, target search and Playwright's own timeout. */
+export interface ActionDeadline {
+  readonly timeoutMs: number;
+  readonly at: number;
+  /** Milliseconds left, at least 1 (Playwright treats 0 as no timeout). */
+  remaining(): number;
+}
 
-export function refLocator(page: Page, ref: string) {
-  const normalized = ref.startsWith('@') ? ref.slice(1) : ref.startsWith('ref=') ? ref.slice(4) : ref;
-  if (normalized.trim() === '') throw new Error('ref is required');
+export function createActionDeadline(timeoutMs: number): ActionDeadline {
+  const at = Date.now() + timeoutMs;
+  return {
+    timeoutMs,
+    at,
+    remaining: () => Math.max(1, at - Date.now()),
+  };
+}
 
-  if (/^e\d+$/.test(normalized) || AX_REF_PATTERN.test(normalized)) {
-    const state = getPageState(page);
+export function interactionDeadline(timeoutMs?: number): ActionDeadline {
+  return createActionDeadline(resolveInteractionTimeoutMs(timeoutMs));
+}
 
-    // Warn if refs are stale
-    if (state?.roleRefsStoredAt !== undefined) {
-      const ageMs = Date.now() - state.roleRefsStoredAt;
-      if (ageMs > REFS_STALENESS_THRESHOLD_MS && state.roleRefsStaleWarned !== state.roleRefsStoredAt) {
-        state.roleRefsStaleWarned = state.roleRefsStoredAt;
-        console.warn(
-          `[browserclaw] refs are ${String(Math.round(ageMs / 1000))}s old — consider re-snapshotting for fresh refs`,
+const deadlineErrors = new WeakSet<Error>();
+
+/** Worded like Playwright's timeout, so `toAIFriendlyError` keeps today's timeout message. */
+export function deadlineExceededError(deadline: ActionDeadline): Error {
+  const error = new Error(`Timeout ${String(deadline.timeoutMs)}ms exceeded.`);
+  deadlineErrors.add(error);
+  return error;
+}
+
+export function isDeadlineExceededError(error: unknown): boolean {
+  return error instanceof Error && deadlineErrors.has(error);
+}
+
+/** Race page work against the deadline and the caller's signal; work that loses is observed, never left unhandled. */
+export async function raceDeadline<T>(
+  work: Promise<T>,
+  deadline: ActionDeadline,
+  opts: { signal?: AbortSignal; onLate?: (value: T) => void } = {},
+): Promise<T> {
+  const signal = opts.signal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    signal?.throwIfAborted();
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => {
+            reject(deadlineExceededError(deadline));
+          },
+          Math.max(0, deadline.at - Date.now()),
         );
-      }
-    }
-
-    const info = state?.roleRefs?.[normalized];
-    // Never re-resolve an iframe selector: it could now identify a replacement frame.
-    if (state?.roleRefsFrameSelector !== undefined && state.roleRefsFrameSelector !== '' && !state.roleRefsFrame) {
-      throw new StaleRefError(normalized);
-    }
-    const scope = state?.roleRefsFrame ?? page;
-
-    if (info?.selector !== undefined && info.selector !== '') {
-      return scope.locator(info.selector);
-    }
-
-    if (state?.roleRefsMode === 'aria' && !AX_REF_PATTERN.test(normalized)) {
-      return scope.locator(`aria-ref=${normalized}`);
-    }
-
-    if (!info) throw new StaleRefError(normalized);
-
-    if (info.domMarker === true) return scope.locator(`[${BROWSER_REF_MARKER_ATTRIBUTE}="${normalized}"]`);
-    const role = info.role as Parameters<Page['getByRole']>[0];
-    const locator = scope.getByRole(role, { name: info.name ?? /^$|^.{901,}$/s, exact: true });
-    return info.nth !== undefined ? locator.nth(info.nth) : locator;
+        if (signal) {
+          onAbort = () => {
+            reject(signal.reason as Error);
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } catch (error) {
+    work.then(
+      (value) => {
+        opts.onLate?.(value);
+      },
+      (late: unknown) => {
+        if (late !== error)
+          console.warn(
+            `[browserclaw] a page query failed after its deadline (${late instanceof Error ? late.name : 'error'})`,
+          );
+      },
+    );
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
   }
+}
 
-  return page.locator(`aria-ref=${normalized}`);
+// ── Ref resolution ──
+
+export const BROWSER_REF_MARKER_ATTRIBUTE = 'data-browserclaw-ref';
+export const AX_REF_MARKER_ATTRIBUTE = 'data-browserclaw-ax-ref';
+export const DOM_REF_STAMP_ATTRIBUTE = 'data-bc-ref';
+const UNNAMED = /^$|^.{901,}$/s;
+
+export function normalizeRef(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.startsWith('@') ? trimmed.slice(1) : trimmed.startsWith('ref=') ? trimmed.slice(4) : trimmed;
+}
+
+type RoleName = Parameters<Page['getByRole']>[0];
+
+export interface ResolvedRef {
+  locator: Locator;
+  info?: RoleRefInfo;
+}
+
+export interface ResolveRefOptions {
+  deadline: ActionDeadline;
+  signal?: AbortSignal;
+}
+
+/** Elements with this role and exact accessible name; no name matches unnamed elements. */
+export function roleMatchLocator(scope: Page | Frame, role: string, name?: string): Locator {
+  return scope.getByRole(role as RoleName, { name: name !== undefined && name !== '' ? name : UNNAMED, exact: true });
+}
+
+/** The ref's locator before uniqueness checks; `role` refs still need `nth(occurrence)`. */
+export function entryLocator(entry: RefEntry): Locator {
+  switch (entry.kind) {
+    case 'aria':
+      // `:root >>` skips Playwright's frame-prefix jump, which rejects prefixes from a bfcache-restored page.
+      return entry.frame.locator(`:root >> aria-ref=${entry.pwRef ?? ''}`);
+    case 'native':
+      return entry.frame.locator(`[${BROWSER_REF_MARKER_ATTRIBUTE}="${entry.id}"]`);
+    case 'dom':
+      return entry.frame.locator(`[${DOM_REF_STAMP_ATTRIBUTE}="${entry.id}"]`);
+    case 'ax':
+      return entry.info.domMarker === true
+        ? entry.frame.locator(`[${AX_REF_MARKER_ATTRIBUTE}="${entry.id}"]`)
+        : roleMatchLocator(entry.frame, entry.info.role, entry.info.name);
+    case 'role':
+      return roleMatchLocator(entry.frame, entry.roleMatch?.role ?? entry.info.role, entry.roleMatch?.name);
+  }
+}
+
+function staleRef(id: string, reason: ConstructorParameters<typeof StaleRefError>[2]): StaleRefError {
+  return new StaleRefError(id, undefined, reason);
+}
+
+function isAbort(error: unknown, signal?: AbortSignal): boolean {
+  return signal?.aborted === true && error === signal.reason;
+}
+
+/** Count the ref's matches in the document it was captured from; a different document is `document-replaced`. */
+async function countInDocument(
+  registry: RefRegistry,
+  entry: RefEntry,
+  locator: Locator,
+  opts: ResolveRefOptions,
+): Promise<number> {
+  if (registry.unverified(entry.frame)) {
+    const race = <T>(work: Promise<T>, onLate?: (value: T) => void) =>
+      raceDeadline(work, opts.deadline, { signal: opts.signal, onLate });
+    if ((await registry.documentEpoch(entry.frame, race)).epoch !== entry.epoch)
+      throw staleRef(entry.id, 'document-replaced');
+  }
+  const doc: JSHandle<Document> | undefined = registry.document(entry.frame, entry.epoch);
+  if (!doc) throw staleRef(entry.id, 'document-replaced');
+  const navigations = registry.navigationCount(entry.frame);
+  let count: number | undefined;
+  let failure: unknown;
+  try {
+    // The aria-ref engine lives in Playwright's utility world, so that kind counts there and re-checks the document.
+    count =
+      entry.kind === 'aria'
+        ? await raceDeadline(locator.count(), opts.deadline, opts)
+        : await raceDeadline(
+            locator.evaluateAll((elements, current) => (current === document ? elements.length : -1), doc),
+            opts.deadline,
+            opts,
+          );
+  } catch (error) {
+    if (isDeadlineExceededError(error) || isAbort(error, opts.signal)) throw error;
+    failure = error;
+  }
+  if (count === -1) {
+    registry.documentReplaced(entry.frame, entry.epoch);
+    throw staleRef(entry.id, 'document-replaced');
+  }
+  if (count === undefined || registry.navigationCount(entry.frame) !== navigations) {
+    if (entry.frame.isDetached()) {
+      registry.frameDetached(entry.frame);
+      throw staleRef(entry.id, 'frame-detached');
+    }
+    const current = await raceDeadline(
+      doc.evaluate((value) => value === document),
+      opts.deadline,
+      opts,
+    ).catch((error: unknown) => {
+      if (isDeadlineExceededError(error) || isAbort(error, opts.signal)) throw error;
+      return false;
+    });
+    if (!current) {
+      registry.documentReplaced(entry.frame, entry.epoch);
+      throw staleRef(entry.id, 'document-replaced');
+    }
+  }
+  if (count === undefined) throw failure;
+  return count;
+}
+
+async function ambiguousRef(entry: RefEntry, locator: Locator, count: number, opts: ResolveRefOptions) {
+  const candidates = await describeTargetCandidates(entry.frame, locator, opts);
+  return new AmbiguousTargetError({
+    target: `ref ${entry.id}`,
+    count,
+    candidates,
+    message: `ref ${entry.id} matched ${String(count)} elements (its marker was copied). ${formatAmbiguousCandidates(candidates, count)} Take a new snapshot.`,
+  });
+}
+
+/**
+ * Resolve a ref from a snapshot (`e12`, `ax3`) or a locator hint (`loc=…`) to a locator that
+ * matches exactly that element, failing at once with `StaleRefError` when it is gone.
+ */
+export async function resolveRefLocator(page: Page, ref: string, opts: ResolveRefOptions): Promise<ResolvedRef> {
+  const id = normalizeRef(ref);
+  if (id === '') throw new Error('ref is required');
+  opts.signal?.throwIfAborted();
+  if (id.startsWith('loc=')) return { locator: await resolveLocatorHint(page, id, opts) };
+  if (!/^(?:e|ax)\d+$/.test(id)) {
+    throw new StaleRefError(
+      id,
+      /^f\d+e\d+$/.test(id)
+        ? `Unknown ref ${id}: refs are now plain eN. Take a new snapshot and use a ref from it.`
+        : undefined,
+      'unknown',
+    );
+  }
+  const registry = getPageState(page)?.refs;
+  const entry = registry?.entry(id);
+  if (!registry || entry?.active !== true)
+    throw registry ? registry.staleError(id) : staleRef(id, refIdIssued(id) ? 'expired' : 'unknown');
+  if (entry.frame.isDetached()) {
+    registry.frameDetached(entry.frame);
+    throw staleRef(id, 'frame-detached');
+  }
+  const locator = entryLocator(entry);
+  if (entry.kind === 'role') {
+    const match = entry.roleMatch;
+    const total = match?.total ?? 1;
+    const count = await waitForTargetPresence(
+      async () => {
+        const found = await countInDocument(registry, entry, locator, opts);
+        return found > 0 ? found : undefined;
+      },
+      { deadline: opts.deadline, signal: opts.signal },
+    );
+    if (count !== total) {
+      registry.markRemoved(id);
+      throw staleRef(id, 'removed');
+    }
+    return { locator: locator.nth(match?.occurrence ?? 0), info: entry.info };
+  }
+  const count = await countInDocument(registry, entry, locator, opts);
+  if (entry.kind === 'ax' && entry.info.domMarker !== true) {
+    const nth = entry.info.nth ?? 0;
+    if (count <= nth) {
+      registry.markRemoved(id);
+      throw staleRef(id, 'removed');
+    }
+    return { locator: locator.nth(nth), info: entry.info };
+  }
+  if (count === 0) {
+    registry.markRemoved(id);
+    throw staleRef(id, 'removed');
+  }
+  if (count > 1) throw await ambiguousRef(entry, locator, count, opts);
+  return { locator, info: entry.info };
 }

@@ -2,7 +2,6 @@ import type { Locator, Page } from 'playwright-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as ConnectionModule from '../connection.js';
-import { ensurePageState } from '../page-utils.js';
 
 import { clickViaPlaywright, fillFormViaPlaywright, typeViaPlaywright } from './interaction.js';
 import type * as NavigationModule from './navigation.js';
@@ -18,7 +17,7 @@ vi.mock('../connection.js', async (importOriginal) => {
   return {
     ...actual,
     getRestoredPageForTarget: mocks.getPage,
-    refLocator: mocks.locator,
+    resolveRefLocator: mocks.locator,
     forceDisconnectPlaywrightConnection: mocks.disconnect,
   };
 });
@@ -37,8 +36,8 @@ describe('native action cancellation', () => {
     vi.clearAllMocks();
   });
 
-  function setLocator(locator: Partial<Locator>) {
-    mocks.locator.mockReturnValue(locator);
+  function setLocator(locator: Partial<Locator>, info?: { role: string; name?: string }) {
+    mocks.locator.mockResolvedValue({ locator, ...(info ? { info } : {}) });
     mocks.getPage.mockResolvedValue({
       url: () => 'about:blank',
       locator: () => locator,
@@ -94,9 +93,8 @@ describe('native action cancellation', () => {
     });
     if (stage === 'after click') evaluate.mockResolvedValueOnce('false');
     const click = vi.fn<Locator['click']>().mockResolvedValue(undefined);
-    setLocator({ evaluate: evaluate as Locator['evaluate'], click });
+    setLocator({ evaluate: evaluate as Locator['evaluate'], click }, { role: 'checkbox', name: 'Check' });
     const page = { url: () => 'about:blank', on: vi.fn() } as unknown as Page;
-    ensurePageState(page).roleRefs = { e1: { role: 'checkbox', name: 'Check' } };
     mocks.getPage.mockResolvedValue(page);
     const controller = new AbortController();
     const reason = new Error('cancel checked read');

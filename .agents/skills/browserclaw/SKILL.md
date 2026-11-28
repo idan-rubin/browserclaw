@@ -46,7 +46,11 @@ try {
 const { snapshot, refs } = await page.snapshot({ interactive: true, compact: true });
 ```
 
-Use `{ interactive: true, compact: true }` when choosing an action: it filters to actionable elements and strips structural noise. For reading page content, use a fuller snapshot or `page.text()`.
+Use `{ interactive: true, compact: true }` when choosing an action: it filters to actionable elements and strips structural noise. Interactive snapshots also list clickable elements that only have a pointer cursor (custom dropdowns, sortable headers). For reading page content, use a fuller snapshot or `page.text()`.
+
+On long pages, act from `snapshot({ scope: 'viewport', interactive: true, compact: true })`: it lists what is on screen, and its last line tells you if there is more above or below. Read or extract with the default full page. Use `snapshot({ root: 'eN' })` to look inside one container or iframe.
+
+If you will reuse a target later (a script, a saved skill, a retry after reload), add `locators: true` and keep the `loc=…` value: it survives reloads. For one-off actions, refs are shorter.
 
 `snapshot` is a text tree:
 
@@ -136,7 +140,7 @@ const buf = await page.screenshot(); // Buffer
 ### Drag / Hover
 
 ```typescript
-await page.drag('e3', 'e8'); // drag e3 onto e8 (use iframe refs for elements inside iframes)
+await page.drag('e3', 'e8'); // drag e3 onto e8
 await page.hover('e2'); // trigger hover menus / tooltips
 ```
 
@@ -145,10 +149,12 @@ await page.hover('e2'); // trigger hover menus / tooltips
 ```typescript
 await page.clickByText('Submit'); // visible text
 await page.clickByText('Save', { exact: true });
-await page.clickByRole('button', 'Create', { index: 1 }); // second match
+await page.clickByRole('button', 'Create', { index: 1 }); // second visible match (0-based)
 await page.clickBySelector('#submit-btn');
 await page.mouseClick(400, 300); // coordinates
 ```
+
+`clickByText` and `clickByRole` search the main frame. An exact match wins; when several visible elements still match, they throw `AmbiguousTargetError` with numbered candidates (`[0] button "Remove"`, …). Retry with `{ index: N }`, or snapshot and click the ref. For an element inside an iframe, snapshot and use its ref.
 
 ### `evaluate` — use it for _reading_, not _acting_
 
@@ -161,24 +167,19 @@ Use `evaluate` to read DOM state (detection, extraction, queries) that native AP
 
 ## Iframes
 
-Elements inside iframes get frame-prefixed refs like `f1e23` (frame 1, element 23). The same element may also have a main-page ref, and both appear on the same snapshot line:
-
-```
-- button "Submit Payment" [ref=e63] [ref=f1e82]
-```
-
-**For actions inside iframes — especially drag — use the iframe ref (`f1e82`), not the main-page ref (`e63`).** Using the main-page ref will timeout.
-
-**The frame number can change between page loads** (`f1` one time, `f2` the next). Match with regex `/f\d+e\d+/`, don't hardcode `f1`.
+Refs inside iframes are ordinary `eN` refs; use them like any other, drag included. They keep working when another frame on the page navigates.
 
 For JS that reads across frames:
 
 ```typescript
 // Runs the function in every frame; each result includes frameUrl and frameName.
-const results = await page.evaluateInAllFrames(`() => {
+const results = await page.evaluateInAllFrames(
+  `() => {
   const el = document.querySelector('input[name="cardnumber"]');
   return el ? el.name : null;
-}`, { timeoutMs: 5000 });
+}`,
+  { timeoutMs: 5000 },
+);
 // results: [{ frameUrl: '...', frameName: '...', result: 'cardnumber' }, ...]
 // Default: one 20-second evaluation budget across all frames; expiry rejects the call.
 ```
@@ -277,7 +278,13 @@ Navigation to private or loopback addresses is blocked by default. For trusted l
 
 ## Recovery
 
-**Click didn't work / ref not found** — re-snapshot (ref is stale), try a different ref, `scrollIntoView(ref)` then click, or fall back to `clickByText(...)` / `clickByRole(...)`.
+**`StaleRefError`** — the element is gone or the page navigated (`err.reason` says which: `removed`, `document-replaced`, `frame-detached`, `expired`). Re-snapshot and use a new ref.
+
+**`AmbiguousTargetError`** — `clickByText` / `clickByRole` matched several elements. Pick one from `err.candidates` and retry with `{ index: N }`, or click a snapshot ref.
+
+**Click didn't work** — try a different ref, `scrollIntoView(ref)` then click, or fall back to `clickByText(...)` / `clickByRole(...)`.
+
+**Snapshot threw `NavigationRaceError`** — the page kept navigating after one automatic retry. `waitFor({ loadState: 'domcontentloaded' })`, then snapshot again.
 
 **Repeated action isn't making progress** — you may be stuck in a loop. Check `page.url()` / `page.title()`, try a different element or navigate away and back.
 
@@ -301,7 +308,7 @@ browserclaw ships only the library primitives: snapshots, clicks, types, `pressA
 ## Key rules
 
 1. **Never guess the API.** When unsure whether a method exists or what it takes, check `node_modules/browserclaw/dist/index.d.ts` or `node_modules/browserclaw/README.md`. Don't invent alternatives.
-2. **Refs are ephemeral.** After navigation or a DOM-changing action, re-snapshot.
+2. **Refs are stable while the element exists.** They expire when it is removed, renamed, or the page navigates; actions then fail at once with `StaleRefError`. A ref for a control Playwright cannot bind (zero-size or `pointer-events: none`) lasts only until the next snapshot. `loc=…` hints outlive navigation; refs do not.
 3. **Use compact interactive snapshots for action selection; use fuller snapshots or `page.text()` for content.**
 4. **Ground extracted values in page data you actually read.** Do not invent values.
 5. **After typing, check for autocomplete before pressing Enter.**

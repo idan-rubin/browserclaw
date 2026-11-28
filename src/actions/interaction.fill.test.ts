@@ -15,7 +15,8 @@ vi.mock('../connection.js', async (importOriginal) => {
   return {
     ...actual,
     getRestoredPageForTarget: mockGetRestoredPageForTarget,
-    refLocator: mockRefLocator,
+    resolveRefLocator: (page: unknown, ref: string) =>
+      Promise.resolve().then(() => ({ locator: mockRefLocator(page, ref) as unknown })),
     resolveInteractionTimeoutMs: mockResolveTimeout,
   };
 });
