@@ -162,6 +162,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   let warn: MockInstance;
   const hits: { method: string; path: string; at: number }[] = [];
   const pages = new Map<string, string>();
+  const redirects = new Map<string, string>();
 
   const secretHits = (): string[] =>
     hits.filter((hit) => hit.path.startsWith('/secret')).map((hit) => `${hit.method} ${hit.path}`);
@@ -170,7 +171,11 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   const closedTabWarnings = (): number => warnings('closed a tab the page opened');
   const tabIds = async (): Promise<Set<string>> => new Set((await browser.tabs()).map((tab) => tab.targetId));
   const newTabs = async (before: Set<string>) => (await browser.tabs()).filter((tab) => !before.has(tab.targetId));
-  const redirectTo = (target: string): string => `/redirect?to=${encodeURIComponent(target)}`;
+  const redirectTo = (target: string): string => {
+    const id = String(redirects.size);
+    redirects.set(id, target);
+    return `/redirect?id=${id}`;
+  };
   const onlyNewTab = async (before: Set<string>) => {
     const tabs = await newTabs(before);
     expect(tabs).toHaveLength(1);
@@ -229,7 +234,8 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
         res.end(`<!doctype html><title>popup fence</title><style>body{margin:0}</style>${body}`);
       };
       if (url.pathname === '/redirect') {
-        res.writeHead(302, { location: url.searchParams.get('to') ?? '/' });
+        const target = redirects.get(url.searchParams.get('id') ?? '');
+        res.writeHead(target === undefined ? 404 : 302, target === undefined ? {} : { location: target });
         res.end();
         return;
       }
@@ -239,9 +245,8 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
         return;
       }
       if (url.pathname.startsWith('/secret')) {
-        const then = url.searchParams.get('then');
         html(
-          `<h1>internal admin</h1>${then === null ? '' : `<script>setTimeout(() => { location.href = ${JSON.stringify(then)}; }, 400);</script>`}`,
+          `<h1>internal admin</h1>${url.pathname === '/secret-first' ? `<script>setTimeout(() => { location.href = '${denied}/secret-later'; }, 400);</script>` : ''}`,
         );
         return;
       }
@@ -519,9 +524,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   });
 
   it('lets an action admit the first document under its own policy but keeps the standing policy', async () => {
-    const page = await openTab(
-      button(`window.open('${denied}/secret-first?then=${encodeURIComponent(`${denied}/secret-later`)}')`),
-    );
+    const page = await openTab(button(`window.open('${denied}/secret-first')`));
     const playwrightPage = await page.playwrightPage();
     const failures: unknown[] = [];
     const release = await installNavigationAuthorityFence(
