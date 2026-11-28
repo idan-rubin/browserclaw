@@ -10,8 +10,6 @@ Contributions welcome! Please:
 
 Integration tests need Chromium: `npx playwright-core install chromium`.
 
-Label your PR (`enhancement`, `bug`, `documentation`, `sync`, `security`, `breaking`, `dependencies`); release notes are grouped by label.
-
 The pre-push hook runs `format:check` and `lint`; `git push --no-verify` skips it.
 
 ## OpenClaw sync: code, docs, and skills

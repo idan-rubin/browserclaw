@@ -291,18 +291,6 @@ describe('agent doc snippets', () => {
 });
 
 describe('repo hygiene', () => {
-  it('release.yml categories use only labels that CONTRIBUTING.md lists', () => {
-    const release = read('.github/release.yml');
-    const categories = release.slice(release.indexOf('categories:'));
-    const labels = [...categories.matchAll(/labels: \[([^\]]*)\]/g)].flatMap((m) =>
-      m[1].split(',').map((label) => label.trim().replace(/^'|'$/g, '')),
-    );
-    const listed = /Label your PR \(([^)]*)\)/.exec(read('CONTRIBUTING.md'))?.[1] ?? '';
-    const allowed = new Set([...listed.matchAll(/`([^`]+)`/g)].map((m) => m[1]));
-    expect(labels.length).toBeGreaterThan(5);
-    for (const label of labels.filter((l) => l !== '*')) expect(allowed.has(label), label).toBe(true);
-  });
-
   it('bug report form requires version, node, os, browser and reproduction', () => {
     const form = read('.github/ISSUE_TEMPLATE/bug_report.yml');
     expect(form).toMatch(/^labels: \[bug\]$/m);
