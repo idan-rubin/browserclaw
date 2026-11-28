@@ -35,7 +35,7 @@ export async function startTestSite(): Promise<TestSite> {
     response.on('close', () => open.delete(response));
     const path = (request.url ?? '/').split('?', 1)[0] ?? '/';
     const handler = routes.get(path);
-    if (handler) handler(request, response);
+    if (typeof handler === 'function') handler(request, response);
     else response.writeHead(404).end('missing');
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -82,6 +82,7 @@ export async function launchScratchBrowser(): Promise<ScratchBrowser> {
     try {
       const browser = await BrowserClaw.launch({
         headless: true,
+        noSandbox: process.platform === 'linux',
         executablePath: realBrowserExecutable,
         userDataDir,
         cdpPort,

@@ -26,9 +26,11 @@ describe('classifyFillOutcome', () => {
   });
 });
 
-function field(readings: string[], before: Partial<FieldState> = {}) {
+function field(readings: string[], before: Partial<FieldState> = {}, focus: boolean[] = []) {
   let reads = 0;
-  const evaluate = vi.fn(() => {
+  let focusChecks = 0;
+  const evaluate = vi.fn((fn: unknown) => {
+    if (String(fn).includes('activeElement')) return Promise.resolve(focus[focusChecks++] ?? true);
     if (reads === 0) {
       reads++;
       return Promise.resolve({ ...input(), ...before });
@@ -42,7 +44,10 @@ function field(readings: string[], before: Partial<FieldState> = {}) {
     fill: vi.fn(() => Promise.resolve()),
     click: vi.fn(() => Promise.resolve()),
   } as unknown as Locator;
-  const keyboard = { press: vi.fn(() => Promise.resolve()), type: vi.fn(() => Promise.resolve()) };
+  const keyboard = {
+    press: vi.fn<(key: string) => Promise<void>>(() => Promise.resolve()),
+    type: vi.fn<(text: string) => Promise<void>>(() => Promise.resolve()),
+  };
   const page = { keyboard } as unknown as Page;
   return { locator, page, keyboard, evaluate };
 }
@@ -80,10 +85,39 @@ describe('fillAndVerify', () => {
       label: 'e2',
       deadline: createActionDeadline(5000),
     }).catch((caught: unknown) => caught);
-    expect(keyboard.type).toHaveBeenCalledWith('hunter2');
+    expect(keyboard.type.mock.calls.map(([typed]) => typed).join('')).toBe('hunter2');
     expect(error).toMatchObject({ name: 'FieldValueRejectedError', outcome: 'empty', attempts: 2 });
     expect((error as Error).message).toContain('expected 7 characters');
     expect((error as Error).message).not.toContain('hunter2');
+  });
+
+  it('does not retry text with a line break, so no Enter is pressed', async () => {
+    const { locator, page, keyboard } = field(['']);
+    const error: unknown = await fillAndVerify({
+      page,
+      locator,
+      text: 'line one\nline two',
+      label: 'e2',
+      deadline: createActionDeadline(5000),
+    }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ name: 'FieldValueRejectedError', outcome: 'empty', attempts: 1 });
+    expect((error as Error).message).toContain('the text has a line break');
+    expect(keyboard.press).not.toHaveBeenCalled();
+    expect(keyboard.type).not.toHaveBeenCalled();
+  });
+
+  it('stops the key-press retry as soon as focus leaves the field', async () => {
+    const { locator, page, keyboard } = field([''], {}, [true, true, false]);
+    const error: unknown = await fillAndVerify({
+      page,
+      locator,
+      text: 'hunter2',
+      label: 'e2',
+      deadline: createActionDeadline(5000),
+    }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ name: 'FieldValueRejectedError', outcome: 'empty', attempts: 1 });
+    expect((error as Error).message).toContain('focus left the field');
+    expect(keyboard.type.mock.calls).toEqual([['h']]);
   });
 
   it('accepts the key-press retry when it works', async () => {

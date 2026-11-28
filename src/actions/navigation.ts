@@ -572,7 +572,6 @@ async function navigationTimeoutError(opts: {
   stopped: boolean;
   timeoutMs: number;
   waitUntil: 'commit' | 'load';
-  cause: unknown;
 }): Promise<NavigationTimeoutError> {
   const currentUrl = opts.page.isClosed() ? '' : opts.page.url();
   const readyState = await readReadyState(opts.page);
@@ -586,12 +585,11 @@ async function navigationTimeoutError(opts: {
     ...(opts.url !== undefined ? { url: describeUrlForError(opts.url) } : {}),
     committed: opts.committed,
     stopped: opts.stopped,
-    currentUrl,
+    currentUrl: currentUrl !== '' ? describeUrlForError(currentUrl) : '',
     readyState,
     timeoutMs: opts.timeoutMs,
     waitUntil: opts.waitUntil,
     message,
-    cause: opts.cause,
   });
 }
 
@@ -677,7 +675,6 @@ async function gotoPageWithNavigationGuard(opts: {
       stopped: cleanupError === undefined,
       timeoutMs: opts.timeoutMs,
       waitUntil: 'commit',
-      cause: navigationError,
     });
   if (navigationFailed) throw toNavigationError(navigationError);
   if (cleanupError !== undefined) throw toNavigationError(cleanupError);
@@ -821,7 +818,6 @@ export async function traverseHistoryViaPlaywright(opts: {
       stopped: !commit.committed(),
       timeoutMs: opts.timeoutMs,
       waitUntil: 'load',
-      cause: error,
     });
   } finally {
     commit.stop();
@@ -1010,7 +1006,6 @@ function closedTabOpenTimeout(error: NavigationTimeoutError): NavigationTimeoutE
     timeoutMs: error.timeoutMs,
     waitUntil: error.waitUntil,
     message: `${subject} timed out after ${String(error.timeoutMs)}ms: ${progress}, so the new tab was closed. The site may be slow or unreachable: check the URL, or retry.`,
-    cause: error.cause,
   });
 }
 

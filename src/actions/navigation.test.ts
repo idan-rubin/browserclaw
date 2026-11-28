@@ -1,3 +1,5 @@
+import { inspect } from 'node:util';
+
 import type { Browser, Page } from 'playwright-core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
@@ -178,7 +180,9 @@ describe('navigateViaPlaywright stop-loading scope', () => {
     await expect(
       navigateViaPlaywright({ cdpUrl: 'http://localhost:9222', targetId: 'T1', url: 'https://example.test/next' }),
     ).rejects.toSatisfy((thrown: unknown) =>
-      thrown instanceof NavigationTimeoutError ? thrown.cause === error : (thrown as Error).message === error.message,
+      thrown instanceof NavigationTimeoutError
+        ? thrown.cause === undefined
+        : (thrown as Error).message === error.message,
     );
     return fence.stops();
   };
@@ -290,7 +294,32 @@ describe('createPageViaPlaywright leak prevention', () => {
     expect((error as Error).message).toContain('the new tab was closed');
     expect((error as Error).message).not.toContain('still on');
     expect((error as Error).message).not.toContain('timeoutMs');
-    expect((error as NavigationTimeoutError).cause).toBe(timeout);
+    expect((error as NavigationTimeoutError).cause).toBeUndefined();
+  });
+
+  it('keeps URL secrets out of a navigation timeout error', async () => {
+    const secretUrl = 'https://agent:hunter2@slow.example/inbox?token=s3cr3t#fragment-k3y';
+    const timeout = Object.assign(new Error(`page.goto: Timeout 30000ms exceeded. navigating to "${secretUrl}"`), {
+      name: 'TimeoutError',
+    });
+    const fence = createFakeNavigationFence({ url: () => secretUrl });
+    const page = buildFakePage({
+      goto: vi.fn().mockRejectedValue(timeout),
+      url: () => secretUrl,
+      context: () => ({ newCDPSession: fence.newCDPSession }),
+    });
+    mockGetPageForTargetId.mockReset();
+    mockGetPageForTargetId.mockResolvedValue(page as unknown as Page);
+
+    const error: unknown = await navigateViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      targetId: 'T1',
+      url: secretUrl,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(NavigationTimeoutError);
+    const shown = inspect(error, { depth: 10 });
+    for (const secret of ['hunter2', 's3cr3t', 'fragment-k3y']) expect(shown).not.toContain(secret);
   });
 
   it('returns the tab on successful navigation without closing it', async () => {

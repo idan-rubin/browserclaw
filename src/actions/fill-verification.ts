@@ -113,7 +113,15 @@ async function settledOutcome(
   return outcome;
 }
 
-function rejectionMessage(label: string, outcome: FieldValueOutcome, text: string, maxLength: number): string {
+const AFTER_RETRY = 'after fill and after a retry with real key presses';
+
+function rejectionMessage(
+  label: string,
+  outcome: FieldValueOutcome,
+  text: string,
+  maxLength: number,
+  attempted: string = AFTER_RETRY,
+): string {
   const expected = `expected ${String(text.length)} characters`;
   const next =
     'The page may need a different input (type(ref, text, { slowly: true }), or click the field first), or it rejects this value.';
@@ -121,12 +129,27 @@ function rejectionMessage(label: string, outcome: FieldValueOutcome, text: strin
     case 'truncated':
       return `Field "${label}" kept only the first ${String(maxLength)} of ${String(text.length)} characters (maxlength ${String(maxLength)}). Shorten the text or use a field that accepts all of it.`;
     case 'empty':
-      return `Field "${label}" did not accept the text: it is still empty after fill and after a retry with real key presses (${expected}). ${next}`;
+      return `Field "${label}" did not accept the text: it is still empty ${attempted} (${expected}). ${next}`;
     case 'unchanged':
-      return `Field "${label}" did not accept the text: it still shows its previous value after fill and after a retry with real key presses (${expected}). ${next}`;
+      return `Field "${label}" did not accept the text: it still shows its previous value ${attempted} (${expected}). ${next}`;
     case 'appended':
-      return `Field "${label}" did not accept the text: the text was added after the existing value instead of replacing it, after fill and after a retry with real key presses (${expected}). ${next}`;
+      return `Field "${label}" did not accept the text: the text was added after the existing value instead of replacing it, ${attempted} (${expected}). ${next}`;
   }
+}
+
+async function fieldHasFocus(locator: Locator, deadline: ActionDeadline): Promise<boolean> {
+  const outcome = await deadline.race(
+    locator.evaluate(
+      (el: Element) => {
+        let active = el.ownerDocument.activeElement;
+        while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+        return active === el && el.ownerDocument.hasFocus();
+      },
+      undefined,
+      { timeout: deadline.remainingMs() },
+    ),
+  );
+  return !outcome.timedOut && outcome.value;
 }
 
 export async function fillAndVerify(opts: {
@@ -143,25 +166,32 @@ export async function fillAndVerify(opts: {
   if (before === undefined || before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
   const first = await settledOutcome(locator, before, text, deadline, label);
   if (first === undefined || !isRejected(first)) return;
-  if (first === 'truncated')
-    throw new FieldValueRejectedError({
+  const { maxLength } = before;
+  const rejected = (outcome: FieldValueOutcome, attempts: number, attempted?: string): FieldValueRejectedError =>
+    new FieldValueRejectedError({
       target: label,
-      outcome: first,
-      attempts: 1,
-      message: rejectionMessage(label, first, text, before.maxLength),
+      outcome,
+      attempts,
+      message: rejectionMessage(label, outcome, text, maxLength, attempted),
     });
+  if (first === 'truncated') throw rejected(first, 1);
+  // Typing a line break presses Enter, which can submit a form.
+  if (/[\r\n]/.test(text))
+    throw rejected(first, 1, 'after fill (not retried with key presses: the text has a line break)');
+  const focusLost = 'after fill (the retry with key presses stopped because focus left the field)';
   signal?.throwIfAborted();
   await locator.click({ timeout: deadline.remainingMs(), signal });
   signal?.throwIfAborted();
+  if (!(await fieldHasFocus(locator, deadline))) throw rejected(first, 1, focusLost);
   await page.keyboard.press('ControlOrMeta+a');
   if (text === '') await page.keyboard.press('Backspace');
-  else await page.keyboard.type(text);
+  else
+    for (const char of text) {
+      signal?.throwIfAborted();
+      if (!(await fieldHasFocus(locator, deadline))) throw rejected(first, 1, focusLost);
+      await page.keyboard.type(char);
+    }
   const second = await settledOutcome(locator, before, text, deadline, label);
   if (second === undefined || !isRejected(second)) return;
-  throw new FieldValueRejectedError({
-    target: label,
-    outcome: second,
-    attempts: 2,
-    message: rejectionMessage(label, second, text, before.maxLength),
-  });
+  throw rejected(second, 2);
 }

@@ -18,7 +18,7 @@ const html = (body: string, head = ''): string =>
 describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chromium through BrowserClaw)', () => {
   let site: TestSite;
   let browser: BrowserClaw;
-  let stop: () => Promise<void>;
+  let stop: (() => Promise<void>) | undefined;
   let cdpUrl: string;
   let page: CrawlPage;
 
@@ -102,7 +102,7 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
   }, 60_000);
 
   afterAll(async () => {
-    await stop();
+    await stop?.();
     await site.close();
   }, 30_000);
 
@@ -341,7 +341,7 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     };
     expect(await errorOf('#short', 'abcdefgh')).toContain('kept only the first 5 of 8 characters');
     const cleared = await errorOf('#reject', 'hunter2');
-    expect(cleared).toContain('still empty');
+    expect(cleared).toContain('still empty after fill and after a retry with real key presses');
     expect(cleared).not.toContain('hunter2');
     await expect(page.batch([{ kind: 'type', selector: '#ok', text: 'fine' }])).resolves.toEqual({
       results: [{ ok: true }],
