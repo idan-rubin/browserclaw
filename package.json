@@ -6,6 +6,9 @@
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "browserclaw": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "import": {
@@ -32,7 +35,10 @@
     "format:check": "prettier --check src/",
     "check-exports": "npx tsx scripts/check-exports.ts",
     "prepublishOnly": "npm run build && npx tsx scripts/check-exports.ts",
-    "test": "vitest run"
+    "test": "vitest run",
+    "sync:agent-skills": "node scripts/sync-agent-skills.mjs",
+    "version": "node scripts/sync-agent-skills.mjs",
+    "prepare": "node scripts/install-git-hooks.mjs"
   },
   "keywords": [
     "browser",

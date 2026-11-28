@@ -79,6 +79,7 @@ export {
   SnapshotHydrationError,
   NavigationRaceError,
   UnresponsiveCdpTargetError,
+  UnknownOptionError,
 } from './errors.js';
 
 /**

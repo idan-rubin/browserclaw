@@ -23,6 +23,7 @@ const REQUIRED_EXPORTS = [
   'STEALTH_SCRIPT',
   'uploadViaPlaywright',
   'UploadOptions',
+  'UnknownOptionError',
 ];
 
 // Methods that must exist on CrawlPage (checked via declaration in the .d.ts)

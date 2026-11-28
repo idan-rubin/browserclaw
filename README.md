@@ -34,6 +34,23 @@ await page.click('e2'); // Click by ref
 await browser.stop();
 ```
 
+### Use it from your coding agent
+
+Claude Code, Codex, Cursor and other coding agents can drive a browser with browserclaw from your project:
+
+```bash
+npm install browserclaw
+npx skills add idan-rubin/browserclaw
+```
+
+Prefer plugins? In Claude Code, `/plugin marketplace add idan-rubin/browserclaw`, then `/plugin install browserclaw@browserclaw`. In Codex, `codex plugin marketplace add idan-rubin/browserclaw`, then `codex plugin add browserclaw@browserclaw`. Then ask your agent: `Use browserclaw to open https://demo.playwright.dev/todomvc, add "Buy milk", and check that it appears.`
+
+The skill has the agent run `npx browserclaw skill`, which prints the guide for the version you installed, and `npx browserclaw help page.click` for any method. Unknown options fail with the right call instead of being ignored.
+
+<!-- demo: coding agent adds a to-do with browserclaw; short screen recording, assets/agent-quickstart.mp4 -->
+
+browserclaw starts its own browser with a separate profile, or `connect()`s to one you started with remote debugging. It is not a desktop browser that works inside your everyday signed-in tabs; for that, see ego lite in the comparison below.
+
 ### Bring your own agent loop — or use ours
 
 browserclaw never calls an LLM or decides anything; you do. The whole integration is snapshot in, ref out, act — here it is wired to a real model. Install `@anthropic-ai/sdk` and set `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` to a model available to your account:
@@ -83,13 +100,13 @@ browserclaw provides browser primitives you can call from an agent loop you alre
 
 Choose by the integration surface your application needs. Competitor details checked against their official documentation on October 10, 2026 (ego lite on November 24, 2026):
 
-| Tool | Integration surface | Action selection |
-| ---- | ------------------- | ---------------- |
-| [browserclaw](https://github.com/idan-rubin/browserclaw) | JS/TS library; caller owns the loop | Snapshot refs → Playwright locators; no model calls inside the library |
-| [browser-use](https://github.com/browser-use/browser-use) | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers |
-| [Stagehand](https://github.com/browserbase/stagehand) | SDK with browser methods and AI primitives; local or Browserbase browsers | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached |
-| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation | Snapshot refs or selectors through Playwright tools |
-| [ego lite](https://github.com/citrolabs/ego-lite) | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
+| Tool                                                          | Integration surface                                                                                                                 | Action selection                                                                                                               |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| [browserclaw](https://github.com/idan-rubin/browserclaw)      | JS/TS library; caller owns the loop                                                                                                 | Snapshot refs → Playwright locators; no model calls inside the library                                                         |
+| [browser-use](https://github.com/browser-use/browser-use)     | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers                                                                      |
+| [Stagehand](https://github.com/browserbase/stagehand)         | SDK with browser methods and AI primitives; local or Browserbase browsers                                                           | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached                         |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation                                                                                    | Snapshot refs or selectors through Playwright tools                                                                            |
+| [ego lite](https://github.com/citrolabs/ego-lite)             | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile       | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
 
 browserclaw exposes snapshots and actions directly in application code. It ships no agent loop or hosted browser service. browser-use, Stagehand, and Playwright MCP also support composing browser operations into your application; their APIs, hosting options, and model involvement differ.
 
@@ -153,7 +170,7 @@ const browser = await BrowserClaw.launch({
   url: 'https://demo.playwright.dev/todomvc', // navigate initial tab (no extra tabs)
   headless: false, // default: false (visible window)
   executablePath: '...', // optional: specific browser path
-  cdpPort: 9222, // default: 9222
+  cdpPort: 9222, // default: first free of 9222-9226, 9229; a busy explicit port throws
   noSandbox: false, // default: false (set true for Docker/CI)
   ignoreHTTPSErrors: false, // default: false (set true for expired local dev certs)
   userDataDir: '...', // optional: custom user data directory
@@ -303,6 +320,7 @@ import {
   SnapshotHydrationError, // snapshot returned without interactive refs
   NavigationRaceError, // the page navigated during an operation
   UnresponsiveCdpTargetError, // a tab never answered while connecting; close it or restart the browser
+  UnknownOptionError, // an option name the method does not know; nothing ran (err.options, err.expected)
 } from 'browserclaw';
 
 try {
@@ -386,6 +404,8 @@ const { nodes } = await page.ariaSnapshot({ limit: 500 });
 
 All actions target elements by ref ID from the most recent snapshot.
 
+Options are checked: an unknown key throws `UnknownOptionError` with the expected call, instead of being ignored. `npx browserclaw help page.click` prints any method's signature and options.
+
 Actions that accept an abort `signal` stop waiting during page selection and before input dispatch. Policy checks already in progress continue in the background so a late denial still quarantines an unsafe document. Once input starts, navigation guards retain ownership until browser work and its policy checks settle.
 
 > **Default timeouts:** 8000 ms for actions (click, type, fill, select, drag), 20000 ms for waits and navigation.
@@ -423,7 +443,7 @@ await page.fill([
 ]);
 ```
 
-`fill()` field types: `'text'` (default) calls Playwright `fill()` with the string value. `'checkbox'` and `'radio'` call `setChecked()` with `force: true` (works on hidden inputs behind custom styling). Truthy values are `true`, `1`, `'1'`, `'true'`. Type can be omitted and defaults to `'text'`. Fields with an empty or whitespace-only ref are silently skipped. `fill()` resolves without a result value.
+`fill()` field types: `'text'` (default) calls Playwright `fill()` with the string value. `'checkbox'` and `'radio'` call `setChecked()` with `force: true` (works on hidden inputs behind custom styling). Truthy values are `true`, `1`, `'1'`, `'true'`. Type can be omitted and defaults to `'text'`. Fields with an empty or whitespace-only ref are silently skipped. `fill()` resolves without a result value. Each field is `{ ref, type?, value? }`; `{ ref, text }` throws `UnknownOptionError`.
 
 `fill()` is the ergonomic form-filling case of the lower-level `batch()`, which runs a heterogeneous sequence of actions (click, mouseClick, type, insertText, press, hover, drag, select, fill, wait, …) in a single call:
 
@@ -707,10 +727,13 @@ const slow = await page.evaluate('() => document.readyState', { timeoutMs: 5000 
 Run JavaScript across the page's frames, including cross-origin iframes, subject to the configured SSRF policy. Results include successful evaluations; blocked frames and ordinary per-frame evaluation failures are skipped. `timeoutMs` sets one total evaluation budget across all frames (default 20 seconds). Exhausting it rejects the call rather than returning partial results.
 
 ```typescript
-const results = await page.evaluateInAllFrames(`() => {
+const results = await page.evaluateInAllFrames(
+  `() => {
   const el = document.querySelector('input[name="cardnumber"]');
   return el ? 'found' : null;
-}`, { timeoutMs: 5000 });
+}`,
+  { timeoutMs: 5000 },
+);
 // Returns: [{ frameUrl: '...', frameName: '...', result: 'found' }, ...]
 ```
 
@@ -780,25 +803,7 @@ No need to install Playwright browsers — browserclaw uses your system's existi
 
 ## Contributing
 
-Contributions welcome! Please:
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b my-feature`)
-3. Make your changes
-4. For code changes, run `npm run format:check && npm run lint && npm run typecheck && npm run build && npm test`
-5. Submit a pull request
-
-### OpenClaw sync: code, docs, and skills
-
-Documentation review is part of every OpenClaw sync. Include any needed updates in the same sync PR:
-
-- Check `README.md`, `PATTERNS.md`, and `examples/` against the resulting Browserclaw API and behavior: signatures, defaults, timeouts, cancellation, security policy, resource ownership, and requirements.
-- Update `.agents/skills/browserclaw/SKILL.md` and `.claude/skills/browserclaw/SKILL.md` together. Keep them byte-for-byte identical; the Claude copy also ships in the npm package.
-- Verify affected snippets against the implementation and exported types. Check skill frontmatter, local links, and `git diff --check`. Code changes still require the full verification commands above.
-- Record the documentation reviewed and any updates in the PR summary and sync run log. If no updates are needed, record that conclusion and its scope.
-- Reuse applicable worktrees, cached releases, and review evidence. Recheck documentation affected by follow-up fixes before pushing them.
-
-A documentation-only follow-up does not require a package version bump.
+See [CONTRIBUTING.md](./CONTRIBUTING.md). Coding agents working on this repo: [AGENTS.md](./AGENTS.md).
 
 ## Acknowledgments
 

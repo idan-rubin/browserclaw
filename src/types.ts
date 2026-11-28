@@ -108,11 +108,11 @@ export interface LaunchOptions {
   headless?: boolean;
   /** Path to a specific browser executable. Auto-detected if omitted. */
   executablePath?: string;
-  /** CDP port to use. Default: `9222` */
+  /** CDP port to use; launch throws if it is already in use. Default: the first free port of 9222-9226 and 9229 */
   cdpPort?: number;
   /** Disable Chrome's sandbox (needed in some Docker/CI environments). Default: `false` */
   noSandbox?: boolean;
-  /** Custom user data directory. Auto-generated if omitted. */
+  /** Custom user data directory. Default: the persistent profile directory for `profileName` */
   userDataDir?: string;
   /** Profile name shown in the Chrome title bar. Default: `'browserclaw'` */
   profileName?: string;
