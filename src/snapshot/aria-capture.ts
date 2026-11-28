@@ -69,7 +69,7 @@ export interface AriaCaptureOptions extends Pick<SnapshotOptions, 'interactive' 
 
 export interface AriaCaptureResult {
   result: SnapshotResult & { stats: SnapshotStats };
-  /** Interactive refs in the whole capture, before any scope cut. */
+  /** Interactive refs in the requested scope, before the role-snapshot filters and the character budget. */
   interactive: number;
 }
 
@@ -327,6 +327,10 @@ export async function captureAriaSnapshot(opts: {
       throw new Error(
         `Ref "${options.root}" cannot be a snapshot root: it is not in the accessibility tree. Use a container ref from the snapshot.`,
       );
+    if (rootEntry.kind === 'native' || rootEntry.kind === 'ax')
+      throw new Error(
+        `Ref "${options.root}" cannot be the root of a default snapshot: it came from ${rootEntry.kind === 'native' ? 'a role-mode snapshot. Use snapshot({ mode: "role", root }), or a' : 'ariaSnapshot(). Use a'} container ref from a default snapshot.`,
+      );
   }
 
   const text = await takeRedactedAiSnapshotText(page, deadline.remaining(), { boxes: true, signal });
@@ -403,10 +407,6 @@ export async function captureAriaSnapshot(opts: {
     assertCurrent();
   }
 
-  const interactive =
-    lines.filter((line) => line.id !== undefined && line.parsed !== null && INTERACTIVE_ROLES.has(line.parsed.role))
-      .length + enriched.items.filter((item) => INTERACTIVE_ROLES.has(enriched.refs[item.ref].role)).length;
-
   let selected = lines.map((_, index) => index);
   let dedent = 0;
   let hint = '';
@@ -437,6 +437,12 @@ export async function captureAriaSnapshot(opts: {
       hint = viewportOverflowHint(metrics, omitted + before - enrichedItems.length);
     }
   }
+
+  const interactive =
+    selected.filter((index) => {
+      const { id, parsed } = lines[index];
+      return id !== undefined && parsed !== null && INTERACTIVE_ROLES.has(parsed.role);
+    }).length + enrichedItems.filter((item) => INTERACTIVE_ROLES.has(enriched.refs[item.ref].role)).length;
 
   const render = () => selected.map((index) => renderLine(lines[index], dedent)).join('\n');
   let built = buildRoleSnapshotFromAiSnapshot(render(), options);

@@ -325,7 +325,10 @@ export interface SnapshotOptions {
    * snapshot. `'subtree'` lists `root` and its descendants.
    */
   scope?: SnapshotScope;
-  /** Ref from an earlier snapshot whose element and descendants to list. Implies `scope: 'subtree'`. */
+  /**
+   * Ref from an earlier snapshot whose element and descendants to list. Implies `scope: 'subtree'`.
+   * A ref from a role-mode snapshot needs `mode: 'role'`.
+   */
   root?: string;
   /**
    * Print a durable locator next to each element that has one, e.g.

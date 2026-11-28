@@ -10,6 +10,7 @@ import {
   raceDeadline,
 } from '../connection.js';
 import { StaleRefError } from '../errors.js';
+import type { RefEntry } from '../ref-registry.js';
 import { AX_REF_MARKER_ATTRIBUTE, resolveRefLocator } from '../ref-resolver.js';
 import type {
   SnapshotResult,
@@ -79,6 +80,35 @@ async function resolveSnapshotFrame(
   });
 }
 
+/** The frame an iframe ref shows, found before the capture so the guard can watch it. */
+async function resolveRootContentFrame(
+  page: Page,
+  root: RefEntry,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Frame> {
+  return await withSnapshotFrameGuard({
+    page,
+    frame: root.frame,
+    signal,
+    timeoutMs,
+    run: async (assertCurrent, captureSignal) => {
+      const deadline = createActionDeadline(timeoutMs);
+      const { locator } = await resolveRefLocator(page, root.id, { deadline, signal: captureSignal });
+      const element = await locator.elementHandle({ timeout: deadline.remaining() });
+      try {
+        assertCurrent();
+        const frame = await element.contentFrame();
+        assertCurrent();
+        if (!frame) throw new StaleRefError(root.id, undefined, 'removed');
+        return frame;
+      } finally {
+        await element.dispose();
+      }
+    },
+  });
+}
+
 /** Run attempts of one snapshot one after another on the page, retrying once across a document commit. */
 async function withSnapshotAttempts<T>(
   opts: SnapshotPageOptions,
@@ -140,9 +170,13 @@ export async function snapshotRole(
         : rootEntry
           ? rootEntry.frame
           : await resolveSnapshotFrame(page, frameSelector, remainingMs, opts.signal);
+    const rootContent =
+      opts.refsMode !== 'aria' && rootEntry?.info.role === 'iframe'
+        ? await resolveRootContentFrame(page, rootEntry, Math.max(1, deadline - Date.now()), opts.signal)
+        : undefined;
     return await withSnapshotFrameGuard({
       page,
-      frame: opts.refsMode === 'aria' ? undefined : (frame ?? page.mainFrame()),
+      frame: opts.refsMode === 'aria' ? undefined : (rootContent ?? frame ?? page.mainFrame()),
       signal: opts.signal,
       timeoutMs: Math.max(1, deadline - Date.now()),
       run: async (assertCurrent, captureSignal) => {
@@ -187,18 +221,14 @@ export async function snapshotRole(
           if (rootEntry) {
             if (!rootEntry.active || rootEntry.epoch !== epoch)
               throw new StaleRefError(rootEntry.id, undefined, 'document-replaced');
-            const { locator: resolved } = await resolveRefLocator(page, rootEntry.id, {
-              deadline: actionDeadline,
-              signal: captureSignal,
-            });
-            if (rootEntry.info.role === 'iframe') {
-              const handle = await resolved.elementHandle({ timeout: remaining() });
-              const content = await handle.contentFrame();
-              await handle.dispose();
-              if (!content) throw new StaleRefError(rootEntry.id, undefined, 'removed');
-              rootFrame = content;
-              locator = content.locator(':root');
+            if (rootContent) {
+              rootFrame = rootContent;
+              locator = rootContent.locator(':root');
             } else {
+              const { locator: resolved } = await resolveRefLocator(page, rootEntry.id, {
+                deadline: actionDeadline,
+                signal: captureSignal,
+              });
               locator = resolved;
               rootHandle = await resolved.elementHandle({ timeout: remaining() });
             }

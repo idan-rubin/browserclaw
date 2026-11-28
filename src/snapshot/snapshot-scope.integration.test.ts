@@ -7,15 +7,30 @@ import { clickViaPlaywright } from '../actions/interaction.js';
 import type * as Connection from '../connection.js';
 import type { SnapshotResult } from '../types.js';
 
-const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
+const mocks = vi.hoisted(() => ({
+  page: vi.fn<() => Promise<Page>>(),
+  beforeEnrichment: vi.fn<() => Promise<void>>(() => Promise.resolve()),
+}));
 vi.mock('../connection.js', async (importOriginal) => ({
   ...(await importOriginal<typeof Connection>()),
   getPageForTargetId: mocks.page,
   getRestoredPageForTarget: mocks.page,
 }));
 
+vi.mock('./dom-enrichment.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof DomEnrichment>();
+  return {
+    ...actual,
+    enrichSnapshotFromDom: async (...args: Parameters<typeof actual.enrichSnapshotFromDom>) => {
+      await mocks.beforeEnrichment();
+      return await actual.enrichSnapshotFromDom(...args);
+    },
+  };
+});
+
 import { snapshotAi } from './ai-snapshot.js';
 import { snapshotRole } from './aria-snapshot.js';
+import type * as DomEnrichment from './dom-enrichment.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
@@ -204,6 +219,44 @@ describe.skipIf(executablePath === undefined)('snapshot scope (real Chromium)', 
     const subtree = await snapshotAi({ cdpUrl: 'test', options: { root: frameRef } });
     expect(subtree.snapshot).toContain('"Inside"');
     expect(subtree.snapshot).not.toContain('"Outside"');
+  });
+
+  it('a default snapshot rejects a role-mode root and keeps the role-mode refs working', async () => {
+    await page.setContent('<nav aria-label="Main"><button onclick="document.title=\'one\'">One</button></nav>');
+    const role = await snapshotRole({ cdpUrl: 'test' });
+    await expect(snapshotAi({ cdpUrl: 'test', options: { root: refOf(role, 'Main') } })).rejects.toThrow(
+      'snapshot({ mode: "role", root })',
+    );
+    await clickViaPlaywright({ cdpUrl: 'test', ref: refOf(role, 'One') });
+    expect(await page.title()).toBe('one');
+  });
+
+  it('waitForHydration counts only the refs in the requested subtree', async () => {
+    await page.setContent('<button>Help</button><section aria-label="Results"><p>Loading</p></section>');
+    const full = await snapshotAi({ cdpUrl: 'test' });
+    const results = /region "Results" \[ref=(e\d+)\]/.exec(full.snapshot)?.[1] ?? '';
+    expect(results).not.toBe('');
+    await expect(
+      snapshotAi({ cdpUrl: 'test', options: { root: results, waitForHydration: 600 } }),
+    ).rejects.toMatchObject({ name: 'SnapshotHydrationError' });
+  });
+
+  it('retries a role-mode iframe subtree when the iframe navigates mid-capture', async () => {
+    await page.setContent('<iframe id="f" srcdoc="<button>Before</button>"></iframe>');
+    await page.frameLocator('#f').getByRole('button', { name: 'Before' }).waitFor();
+    const full = await snapshotAi({ cdpUrl: 'test' });
+    const frameRef = Object.entries(full.refs).find(([, info]) => info.role === 'iframe')?.[0] ?? '';
+    mocks.beforeEnrichment.mockImplementationOnce(async () => {
+      await page.locator('#f').evaluate((frame) => {
+        (frame as HTMLIFrameElement).srcdoc = '<button onclick="parent.document.title=\'after\'">After</button>';
+      });
+      await page.frameLocator('#f').getByRole('button', { name: 'After' }).waitFor();
+    });
+    const subtree = await snapshotRole({ cdpUrl: 'test', root: frameRef });
+    expect(subtree.snapshot).toContain('"After"');
+    expect(subtree.snapshot).not.toContain('"Before"');
+    await clickViaPlaywright({ cdpUrl: 'test', ref: refOf(subtree, 'After') });
+    expect(await page.title()).toBe('after');
   });
 
   it('a stale root fails with StaleRefError', async () => {

@@ -69,7 +69,11 @@ export async function nativeRefLocator(
         if (response.exceptionDetails) throw new Error('Could not verify the native ref in its document.');
         return response.result.value === true;
       } finally {
-        await session.send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => undefined);
+        await session.send('Runtime.releaseObject', { objectId: object.objectId }).catch((error: unknown) => {
+          console.warn(
+            `[browserclaw] could not release a ref's element (${error instanceof Error ? error.name : 'error'})`,
+          );
+        });
       }
     },
     remaining(),
