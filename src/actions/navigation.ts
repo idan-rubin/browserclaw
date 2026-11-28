@@ -26,6 +26,7 @@ import {
   clearBlockedPageRef,
   clearBlockedTarget,
 } from '../connection.js';
+import { NavigationTimeoutError } from '../errors.js';
 import { runPageEmulationTransition, setViewportSizeOnPage } from '../page-emulation.js';
 import { pageTargetInfo } from '../page-target.js';
 import {
@@ -33,6 +34,7 @@ import {
   assertBrowserNavigationAllowed,
   assertBrowserNavigationResultAllowed,
   assertBrowserNavigationRedirectChainAllowed,
+  describeUrlForError,
   withBrowserNavigationPolicy,
 } from '../security.js';
 import type { BrowserTab, DownloadResult, SsrfPolicy } from '../types.js';
@@ -99,9 +101,12 @@ interface PageNavigationRequestGuardOptions<T> {
   page: Page;
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
-  action: (baselineUrl: string) => Promise<T>;
+  /** `settle` waits for what the action triggered synchronously, at most INTERACTION_NAVIGATION_SETTLE_CAP_MS. */
+  action: (baselineUrl: string, settle: () => Promise<void>) => Promise<T>;
   onPolicyCheckStarted?: (check: Promise<void>) => void;
   onPolicyDenied?: (event: NavigationPolicyDenialEvent) => void;
+  /** Stop the tab's pending document on release when the action failed this way. */
+  stopLoadingOnActionError?: (error: unknown) => boolean;
 }
 
 type GuardedActionOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
@@ -241,7 +246,11 @@ export async function withPageNavigationRequestGuard<T>(opts: PageNavigationRequ
       }
       opts.signal?.throwIfAborted();
       actionStarted = true;
-      outcome = { ok: true, value: await opts.action(baselineUrl) };
+      const installed = release;
+      outcome = {
+        ok: true,
+        value: await opts.action(baselineUrl, () => installed.settle(INTERACTION_NAVIGATION_SETTLE_CAP_MS)),
+      };
     } catch (err) {
       outcome = { ok: false, error: err };
       if (isPolicyDenyNavigationError(err)) {
@@ -254,7 +263,8 @@ export async function withPageNavigationRequestGuard<T>(opts: PageNavigationRequ
     }
     release?.stopAdmittingDocuments();
     while (inFlight.size > 0) await Promise.allSettled(inFlight);
-    const cleanupError = await release?.({ stopLoading: guardState.hasError, handOffPendingDocuments: true });
+    const stopLoading = guardState.hasError || (!outcome.ok && opts.stopLoadingOnActionError?.(outcome.error) === true);
+    const cleanupError = await release?.({ stopLoading, handOffPendingDocuments: true });
     if (guardState.hasError) {
       const sourcePreserved =
         isPolicyDenyNavigationError(firstGuardError) &&
@@ -270,6 +280,8 @@ export async function withPageNavigationRequestGuard<T>(opts: PageNavigationRequ
     }
     if (!outcome.ok) {
       if (opts.signal?.aborted === true && outcome.error === opts.signal.reason) opts.signal.throwIfAborted();
+      if (cleanupError !== undefined)
+        console.warn(`[browserclaw] navigation authority cleanup also failed: ${formatThrown(cleanupError)}`);
       throw toNavigationError(outcome.error);
     }
     if (cleanupError !== undefined) throw toNavigationError(cleanupError);
@@ -320,8 +332,7 @@ export async function assertPageNavigationCompletedSafely(opts: {
 
 // ── Interaction-time navigation guard ──────────────────────────────
 
-const INTERACTION_NAVIGATION_GRACE_MS = 250;
-const pendingInteractionNavigationGuardCleanup = new WeakMap<Page, () => void>();
+const INTERACTION_NAVIGATION_SETTLE_CAP_MS = 250;
 
 export function didCrossDocumentUrlChange(page: Page, previousUrl: string): boolean {
   const currentUrl = page.url();
@@ -374,11 +385,6 @@ function snapshotNetworkFrameUrl(frame: Frame): string | null {
   }
 }
 
-interface ObservedNavigations {
-  mainFrameNavigated: boolean;
-  subframes: string[];
-}
-
 function formatThrown(value: unknown): string {
   if (value instanceof Error) return value.message;
   if (typeof value === 'string') return value;
@@ -390,143 +396,9 @@ function toNavigationError(value: unknown): Error {
   return value instanceof Error ? value : new Error(formatThrown(value));
 }
 
-async function assertObservedDelayedNavigations(opts: {
-  cdpUrl: string;
-  page: Page;
-  ssrfPolicy?: SsrfPolicy;
-  targetId?: string;
-  observed: ObservedNavigations;
-}): Promise<void> {
-  let subframeError: Error | undefined;
-  try {
-    for (const frameUrl of opts.observed.subframes)
-      await assertSubframeNavigationAllowed(opts.cdpUrl, frameUrl, opts.ssrfPolicy);
-  } catch (err) {
-    subframeError = err instanceof Error ? err : new Error(formatThrown(err));
-  }
-  if (opts.observed.mainFrameNavigated) {
-    await assertPageNavigationCompletedSafely({
-      cdpUrl: opts.cdpUrl,
-      page: opts.page,
-      response: null,
-      ssrfPolicy: opts.ssrfPolicy,
-      targetId: opts.targetId,
-    });
-  }
-  if (subframeError !== undefined) throw subframeError;
-}
-
-function observeDelayedInteractionNavigation(page: Page, previousUrl: string): Promise<ObservedNavigations> {
-  if (didCrossDocumentUrlChange(page, previousUrl)) {
-    return Promise.resolve({ mainFrameNavigated: true, subframes: [] });
-  }
-  if (typeof page.on !== 'function' || typeof page.off !== 'function') {
-    return Promise.resolve({ mainFrameNavigated: false, subframes: [] });
-  }
-  return new Promise((resolve) => {
-    const subframes: string[] = [];
-    const timer: { id: ReturnType<typeof setTimeout> | undefined } = { id: undefined };
-    const cleanup = (): void => {
-      if (timer.id !== undefined) clearTimeout(timer.id);
-      page.off('framenavigated', onFrameNavigated);
-    };
-    const onFrameNavigated = (frame: Frame): void => {
-      if (!isMainFrameNavigation(page, frame)) {
-        const frameUrl = snapshotNetworkFrameUrl(frame);
-        if (frameUrl !== null) subframes.push(frameUrl);
-        return;
-      }
-      if (isHashOnlyNavigation(page.url(), previousUrl)) return;
-      cleanup();
-      resolve({ mainFrameNavigated: true, subframes });
-    };
-    timer.id = setTimeout(() => {
-      cleanup();
-      resolve({ mainFrameNavigated: didCrossDocumentUrlChange(page, previousUrl), subframes });
-    }, INTERACTION_NAVIGATION_GRACE_MS);
-    page.on('framenavigated', onFrameNavigated);
-  });
-}
-
-function scheduleDelayedInteractionNavigationGuard(opts: {
-  cdpUrl: string;
-  page: Page;
-  previousUrl: string;
-  ssrfPolicy?: SsrfPolicy;
-  targetId?: string;
-}): Promise<void> {
-  if (!opts.ssrfPolicy) return Promise.resolve();
-  const page = opts.page;
-  if (didCrossDocumentUrlChange(page, opts.previousUrl)) {
-    return assertPageNavigationCompletedSafely({
-      cdpUrl: opts.cdpUrl,
-      page: opts.page,
-      response: null,
-      ssrfPolicy: opts.ssrfPolicy,
-      targetId: opts.targetId,
-    });
-  }
-  if (typeof page.on !== 'function' || typeof page.off !== 'function') return Promise.resolve();
-  // Cancels overlap when two interactions race on the same page (Promise.all).
-  pendingInteractionNavigationGuardCleanup.get(opts.page)?.();
-  return new Promise<void>((resolve, reject) => {
-    const subframes: string[] = [];
-    const timer: { id: ReturnType<typeof setTimeout> | undefined } = { id: undefined };
-    const settle = (err?: unknown): void => {
-      cleanup();
-      if (err !== undefined) {
-        reject(err instanceof Error ? err : new Error(formatThrown(err)));
-        return;
-      }
-      resolve();
-    };
-    const cleanup = (): void => {
-      if (timer.id !== undefined) clearTimeout(timer.id);
-      page.off('framenavigated', onFrameNavigated);
-      if (pendingInteractionNavigationGuardCleanup.get(opts.page) === settle) {
-        pendingInteractionNavigationGuardCleanup.delete(opts.page);
-      }
-    };
-    const onFrameNavigated = (frame: Frame): void => {
-      if (!isMainFrameNavigation(page, frame)) {
-        const frameUrl = snapshotNetworkFrameUrl(frame);
-        if (frameUrl !== null) subframes.push(frameUrl);
-        return;
-      }
-      if (isHashOnlyNavigation(page.url(), opts.previousUrl)) return;
-      cleanup();
-      assertObservedDelayedNavigations({
-        cdpUrl: opts.cdpUrl,
-        page: opts.page,
-        ssrfPolicy: opts.ssrfPolicy,
-        targetId: opts.targetId,
-        observed: { mainFrameNavigated: true, subframes },
-      }).then(() => {
-        settle();
-      }, settle);
-    };
-    timer.id = setTimeout(() => {
-      cleanup();
-      assertObservedDelayedNavigations({
-        cdpUrl: opts.cdpUrl,
-        page: opts.page,
-        ssrfPolicy: opts.ssrfPolicy,
-        targetId: opts.targetId,
-        observed: {
-          mainFrameNavigated: didCrossDocumentUrlChange(page, opts.previousUrl),
-          subframes,
-        },
-      }).then(() => {
-        settle();
-      }, settle);
-    }, INTERACTION_NAVIGATION_GRACE_MS);
-    pendingInteractionNavigationGuardCleanup.set(opts.page, settle);
-    page.on('framenavigated', onFrameNavigated);
-  });
-}
-
 async function observeInteractionNavigationCompletedSafely<T>(opts: {
   action: () => Promise<T>;
+  settle: () => Promise<void>;
   cdpUrl: string;
   page: Page;
   previousUrl: string;
@@ -548,9 +420,12 @@ async function observeInteractionNavigationCompletedSafely<T>(opts: {
   let result: T | undefined;
   let actionError: Error | undefined;
   try {
-    result = await opts.action();
-  } catch (err) {
-    actionError = err instanceof Error ? err : new Error(formatThrown(err));
+    try {
+      result = await opts.action();
+    } catch (err) {
+      actionError = err instanceof Error ? err : new Error(formatThrown(err));
+    }
+    await opts.settle();
   } finally {
     if (typeof navPage.off === 'function') navPage.off('framenavigated', onFrameNavigated);
   }
@@ -563,34 +438,13 @@ async function observeInteractionNavigationCompletedSafely<T>(opts: {
   } catch (err) {
     subframeError = err instanceof Error ? err : new Error(formatThrown(err));
   }
-  // `?? {}` enforces block-private even with no caller policy (secure by
-  // default) — for observed, delayed, and error-path navigations alike.
-  const effectivePolicy = opts.ssrfPolicy ?? {};
+  // `?? {}` enforces block-private even with no caller policy (secure by default).
   if (navigationObserved) {
     await assertPageNavigationCompletedSafely({
       cdpUrl: opts.cdpUrl,
       page: opts.page,
       response: null,
-      ssrfPolicy: effectivePolicy,
-      targetId: opts.targetId,
-    });
-  } else if (actionError !== undefined) {
-    const observed = await observeDelayedInteractionNavigation(opts.page, opts.previousUrl);
-    if (observed.mainFrameNavigated || observed.subframes.length > 0) {
-      await assertObservedDelayedNavigations({
-        cdpUrl: opts.cdpUrl,
-        page: opts.page,
-        ssrfPolicy: effectivePolicy,
-        targetId: opts.targetId,
-        observed,
-      });
-    }
-  } else {
-    await scheduleDelayedInteractionNavigationGuard({
-      cdpUrl: opts.cdpUrl,
-      page: opts.page,
-      previousUrl: opts.previousUrl,
-      ssrfPolicy: effectivePolicy,
+      ssrfPolicy: opts.ssrfPolicy ?? {},
       targetId: opts.targetId,
     });
   }
@@ -609,6 +463,7 @@ export async function assertInteractionNavigationCompletedSafely<T>(opts: {
   previousUrl: string;
   ssrfPolicy?: SsrfPolicy;
   targetId?: string;
+  stopLoadingOnActionError?: (error: unknown) => boolean;
 }): Promise<T> {
   let observedPolicyError: unknown;
   let unsafeSourceQuarantine: Promise<void> | undefined;
@@ -623,35 +478,27 @@ export async function assertInteractionNavigationCompletedSafely<T>(opts: {
         });
       }
     },
-    action: async (baselineUrl) => {
-      let actionSettledAt: number | undefined;
+    action: async (baselineUrl, settle) => {
+      const progress = { started: false };
       try {
         return await observeInteractionNavigationCompletedSafely({
           ...opts,
           previousUrl: baselineUrl,
-          action: async () => {
-            try {
-              return await opts.action();
-            } finally {
-              actionSettledAt = Date.now();
-            }
+          settle,
+          action: () => {
+            progress.started = true;
+            return opts.action();
           },
         });
       } finally {
-        if (actionSettledAt !== undefined) {
-          const remainingMs = Math.max(0, INTERACTION_NAVIGATION_GRACE_MS - Math.max(0, Date.now() - actionSettledAt));
-          if (remainingMs > 0)
-            await new Promise<void>((resolve) => {
-              setTimeout(resolve, remainingMs);
-            });
-          // Once input starts, retain late-denial enforcement even after caller cancellation.
+        // Once input starts, retain late-denial enforcement even after caller cancellation.
+        if (progress.started)
           await assertPageNavigationCompletedSafely({
             ...opts,
             response: null,
             ssrfPolicy: opts.ssrfPolicy ?? {},
             signal: undefined,
           });
-        }
       }
     },
   }).catch(async (err: unknown) => {
@@ -673,6 +520,81 @@ export async function assertInteractionNavigationCompletedSafely<T>(opts: {
   }
 }
 
+const READY_STATE_READ_MS = 1000;
+
+function isPlaywrightTimeout(error: unknown): boolean {
+  return error instanceof Error && error.name === 'TimeoutError';
+}
+
+async function readReadyState(page: Page): Promise<string> {
+  if (page.isClosed()) return 'unknown';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      (async () => await page.evaluate(() => document.readyState))().catch((error: unknown) => {
+        console.warn(
+          `[browserclaw] could not read document.readyState: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return 'unknown';
+      }),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => {
+          resolve('unknown');
+        }, READY_STATE_READ_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Track whether the main frame committed a new document while `run` was in progress. */
+function watchMainFrameCommit(page: Page): { committed: () => boolean; stop: () => void } {
+  let committed = false;
+  const onNavigated = (frame: Frame): void => {
+    if (frame === page.mainFrame()) committed = true;
+  };
+  page.on('framenavigated', onNavigated);
+  return {
+    committed: () => committed,
+    stop: () => {
+      page.off('framenavigated', onNavigated);
+    },
+  };
+}
+
+// Adapted from ego lite (MIT): src/driver/page-waits.ts
+async function navigationTimeoutError(opts: {
+  page: Page;
+  action: NavigationTimeoutError['action'];
+  url?: string;
+  committed: boolean;
+  stopped: boolean;
+  timeoutMs: number;
+  waitUntil: 'commit' | 'load';
+  cause: unknown;
+}): Promise<NavigationTimeoutError> {
+  const currentUrl = opts.page.isClosed() ? '' : opts.page.url();
+  const readyState = await readReadyState(opts.page);
+  const subject = opts.url !== undefined ? `${opts.action} ${describeUrlForError(opts.url)}` : opts.action;
+  const where = currentUrl !== '' ? describeUrlForError(currentUrl) : 'a closed tab';
+  const message = opts.committed
+    ? `${subject} timed out after ${String(opts.timeoutMs)}ms: the new page committed but did not finish loading (document.readyState: ${readyState}). The tab is on ${where}; take a snapshot to see what loaded, or waitFor({ selector }) for the part you need.`
+    : `${subject} timed out after ${String(opts.timeoutMs)}ms before the page started loading${opts.stopped ? '; the navigation was stopped' : ''}. The tab is still on ${where}. The site may be slow or unreachable: retry with a larger timeoutMs, or check the URL.`;
+  return new NavigationTimeoutError({
+    action: opts.action,
+    ...(opts.url !== undefined ? { url: describeUrlForError(opts.url) } : {}),
+    committed: opts.committed,
+    stopped: opts.stopped,
+    currentUrl,
+    readyState,
+    timeoutMs: opts.timeoutMs,
+    waitUntil: opts.waitUntil,
+    message,
+    cause: opts.cause,
+  });
+}
+
 async function gotoPageWithNavigationGuard(opts: {
   cdpUrl: string;
   page: Page;
@@ -681,6 +603,7 @@ async function gotoPageWithNavigationGuard(opts: {
   ssrfPolicy?: SsrfPolicy;
   standingSsrfPolicy: SsrfPolicy;
   targetId?: string;
+  action: 'goto' | 'open';
 }): Promise<Awaited<ReturnType<Page['goto']>>> {
   const navigationPolicy = withBrowserNavigationPolicy(opts.ssrfPolicy, {
     ...proxyModeOpts(opts.cdpUrl),
@@ -721,6 +644,7 @@ async function gotoPageWithNavigationGuard(opts: {
   let response: Awaited<ReturnType<Page['goto']>> = null;
   let navigationFailed = false;
   let navigationError: unknown;
+  const commit = watchMainFrameCommit(opts.page);
   try {
     release = await installNavigationAuthorityFence(
       opts.page,
@@ -734,14 +658,27 @@ async function gotoPageWithNavigationGuard(opts: {
   } catch (err) {
     navigationFailed = true;
     navigationError = err;
+  } finally {
+    commit.stop();
   }
   // Only a timeout leaves this call's own navigation pending; after any other failure a newer one may have replaced it.
-  const stopLoading = navigationError instanceof Error && navigationError.name === 'TimeoutError';
+  const stopLoading = isPlaywrightTimeout(navigationError);
   const cleanupError = await release?.({ stopLoading, handOffPendingDocuments: true });
   if (state.blocked !== undefined) {
     if (isPolicyDenyNavigationError(state.blocked)) await closeBlockedNavigationTarget(opts);
     throw toNavigationError(state.blocked);
   }
+  if (navigationFailed && stopLoading)
+    throw await navigationTimeoutError({
+      page: opts.page,
+      action: opts.action,
+      url: opts.url,
+      committed: commit.committed(),
+      stopped: cleanupError === undefined,
+      timeoutMs: opts.timeoutMs,
+      waitUntil: 'commit',
+      cause: navigationError,
+    });
   if (navigationFailed) throw toNavigationError(navigationError);
   if (cleanupError !== undefined) throw toNavigationError(cleanupError);
   return response;
@@ -777,6 +714,7 @@ export async function navigateViaPlaywright(opts: {
       ssrfPolicy: policy,
       standingSsrfPolicy: opts.ssrfPolicy ?? {},
       targetId: opts.targetId,
+      action: 'goto',
     });
 
   const navigateWithDownloadCapture = async (): Promise<{
@@ -862,14 +800,32 @@ export async function traverseHistoryViaPlaywright(opts: {
 }): Promise<void> {
   const page = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: opts.ssrfPolicy });
   ensurePageState(page);
-  await assertInteractionNavigationCompletedSafely({
-    action: () => page[opts.move]({ timeout: opts.timeoutMs }),
-    cdpUrl: opts.cdpUrl,
-    page,
-    previousUrl: page.url(),
-    ssrfPolicy: opts.ssrfPolicy,
-    targetId: opts.targetId,
-  });
+  const commit = watchMainFrameCommit(page);
+  try {
+    await assertInteractionNavigationCompletedSafely({
+      action: () => page[opts.move]({ timeout: opts.timeoutMs }),
+      cdpUrl: opts.cdpUrl,
+      page,
+      previousUrl: page.url(),
+      ssrfPolicy: opts.ssrfPolicy,
+      targetId: opts.targetId,
+      // A committed document is the user's page now; only an uncommitted move is still ours to stop.
+      stopLoadingOnActionError: (error) => isPlaywrightTimeout(error) && !commit.committed(),
+    });
+  } catch (error) {
+    if (!isPlaywrightTimeout(error)) throw error;
+    throw await navigationTimeoutError({
+      page,
+      action: opts.move,
+      committed: commit.committed(),
+      stopped: !commit.committed(),
+      timeoutMs: opts.timeoutMs,
+      waitUntil: 'load',
+      cause: error,
+    });
+  } finally {
+    commit.stop();
+  }
 }
 
 async function listPagesViaPlaywrightOnce(
@@ -1013,6 +969,7 @@ export async function createPageViaPlaywright(opts: {
         ssrfPolicy: policy,
         standingSsrfPolicy: opts.ssrfPolicy ?? {},
         targetId: createdTargetId ?? undefined,
+        action: 'open',
       });
       await assertPageNavigationCompletedSafely({
         cdpUrl: opts.cdpUrl,
@@ -1033,8 +990,28 @@ export async function createPageViaPlaywright(opts: {
     };
   } catch (err) {
     await page.close().catch(() => undefined);
+    if (err instanceof NavigationTimeoutError) throw closedTabOpenTimeout(err);
     throw err;
   }
+}
+
+function closedTabOpenTimeout(error: NavigationTimeoutError): NavigationTimeoutError {
+  const subject = error.url !== undefined ? `open ${error.url}` : 'open';
+  const progress = error.committed
+    ? `the page committed but did not finish loading (document.readyState: ${error.readyState})`
+    : 'the page did not start loading';
+  return new NavigationTimeoutError({
+    action: error.action,
+    ...(error.url !== undefined ? { url: error.url } : {}),
+    committed: error.committed,
+    stopped: error.stopped,
+    currentUrl: '',
+    readyState: 'unknown',
+    timeoutMs: error.timeoutMs,
+    waitUntil: error.waitUntil,
+    message: `${subject} timed out after ${String(error.timeoutMs)}ms: ${progress}, so the new tab was closed. The site may be slow or unreachable: check the URL, or retry.`,
+    cause: error.cause,
+  });
 }
 
 export async function closePageViaPlaywright(opts: {

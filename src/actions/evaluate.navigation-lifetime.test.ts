@@ -43,7 +43,6 @@ describe('evaluate navigation guard lifetime', () => {
     vi.spyOn(connection, 'refLocator').mockReturnValue({ evaluate } as unknown as ReturnType<
       typeof connection.refLocator
     >);
-    vi.spyOn(connection, 'tryTerminateExecutionForPage').mockResolvedValue(undefined);
     const controller = new AbortController();
     const reason = new Error('cancel before dispatch');
     const result = evaluateViaPlaywright({
@@ -98,9 +97,9 @@ describe('evaluate navigation guard lifetime', () => {
     vi.spyOn(connection, 'refLocator').mockReturnValue({ evaluate } as unknown as ReturnType<
       typeof connection.refLocator
     >);
-    const terminate = vi
-      .spyOn(connection, 'tryTerminateExecutionForPage')
-      .mockRejectedValue(new Error('CDP unavailable'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const openRenderer = fence.hold(['Runtime.evaluate']);
+    fence.failNext('Runtime.terminateExecution', new Error('CDP unavailable'));
     const controller = new AbortController();
     const reason = new Error('cancel evaluation');
     const result = evaluateViaPlaywright({
@@ -116,7 +115,12 @@ describe('evaluate navigation guard lifetime', () => {
       await started;
       controller.abort(reason);
       await rejected;
-      expect(terminate).toHaveBeenCalledWith(expect.objectContaining({ page, targetId: 'owned' }));
+      await vi.waitFor(() => {
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining('could not stop the running script: CDP unavailable'),
+        );
+      });
+      openRenderer();
       // The former inner race removed the guard after its 250ms grace.
       await new Promise((resolve) => setTimeout(resolve, 350));
       expect(fence.releases()).toBe(0);

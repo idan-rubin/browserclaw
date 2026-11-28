@@ -1,12 +1,14 @@
+import type { Page } from 'playwright-core';
+
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import {
   getPageForTargetId,
   ensurePageState,
   refLocator,
   normalizeTimeoutMs,
-  forceDisconnectPlaywrightConnection,
-  tryTerminateExecutionForPage,
+  createActionDeadline,
 } from '../connection.js';
+import { EvaluateTimeoutError } from '../errors.js';
 import {
   assertBrowserNavigationResultAllowed,
   InvalidBrowserNavigationUrlError,
@@ -14,7 +16,123 @@ import {
 } from '../security.js';
 import type { SsrfPolicy } from '../types.js';
 
+import { ensureTabFence, recoverTabExecution, tabAnswers, type TabExecutionRecovery } from './navigation-fence.js';
 import { assertInteractionNavigationCompletedSafely, assertPageNavigationCompletedSafely } from './navigation.js';
+
+const IN_PAGE_TIMEOUT = /evaluate timed out after \d+ms/;
+
+function isInPageTimeout(error: unknown): boolean {
+  return error instanceof Error && !(error instanceof EvaluateTimeoutError) && IN_PAGE_TIMEOUT.test(error.message);
+}
+
+async function prepareRecovery(page: Page, cdpUrl: string, ssrfPolicy: SsrfPolicy | undefined): Promise<void> {
+  const policy = ssrfPolicy ?? {};
+  await ensureTabFence(
+    page,
+    withBrowserNavigationPolicy(policy, {
+      browserProxyMode: isCdpUrlProxyRouted(cdpUrl) ? 'explicit-browser-proxy' : undefined,
+      standingSsrfPolicy: policy,
+    }),
+  ).catch((error: unknown) => {
+    console.warn(`[browserclaw] could not prepare to stop an overrunning script: ${describeError(error)}`);
+  });
+}
+
+interface RunningEvaluation {
+  page: Page;
+  done: Promise<void>;
+}
+
+const runningEvaluations = new Set<RunningEvaluation>();
+const TERMINATION_SETTLE_MS = 250;
+
+function startEvaluation(page: Page): { entry: RunningEvaluation; end: () => void } {
+  let resolve: () => void = () => undefined;
+  const done = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  const entry = { page, done };
+  runningEvaluations.add(entry);
+  return {
+    entry,
+    end: () => {
+      runningEvaluations.delete(entry);
+      resolve();
+    },
+  };
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// Runtime.terminateExecution stops whatever holds the renderer, which may be another evaluate still in its budget.
+async function possibleHolders(page: Page, self: RunningEvaluation | undefined): Promise<RunningEvaluation[]> {
+  const others = [...runningEvaluations].filter((entry) => entry !== self);
+  const holds = await Promise.all(others.map(async (entry) => entry.page === page || !(await tabAnswers(entry.page))));
+  return others.filter((_, index) => holds[index]);
+}
+
+async function stopOverrunningScript(
+  page: Page,
+  self: RunningEvaluation | undefined,
+): Promise<TabExecutionRecovery & { deferred: boolean }> {
+  let holders: RunningEvaluation[] = [];
+  const recovery = await recoverTabExecution(page, async () => {
+    holders = await possibleHolders(page, self);
+    return holders.length === 0;
+  });
+  if (holders.length > 0) stopOnceReleased(page, holders);
+  return { ...recovery, deferred: holders.length > 0 };
+}
+
+function stopOnceReleased(page: Page, holders: RunningEvaluation[]): void {
+  void Promise.all(holders.map((entry) => entry.done))
+    .then(async () => {
+      if (page.isClosed() || [...runningEvaluations].some((entry) => entry.page === page)) return;
+      await stopOverrunningScript(page, undefined);
+    })
+    .catch((error: unknown) => {
+      console.warn(`[browserclaw] could not stop the timed-out script: ${describeError(error)}`);
+    });
+}
+
+async function timeoutAfterRecovery(
+  page: Page,
+  timeoutMs: number,
+  self: RunningEvaluation,
+  evaluation: Promise<unknown> | undefined,
+): Promise<EvaluateTimeoutError> {
+  const { deferred, ...recovery } = await stopOverrunningScript(page, self);
+  if (deferred)
+    return new EvaluateTimeoutError({
+      timeoutMs,
+      ...recovery,
+      message: `evaluate timed out after ${String(timeoutMs)}ms while another evaluate still held the page (on this tab or a tab sharing its process). This script was not stopped: it runs when that one ends, and browserclaw stops it then if the page is still busy. It may produce late side effects.`,
+    });
+  if (!recovery.executionStopped || evaluation === undefined)
+    return new EvaluateTimeoutError({ timeoutMs, ...recovery });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    evaluation.then(
+      () => true,
+      () => true,
+    ),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(false);
+      }, TERMINATION_SETTLE_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  return new EvaluateTimeoutError({ timeoutMs, ...recovery, executionStopped: settled });
+}
+
+function recoverInBackground(page: Page, self: RunningEvaluation): void {
+  void stopOverrunningScript(page, self).catch((error: unknown) => {
+    console.warn(`[browserclaw] could not stop the aborted script: ${describeError(error)}`);
+  });
+}
 
 export interface FrameEvalResult {
   frameUrl: string;
@@ -44,6 +162,14 @@ export async function evaluateInAllFramesViaPlaywright(opts: {
   });
   const timeoutMs = normalizeTimeoutMs(opts.timeoutMs, 20000);
   const deadline = Date.now() + timeoutMs;
+  const checkTimeout = (): EvaluateTimeoutError =>
+    new EvaluateTimeoutError({
+      timeoutMs,
+      executionStopped: false,
+      mayHaveLateEffects: false,
+      pageResponsive: true,
+      message: `evaluate timed out after ${String(timeoutMs)}ms while checking frame URLs against the navigation policy; no frame script was left running.`,
+    });
   await withFrameBudget(
     () =>
       assertPageNavigationCompletedSafely({
@@ -54,97 +180,87 @@ export async function evaluateInAllFramesViaPlaywright(opts: {
         targetId: opts.targetId,
       }),
     deadline,
-    timeoutMs,
+    checkTimeout,
   );
+  await withFrameBudget(() => prepareRecovery(page, opts.cdpUrl, opts.ssrfPolicy), deadline, checkTimeout);
   const frames = page.frames();
   const results: FrameEvalResult[] = [];
   const framePolicy = withBrowserNavigationPolicy(opts.ssrfPolicy, {
     browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
   });
-
-  for (const frame of frames) {
-    try {
-      await withFrameBudget(
-        () => assertBrowserNavigationResultAllowed({ url: frame.url(), ...framePolicy }),
-        deadline,
-        timeoutMs,
-      );
-    } catch (error) {
-      if (error instanceof FrameEvaluationTimeoutError) throw error;
-      if (!(error instanceof InvalidBrowserNavigationUrlError)) throw error;
-      console.warn('[browserclaw] skipping SSRF-blocked frame');
-      continue;
-    }
-    let result: unknown;
-    try {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new FrameEvaluationTimeoutError(timeoutMs);
-      // Uses the same browser-side expression/statement and promise rules as evaluate().
-      result = await withFrameBudget(
-        () =>
-          frame.evaluate(BROWSER_EVALUATOR as (...args: unknown[]) => unknown, {
-            fnBody: fnText,
-            timeoutMs: remaining,
-          }),
-        deadline,
-        timeoutMs,
-      );
-    } catch (err) {
-      if (
-        err instanceof FrameEvaluationTimeoutError ||
-        (err instanceof Error && /evaluate timed out after \d+ms/.test(err.message))
-      ) {
-        if (opts.targetId !== undefined && opts.targetId !== '') {
-          void tryTerminateExecutionForPage({
-            cdpUrl: opts.cdpUrl,
-            targetId: opts.targetId,
-            page,
-            ssrfPolicy: opts.ssrfPolicy,
-          }).catch(() => undefined);
-        }
-        throw err instanceof FrameEvaluationTimeoutError ? err : new FrameEvaluationTimeoutError(timeoutMs);
-      }
-      console.warn('[browserclaw] frame evaluate failed:', err instanceof Error ? err.message : String(err));
-      continue;
-    }
-    try {
-      await withFrameBudget(
-        () => assertBrowserNavigationResultAllowed({ url: frame.url(), ...framePolicy }),
-        deadline,
-        timeoutMs,
-      );
-    } catch (err) {
-      if (err instanceof FrameEvaluationTimeoutError) throw err;
-      if (err instanceof InvalidBrowserNavigationUrlError) {
+  const running = startEvaluation(page);
+  try {
+    for (const frame of frames) {
+      try {
+        await withFrameBudget(
+          () => assertBrowserNavigationResultAllowed({ url: frame.url(), ...framePolicy }),
+          deadline,
+          checkTimeout,
+        );
+      } catch (error) {
+        if (!(error instanceof InvalidBrowserNavigationUrlError)) throw error;
         console.warn('[browserclaw] skipping SSRF-blocked frame');
         continue;
       }
-      throw err;
+      let result: unknown;
+      let evaluation: Promise<unknown> | undefined;
+      const evaluationTimeout = new Error('frame evaluation timed out');
+      try {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw evaluationTimeout;
+        // Uses the same browser-side expression/statement and promise rules as evaluate().
+        const pending = frame.evaluate(BROWSER_EVALUATOR as (...args: unknown[]) => unknown, {
+          fnBody: fnText,
+          timeoutMs: remaining,
+        });
+        evaluation = pending;
+        result = await withFrameBudget(
+          () => pending,
+          deadline,
+          () => evaluationTimeout,
+        );
+      } catch (err) {
+        if (err === evaluationTimeout || isInPageTimeout(err))
+          throw await timeoutAfterRecovery(page, timeoutMs, running.entry, evaluation);
+        console.warn('[browserclaw] frame evaluate failed:', err instanceof Error ? err.message : String(err));
+        continue;
+      }
+      try {
+        await withFrameBudget(
+          () => assertBrowserNavigationResultAllowed({ url: frame.url(), ...framePolicy }),
+          deadline,
+          checkTimeout,
+        );
+      } catch (err) {
+        if (err instanceof InvalidBrowserNavigationUrlError) {
+          console.warn('[browserclaw] skipping SSRF-blocked frame');
+          continue;
+        }
+        throw err;
+      }
+      results.push({ frameUrl: frame.url(), frameName: frame.name(), result });
     }
-    results.push({ frameUrl: frame.url(), frameName: frame.name(), result });
+  } finally {
+    running.end();
   }
 
   return results;
 }
 
-class FrameEvaluationTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`All-frame evaluate timed out after ${String(timeoutMs)}ms`);
-    this.name = 'FrameEvaluationTimeoutError';
-  }
-}
-
-async function withFrameBudget<T>(task: () => Promise<T>, deadline: number, timeoutMs: number): Promise<T> {
+async function withFrameBudget<T>(task: () => Promise<T>, deadline: number, timedOut: () => Error): Promise<T> {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new FrameEvaluationTimeoutError(timeoutMs);
+  if (remaining <= 0) throw timedOut();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<never>((_, reject) => {
+  const expired = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new FrameEvaluationTimeoutError(timeoutMs));
+      reject(timedOut());
     }, remaining);
   });
+  const operation = task();
+  // The task keeps running after a timeout; its later rejection is already reported as the timeout.
+  operation.catch(() => undefined);
   try {
-    return await Promise.race([task(), timedOut]);
+    return await Promise.race([operation, expired]);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -237,7 +353,7 @@ export async function evaluateViaPlaywright(opts: {
   const evaluateTimeout = Math.min(outerTimeout, Math.max(1000, Math.min(120000, outerTimeout - 1000)));
 
   const signal = opts.signal;
-  let evaluationRunning = false;
+  let running: RunningEvaluation | undefined;
   let abortListener: (() => void) | undefined;
   let abortReject: ((reason: unknown) => void) | undefined;
   let abortPromise: Promise<never> | undefined;
@@ -252,34 +368,9 @@ export async function evaluateViaPlaywright(opts: {
   }
 
   if (signal !== undefined) {
-    const disconnect = () => {
-      const targetId = opts.targetId?.trim() ?? '';
-      if (targetId !== '') {
-        // Targeted: only terminate execution on this target, preserving the shared connection
-        tryTerminateExecutionForPage({
-          cdpUrl: opts.cdpUrl,
-          targetId,
-          page,
-          ssrfPolicy: opts.ssrfPolicy,
-        }).catch(() => {
-          /* intentional no-op */
-        });
-      } else {
-        // No target ID — forced to tear down the shared connection as last resort
-        console.warn('[browserclaw] evaluate abort: no targetId, forcing full disconnect');
-        forceDisconnectPlaywrightConnection({
-          cdpUrl: opts.cdpUrl,
-          page,
-          reason: 'evaluate aborted (no targetId)',
-          ssrfPolicy: opts.ssrfPolicy,
-        }).catch(() => {
-          /* intentional no-op */
-        });
-      }
-    };
     signal.throwIfAborted();
     abortListener = () => {
-      if (evaluationRunning) disconnect();
+      if (running) recoverInBackground(page, running);
       abortReject?.(signal.reason);
     };
     signal.addEventListener('abort', abortListener, { once: true });
@@ -290,13 +381,29 @@ export async function evaluateViaPlaywright(opts: {
     }
   }
 
+  // Node-side deadline: a synchronous loop never lets the in-page timer fire. The guard attached the fence first.
   const runEvaluation = async (evaluate: () => Promise<unknown>): Promise<unknown> => {
     signal?.throwIfAborted();
-    evaluationRunning = true;
+    const deadline = createActionDeadline(outerTimeout);
+    const started = startEvaluation(page);
+    running = started.entry;
     try {
-      return await evaluate();
+      const evaluation = evaluate();
+      // The script keeps running after a timeout; its later rejection is already reported as the timeout.
+      evaluation.catch(() => undefined);
+      const outcome = await deadline.race(evaluation);
+      if (outcome.timedOut) {
+        running = undefined;
+        throw await timeoutAfterRecovery(page, outerTimeout, started.entry, evaluation);
+      }
+      return outcome.value;
+    } catch (error) {
+      if (isInPageTimeout(error))
+        throw new EvaluateTimeoutError({ timeoutMs: outerTimeout, executionStopped: false, pageResponsive: true });
+      throw error;
     } finally {
-      evaluationRunning = false;
+      running = undefined;
+      started.end();
     }
   };
 

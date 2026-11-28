@@ -45,125 +45,44 @@ describe('evaluate abort connection ownership', () => {
     await connection.disconnectBrowser();
   });
 
-  it.each([true, false])('does not affect a successor after an old evaluate abort (targeted=%s)', async (targeted) => {
-    const cdp = await startConnectionCdpServer();
-    const old = await connection.connectBrowser(cdp.httpUrl);
-    const evaluation = evaluationPage(old.browser);
-    const terminate = vi.spyOn(connection, 'tryTerminateExecutionForPage');
-    const disconnect = vi.spyOn(connection, 'forceDisconnectPlaywrightConnection');
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const controller = new AbortController();
-    const result = evaluateViaPlaywright({
-      cdpUrl: cdp.httpUrl,
-      targetId: targeted ? 'T1' : undefined,
-      fn: '() => new Promise(() => {})',
-      signal: controller.signal,
-    });
-    const rejected = expect(result).rejects.toThrow('cancel evaluation');
-    try {
-      await evaluation.started.promise;
-      await connection.closePlaywrightBrowserConnection({ cdpUrl: cdp.httpUrl });
-      const successor = await connection.connectBrowser(cdp.httpUrl);
-      controller.abort(new Error('cancel evaluation'));
-      await rejected;
-      if (targeted) await terminate.mock.results[0]?.value;
-      else await disconnect.mock.results[0]?.value;
-      expect((await connection.connectBrowser(cdp.httpUrl)).browser).toBe(successor.browser);
-      expect(successor.browser.isConnected()).toBe(true);
-      expect(cdp.frames.some((frame) => frame.method === 'Runtime.terminateExecution')).toBe(false);
-      expect(cdp.connections).toBe(2);
-    } finally {
-      controller.abort(new Error('cancel evaluation'));
-      evaluation.completed.resolve(undefined);
-      await connection.disconnectBrowser();
-      await cdp.close();
-    }
-  });
-
-  it.each([true, false])('control: abort cleans up the current evaluation (targeted=%s)', async (targeted) => {
-    const cdp = await startConnectionCdpServer({ targetSocket: 'browser' });
-    const current = await connection.connectBrowser(cdp.httpUrl);
-    const evaluation = evaluationPage(current.browser);
-    const terminate = vi.spyOn(connection, 'tryTerminateExecutionForPage');
-    const disconnect = vi.spyOn(connection, 'forceDisconnectPlaywrightConnection');
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const controller = new AbortController();
-    const result = evaluateViaPlaywright({
-      cdpUrl: cdp.httpUrl,
-      targetId: targeted ? 'T1' : undefined,
-      fn: '() => new Promise(() => {})',
-      signal: controller.signal,
-    });
-    const rejected = expect(result).rejects.toThrow('cancel evaluation');
-    try {
-      await evaluation.started.promise;
-      controller.abort(new Error('cancel evaluation'));
-      await rejected;
-      if (targeted) {
-        await terminate.mock.results[0]?.value;
-        expect(cdp.frames.filter((frame) => frame.method === 'Runtime.terminateExecution')).toHaveLength(1);
-        expect(cdp.frames.some((frame) => frame.method === 'Target.detachFromTarget')).toBe(true);
-        expect((await connection.connectBrowser(cdp.httpUrl)).browser).toBe(current.browser);
-        expect(current.browser.isConnected()).toBe(true);
-      } else {
-        await disconnect.mock.results[0]?.value;
+  it.each([true, false])(
+    'an abort leaves the shared connection alone and opens no new CDP session (targeted=%s)',
+    async (targeted) => {
+      const cdp = await startConnectionCdpServer({ targetSocket: 'browser' });
+      const current = await connection.connectBrowser(cdp.httpUrl);
+      const evaluation = evaluationPage(current.browser);
+      const disconnect = vi.spyOn(connection, 'forceDisconnectPlaywrightConnection');
+      const terminate = vi.spyOn(connection, 'tryTerminateExecutionForPage');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const controller = new AbortController();
+      const result = evaluateViaPlaywright({
+        cdpUrl: cdp.httpUrl,
+        targetId: targeted ? 'T1' : undefined,
+        fn: '() => new Promise(() => {})',
+        signal: controller.signal,
+      });
+      const rejected = expect(result).rejects.toThrow('cancel evaluation');
+      try {
+        await evaluation.started.promise;
+        controller.abort(new Error('cancel evaluation'));
+        await rejected;
         await vi.waitFor(() => {
-          expect(current.browser.isConnected()).toBe(false);
+          expect(warn).toHaveBeenCalledWith(expect.stringContaining('the tab has no attached session'));
         });
-        expect(connection.hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(false);
+        expect(disconnect).not.toHaveBeenCalled();
+        expect(terminate).not.toHaveBeenCalled();
+        expect(cdp.frames.some((frame) => frame.method === 'Runtime.terminateExecution')).toBe(false);
+        expect(cdp.frames.some((frame) => frame.method === 'Target.attachToTarget')).toBe(false);
+        expect(current.browser.isConnected()).toBe(true);
+        expect(cdp.connections).toBe(1);
+      } finally {
+        controller.abort(new Error('cancel evaluation'));
+        evaluation.completed.resolve(undefined);
+        await connection.disconnectBrowser();
+        await cdp.close();
       }
-    } finally {
-      controller.abort(new Error('cancel evaluation'));
-      evaluation.completed.resolve(undefined);
-      await connection.disconnectBrowser();
-      await cdp.close();
-    }
-  });
-
-  it.each(['discovery', 'attach'] as const)('rechecks the exact owner after asynchronous %s', async (stage) => {
-    const reached = deferred<undefined>();
-    const gate = deferred<undefined>();
-    const onReached = () => {
-      reached.resolve(undefined);
-    };
-    const cdp = await startConnectionCdpServer(
-      stage === 'discovery'
-        ? { listGate: gate.promise, onList: onReached }
-        : { targetSocket: 'browser', attachGate: gate.promise, onAttach: onReached },
-    );
-    const old = await connection.connectBrowser(cdp.httpUrl);
-    const evaluation = evaluationPage(old.browser);
-    const terminate = vi.spyOn(connection, 'tryTerminateExecutionForPage');
-    const controller = new AbortController();
-    const result = evaluateViaPlaywright({
-      cdpUrl: cdp.httpUrl,
-      targetId: 'T1',
-      fn: '() => new Promise(() => {})',
-      signal: controller.signal,
-    });
-    const rejected = expect(result).rejects.toThrow('cancel evaluation');
-    try {
-      await evaluation.started.promise;
-      controller.abort(new Error('cancel evaluation'));
-      await rejected;
-      await reached.promise;
-      await connection.closePlaywrightBrowserConnection({ cdpUrl: cdp.httpUrl });
-      const successor = await connection.connectBrowser(cdp.httpUrl);
-      gate.resolve(undefined);
-      await terminate.mock.results[0]?.value;
-      expect((await connection.connectBrowser(cdp.httpUrl)).browser).toBe(successor.browser);
-      expect(successor.browser.isConnected()).toBe(true);
-      expect(cdp.frames.some((frame) => frame.method === 'Runtime.terminateExecution')).toBe(false);
-      if (stage === 'attach') expect(cdp.frames.some((frame) => frame.method === 'Target.detachFromTarget')).toBe(true);
-    } finally {
-      controller.abort(new Error('cancel evaluation'));
-      gate.resolve(undefined);
-      evaluation.completed.resolve(undefined);
-      await terminate.mock.results[0]?.value;
-      await connection.disconnectBrowser();
-      await cdp.close();
-    }
-  });
+    },
+  );
 
   it.each([
     [500, 500],

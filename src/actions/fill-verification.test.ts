@@ -1,0 +1,99 @@
+import type { Locator, Page } from 'playwright-core';
+import { describe, expect, it, vi } from 'vitest';
+
+import { FieldValueRejectedError } from '../errors.js';
+import { createActionDeadline } from '../ref-resolver.js';
+
+import { classifyFillOutcome, fillAndVerify, type FieldState } from './fill-verification.js';
+
+const input = (value = '', maxLength = -1, type = 'text'): FieldState => ({ kind: 'input', type, value, maxLength });
+
+describe('classifyFillOutcome', () => {
+  it.each([
+    [input(), 'abc', 'abc', 'exact'],
+    [input(), '(555) 123-4567', '5551234567', 'formatted'],
+    [input('', -1, 'number'), '1.50', '1.5', 'formatted'],
+    [input(), 'Jane', 'JANE', 'formatted'],
+    [input('', 5), 'abcdefgh', 'abcde', 'truncated'],
+    [input(), 'abc', '', 'empty'],
+    [input('old'), 'abc', 'old', 'unchanged'],
+    [input('old'), 'abc', 'oldabc', 'appended'],
+    [input('old'), '', 'old', 'unchanged'],
+    [input(), 'abc', 'abc-suggested', 'changed'],
+    [{ kind: 'contenteditable', type: '', value: '', maxLength: -1 } as FieldState, 'line', 'line\n', 'exact'],
+  ])('%j filled with %j showing %j is %s', (before, text, actual, outcome) => {
+    expect(classifyFillOutcome(before, text, actual)).toBe(outcome);
+  });
+});
+
+function field(readings: string[], before: Partial<FieldState> = {}) {
+  let reads = 0;
+  const evaluate = vi.fn(() => {
+    if (reads === 0) {
+      reads++;
+      return Promise.resolve({ ...input(), ...before });
+    }
+    const value = readings[Math.min(reads - 1, readings.length - 1)];
+    reads++;
+    return Promise.resolve({ ...input(), ...before, value });
+  });
+  const locator = {
+    evaluate,
+    fill: vi.fn(() => Promise.resolve()),
+    click: vi.fn(() => Promise.resolve()),
+  } as unknown as Locator;
+  const keyboard = { press: vi.fn(() => Promise.resolve()), type: vi.fn(() => Promise.resolve()) };
+  const page = { keyboard } as unknown as Page;
+  return { locator, page, keyboard, evaluate };
+}
+
+describe('fillAndVerify', () => {
+  it('accepts a value the page reformats', async () => {
+    const { locator, page, keyboard } = field(['555-123-4567']);
+    await fillAndVerify({ page, locator, text: '5551234567', label: 'e1', deadline: createActionDeadline(5000) });
+    expect(keyboard.type).not.toHaveBeenCalled();
+  });
+
+  it('reports maxlength truncation at once, with lengths only', async () => {
+    const { locator, page, keyboard } = field(['abcde'], { maxLength: 5 });
+    const error: unknown = await fillAndVerify({
+      page,
+      locator,
+      text: 'abcdefgh',
+      label: 'e1',
+      deadline: createActionDeadline(5000),
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(FieldValueRejectedError);
+    expect(error).toMatchObject({ outcome: 'truncated', attempts: 1, target: 'e1' });
+    expect((error as Error).message).toBe(
+      'Field "e1" kept only the first 5 of 8 characters (maxlength 5). Shorten the text or use a field that accepts all of it.',
+    );
+    expect(keyboard.type).not.toHaveBeenCalled();
+  });
+
+  it('retries a cleared field with key presses, then rejects it without echoing the text', async () => {
+    const { locator, page, keyboard } = field(['']);
+    const error: unknown = await fillAndVerify({
+      page,
+      locator,
+      text: 'hunter2',
+      label: 'e2',
+      deadline: createActionDeadline(5000),
+    }).catch((caught: unknown) => caught);
+    expect(keyboard.type).toHaveBeenCalledWith('hunter2');
+    expect(error).toMatchObject({ name: 'FieldValueRejectedError', outcome: 'empty', attempts: 2 });
+    expect((error as Error).message).toContain('expected 7 characters');
+    expect((error as Error).message).not.toContain('hunter2');
+  });
+
+  it('accepts the key-press retry when it works', async () => {
+    const { locator, page } = field(['', '', 'hunter2']);
+    await fillAndVerify({ page, locator, text: 'hunter2', label: 'e2', deadline: createActionDeadline(5000) });
+  });
+
+  it('skips verification for inputs the browser normalizes', async () => {
+    const { locator, page, evaluate } = field(['2026-01-01'], { type: 'date' });
+    await fillAndVerify({ page, locator, text: '01/01/2026', label: 'e3', deadline: createActionDeadline(5000) });
+    expect(evaluate).toHaveBeenCalledTimes(1);
+  });
+});

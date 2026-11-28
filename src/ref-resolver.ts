@@ -145,6 +145,45 @@ export function resolveInteractionTimeoutMs(timeoutMs?: number): number {
   return Math.max(500, Math.min(60000, Math.floor(timeoutMs ?? 8000)));
 }
 
+/** One action's time budget, shared by ref resolution, target search, the presence gate and Playwright. */
+export interface ActionDeadline {
+  readonly timeoutMs: number;
+  readonly at: number;
+  /** Milliseconds left, never below 1: Playwright treats 0 as no timeout. */
+  remainingMs: () => number;
+  expired: () => boolean;
+  /** Settles with the operation, or with `{ timedOut: true }` once the budget is spent. */
+  race: <T>(operation: Promise<T>) => Promise<{ timedOut: false; value: T } | { timedOut: true }>;
+}
+
+export function createActionDeadline(timeoutMs: number): ActionDeadline {
+  const at = Date.now() + timeoutMs;
+  return {
+    timeoutMs,
+    at,
+    remainingMs: () => Math.max(1, at - Date.now()),
+    expired: () => Date.now() >= at,
+    race: async <T>(operation: Promise<T>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          operation.then((value) => ({ timedOut: false as const, value })),
+          new Promise<{ timedOut: true }>((resolve) => {
+            timer = setTimeout(
+              () => {
+                resolve({ timedOut: true });
+              },
+              Math.max(0, at - Date.now()),
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
 /** Bounded delay validator for animation/interaction delays. */
 export function resolveBoundedDelayMs(value: number | undefined, label: string, maxMs: number): number {
   const normalized = Math.floor(value ?? 0);

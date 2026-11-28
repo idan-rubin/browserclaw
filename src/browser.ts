@@ -17,6 +17,9 @@ import { evaluateViaPlaywright, evaluateInAllFramesViaPlaywright, type FrameEval
 import {
   clickViaPlaywright,
   mouseClickViaPlaywright,
+  mouseMoveViaPlaywright,
+  mouseButtonViaPlaywright,
+  mouseWheelViaPlaywright,
   pressAndHoldViaCdp,
   clickByTextViaPlaywright,
   clickByRoleViaPlaywright,
@@ -32,7 +35,7 @@ import {
   armFileUploadViaPlaywright,
   uploadViaPlaywright,
 } from './actions/interaction.js';
-import { pressKeyViaPlaywright, insertTextViaPlaywright } from './actions/keyboard.js';
+import { pressKeyViaPlaywright, insertTextViaPlaywright, keyTransitionViaPlaywright } from './actions/keyboard.js';
 import {
   navigateViaPlaywright,
   traverseHistoryViaPlaywright,
@@ -97,6 +100,11 @@ import type {
   FormField,
   ClickOptions,
   TypeOptions,
+  SelectOptions,
+  MouseButtonOptions,
+  MouseMoveOptions,
+  MouseWheelOptions,
+  ActionReceipt,
   WaitOptions,
   ScreenshotOptions,
   ConsoleMessage,
@@ -335,7 +343,7 @@ export class CrawlPage {
    * await page.click('e4', { modifiers: ['Control'] });
    * ```
    */
-  async click(ref: string, opts?: ClickOptions): Promise<void> {
+  async click(ref: string, opts?: ClickOptions): Promise<ActionReceipt> {
     return clickViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -365,7 +373,7 @@ export class CrawlPage {
    * await page.clickBySelector('.modal .close', { button: 'right' });
    * ```
    */
-  async clickBySelector(selector: string, opts?: ClickOptions): Promise<void> {
+  async clickBySelector(selector: string, opts?: ClickOptions): Promise<ActionReceipt> {
     return clickViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -401,7 +409,7 @@ export class CrawlPage {
     x: number,
     y: number,
     opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number; delayMs?: number; signal?: AbortSignal },
-  ): Promise<void> {
+  ): Promise<ActionReceipt> {
     return mouseClickViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -416,6 +424,88 @@ export class CrawlPage {
   }
 
   /**
+   * Move the pointer to viewport coordinates, dispatching real mouse events.
+   *
+   * @param x - X coordinate in CSS pixels
+   * @param y - Y coordinate in CSS pixels
+   * @param opts - Options (steps: intermediate move events, 1–100)
+   */
+  async mouseMove(x: number, y: number, opts?: MouseMoveOptions): Promise<ActionReceipt> {
+    return mouseMoveViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      x,
+      y,
+      steps: opts?.steps,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /**
+   * Press a mouse button at the pointer position and keep it down until `mouseUp()`.
+   * Combine with `mouseMove()` for sliders, canvases and custom drags.
+   *
+   * @example
+   * ```ts
+   * await page.mouseMove(100, 200);
+   * await page.mouseDown();
+   * await page.mouseMove(300, 200, { steps: 10 });
+   * await page.mouseUp();
+   * ```
+   */
+  async mouseDown(opts?: MouseButtonOptions): Promise<ActionReceipt> {
+    return mouseButtonViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      direction: 'down',
+      button: opts?.button,
+      clickCount: opts?.clickCount,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /** Release a mouse button pressed with `mouseDown()`. */
+  async mouseUp(opts?: MouseButtonOptions): Promise<ActionReceipt> {
+    return mouseButtonViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      direction: 'up',
+      button: opts?.button,
+      clickCount: opts?.clickCount,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /**
+   * Scroll with a real wheel event, at the pointer position or at `opts.x`/`opts.y`.
+   * It scrolls whatever is under the pointer: a scrollable panel, a map or the page.
+   * Resolves after the scroll has applied.
+   *
+   * @param deltaX - Horizontal scroll in CSS pixels (positive scrolls right)
+   * @param deltaY - Vertical scroll in CSS pixels (positive scrolls down)
+   *
+   * @example
+   * ```ts
+   * await page.mouseWheel(0, 600, { x: 400, y: 300 });
+   * ```
+   */
+  async mouseWheel(deltaX: number, deltaY: number, opts?: MouseWheelOptions): Promise<ActionReceipt> {
+    return mouseWheelViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      deltaX,
+      deltaY,
+      x: opts?.x,
+      y: opts?.y,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /**
    * Press and hold at page coordinates using raw CDP events.
    *
    * Bypasses Playwright's automation layer by dispatching CDP
@@ -424,14 +514,19 @@ export class CrawlPage {
    *
    * @param x - X coordinate in CSS pixels
    * @param y - Y coordinate in CSS pixels
-   * @param opts - Options (delay: ms before press, holdMs: hold duration)
+   * @param opts - Options (delay: ms before press, at most 5000; holdMs: hold duration, at most 30000;
+   *   signal: aborting releases the button)
    *
    * @example
    * ```ts
    * await page.pressAndHold(400, 300, { delay: 150, holdMs: 5000 });
    * ```
    */
-  async pressAndHold(x: number, y: number, opts?: { delay?: number; holdMs?: number }): Promise<void> {
+  async pressAndHold(
+    x: number,
+    y: number,
+    opts?: { delay?: number; holdMs?: number; signal?: AbortSignal },
+  ): Promise<ActionReceipt> {
     return pressAndHoldViaCdp({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -439,6 +534,7 @@ export class CrawlPage {
       y,
       delay: opts?.delay,
       holdMs: opts?.holdMs,
+      signal: opts?.signal,
       ssrfPolicy: this.ssrfPolicy,
     });
   }
@@ -465,7 +561,7 @@ export class CrawlPage {
       modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
       timeoutMs?: number;
     },
-  ): Promise<void> {
+  ): Promise<ActionReceipt> {
     return clickByTextViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -503,7 +599,7 @@ export class CrawlPage {
       modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
       timeoutMs?: number;
     },
-  ): Promise<void> {
+  ): Promise<ActionReceipt> {
     return clickByRoleViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -534,7 +630,7 @@ export class CrawlPage {
    * await page.type('e3', 'search query', { submit: true }); // press Enter after
    * ```
    */
-  async type(ref: string, text: string, opts?: TypeOptions): Promise<void> {
+  async type(ref: string, text: string, opts?: TypeOptions): Promise<ActionReceipt> {
     return typeViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -554,7 +650,7 @@ export class CrawlPage {
    * @param ref - Ref ID from a snapshot
    * @param opts - Timeout options
    */
-  async hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+  async hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ActionReceipt> {
     return hoverViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -575,14 +671,27 @@ export class CrawlPage {
    * ```ts
    * await page.select('e5', 'Option A');
    * await page.select('e5', 'Option A', 'Option B'); // multi-select
+   * await page.select('e5', ['Option A'], { timeoutMs: 3000 });
    * ```
    */
-  async select(ref: string, ...values: string[]): Promise<void> {
+  async select(ref: string, ...values: string[]): Promise<ActionReceipt>;
+  async select(ref: string, values: string[], opts?: SelectOptions): Promise<ActionReceipt>;
+  async select(ref: string, ...args: (string | string[] | SelectOptions | undefined)[]): Promise<ActionReceipt> {
+    const [first, opts] = args;
+    const values = Array.isArray(first)
+      ? first
+      : args.map((value) => {
+          if (typeof value !== 'string') throw new Error('select values must be strings');
+          return value;
+        });
+    const options = Array.isArray(first) && typeof opts === 'object' && !Array.isArray(opts) ? opts : undefined;
     return selectOptionViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       ref,
       values,
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
       ssrfPolicy: this.ssrfPolicy,
     });
   }
@@ -594,7 +703,11 @@ export class CrawlPage {
    * @param endRef - Ref ID of the drop target
    * @param opts - Timeout options
    */
-  async drag(startRef: string, endRef: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+  async drag(
+    startRef: string,
+    endRef: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<ActionReceipt> {
     return dragViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -622,7 +735,7 @@ export class CrawlPage {
    * ]);
    * ```
    */
-  async fill(fields: FormField[], opts?: { signal?: AbortSignal }): Promise<void> {
+  async fill(fields: FormField[], opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
     return fillFormViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -835,7 +948,7 @@ export class CrawlPage {
    * await page.press('Meta+Shift+p');
    * ```
    */
-  async press(key: string, opts?: { delayMs?: number; signal?: AbortSignal }): Promise<void> {
+  async press(key: string, opts?: { delayMs?: number; signal?: AbortSignal }): Promise<ActionReceipt> {
     return pressKeyViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -846,8 +959,42 @@ export class CrawlPage {
     });
   }
 
+  /**
+   * Hold a key down until `keyUp(key)`, for shortcuts and games that read held keys.
+   * Modifiers held this way apply to later `press()`, `mouseClick()` and `mouseDown()` calls.
+   *
+   * @example
+   * ```ts
+   * await page.keyDown('Shift');
+   * await page.mouseClick(100, 200);
+   * await page.keyUp('Shift');
+   * ```
+   */
+  async keyDown(key: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    return keyTransitionViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      key,
+      direction: 'down',
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /** Release a key held with `keyDown()`. */
+  async keyUp(key: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    return keyTransitionViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      key,
+      direction: 'up',
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
   /** Paste text into the focused editable control without simulating individual keystrokes. */
-  async insertText(text: string, opts?: { signal?: AbortSignal }): Promise<void> {
+  async insertText(text: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
     return insertTextViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,

@@ -303,6 +303,11 @@ import {
   SnapshotHydrationError, // snapshot returned without interactive refs
   NavigationRaceError, // the page navigated during an operation
   UnresponsiveCdpTargetError, // a tab never answered while connecting; close it or restart the browser
+  TargetNotFoundError, // a selector, text or role matched nothing and the page went idle
+  FieldValueRejectedError, // a field did not keep the typed text (err.outcome: empty, unchanged, appended, truncated)
+  EvaluateTimeoutError, // evaluate ran past timeoutMs; err.executionStopped, err.pageResponsive
+  LoadStateTimeoutError, // waitFor({ loadState }) timed out; err.pendingRequests names what is still loading
+  NavigationTimeoutError, // open, goto, reload, goBack or goForward timed out; err.committed, err.stopped
 } from 'browserclaw';
 
 try {
@@ -390,6 +395,15 @@ Actions that accept an abort `signal` stop waiting during page selection and bef
 
 > **Default timeouts:** 8000 ms for actions (click, type, fill, select, drag), 20000 ms for waits and navigation.
 
+Actions return as soon as the browser has handled the input: there is no fixed pause after a click, and a click that starts a navigation returns once the new page commits. A selector, text or role that matches nothing fails in about a second with `TargetNotFoundError` once the page is idle (no DOM changes, no requests in flight) instead of waiting out the timeout; `waitFor` an element a timer or a slow response adds later. When a click is covered, the error names the covering element by tag, `id`, `role`, `aria-label`, `aria-modal` and `title`, never its text or other attributes.
+
+Input actions resolve to an `ActionReceipt` of what the browser showed while they ran: tabs they opened (`popups`, including those an iframe opened), JavaScript `dialogs` and how they were answered, and file choosers opened with no upload armed (`fileChoosers`; nothing is uploaded and no system dialog appears). A receipt is `{}` when nothing happened:
+
+```typescript
+const { popups } = await page.click('e9'); // a target="_blank" link
+if (popups?.[0]) await browser.page(popups[0].targetId).waitFor({ loadState: 'domcontentloaded' });
+```
+
 ```typescript
 // Click
 await page.click('e1');
@@ -406,6 +420,7 @@ await page.type('e3', 'search', { submit: true }); // type + press Enter
 // Other interactions
 await page.hover('e2');
 await page.select('e5', 'Option A', 'Option B');
+await page.select('e5', ['Option A'], { timeoutMs: 3000 }); // with options
 await page.drag('e1', 'e4');
 await page.scrollIntoView('e7');
 
@@ -423,7 +438,9 @@ await page.fill([
 ]);
 ```
 
-`fill()` field types: `'text'` (default) calls Playwright `fill()` with the string value. `'checkbox'` and `'radio'` call `setChecked()` with `force: true` (works on hidden inputs behind custom styling). Truthy values are `true`, `1`, `'1'`, `'true'`. Type can be omitted and defaults to `'text'`. Fields with an empty or whitespace-only ref are silently skipped. `fill()` resolves without a result value.
+`type()` and the text fields of `fill()` read the field back after filling. When the page rejects the text (the field stays empty, keeps its old value or appends), browserclaw retries once with a real click and key presses, then throws `FieldValueRejectedError`; a `maxlength` cut is reported at once. Messages give lengths, never the text.
+
+`fill()` field types: `'text'` (default) calls Playwright `fill()` with the string value. `'checkbox'` and `'radio'` call `setChecked()` with `force: true` (works on hidden inputs behind custom styling). Truthy values are `true`, `1`, `'1'`, `'true'`. Type can be omitted and defaults to `'text'`. Fields with an empty or whitespace-only ref are silently skipped. `fill()` resolves to an `ActionReceipt`.
 
 `fill()` is the ergonomic form-filling case of the lower-level `batch()`, which runs a heterogeneous sequence of actions (click, mouseClick, type, insertText, press, hover, drag, select, fill, wait, …) in a single call:
 
@@ -433,8 +450,10 @@ const { results } = await page.batch([
   { kind: 'click', ref: 'e5' },
   { kind: 'wait', text: 'Welcome' },
 ]); // stops on first failure by default; pass { stopOnError: false } to continue after ordinary failures
-// results: [{ ok: true }, { ok: true }, { ok: true } | { ok: false, error }]
+// results: [{ ok: true }, { ok: true, receipt?: { popups, dialogs, fileChoosers } }, { ok: true } | { ok: false, error }]
 ```
+
+A step carries `receipt` only when it is non-empty; an `evaluate` step carries its `result`, and a nested `batch` carries `result: { results }`.
 
 Batches always stop when an action navigates or closes its page, even with `stopOnError: false`. Only dispatched actions appear in `results`; take a fresh snapshot before acting on the new document. Navigation-policy denials are thrown rather than returned as ordinary action failures.
 
@@ -459,7 +478,16 @@ await page.clickBySelector('#submit-btn');
 await page.mouseClick(400, 300);
 
 // Press and hold at coordinates (raw CDP events, bypasses automation detection)
-await page.pressAndHold(400, 300, { holdMs: 5000, delay: 150 });
+await page.pressAndHold(400, 300, { holdMs: 5000, delay: 150 }); // delay ≤ 5000, holdMs ≤ 30000; a signal releases the button
+
+// Low-level pointer and keys, for sliders, canvases and custom drags
+await page.mouseMove(100, 200);
+await page.mouseDown();
+await page.mouseMove(300, 200, { steps: 10 });
+await page.mouseUp();
+await page.mouseWheel(0, 600, { x: 400, y: 300 }); // real wheel event at a point; resolves after the scroll applies
+await page.keyDown('Shift');
+await page.keyUp('Shift');
 ```
 
 #### Highlight
@@ -535,8 +563,11 @@ await page.goForward(); // navigate forward in history
 await page.waitFor({ loadState: 'networkidle' });
 await page.waitFor({ text: 'Welcome' });
 await page.waitFor({ textGone: 'Loading...' });
-await page.waitFor({ url: '**/dashboard' });
+await page.waitFor({ url: '**/dashboard' }); // a string matches the whole URL; use ** wildcards
+await page.waitFor({ url: /\/dashboard/ }); // or a RegExp
+await page.waitFor({ url: (url) => url.searchParams.has('session') }); // or a predicate, run in Node
 await page.waitFor({ selector: '.loaded' }); // wait for CSS selector
+await page.waitFor({ selector: '.spinner', state: 'hidden' }); // 'attached' | 'detached' | 'visible' (default) | 'hidden'
 await page.waitFor({ fn: '() => document.readyState === "complete"' }); // custom JS (string)
 await page.waitFor({ fn: () => document.title === 'Done' }); // custom JS (function)
 await page.waitFor({ fn: (name) => document.querySelector('button')?.textContent === name, arg: 'Save' }); // with arg
@@ -544,6 +575,8 @@ await page.waitFor({ timeMs: 1000 }); // sleep
 await page.waitFor({ text: 'Ready', timeoutMs: 5000 }); // custom timeout
 await page.waitFor({ text: 'Ready', signal: AbortSignal.timeout(5000) });
 ```
+
+A `loadState` wait that times out throws `LoadStateTimeoutError` naming the requests still in flight (query strings left out). Navigation that times out throws `NavigationTimeoutError`, which says whether the new page committed; an uncommitted `goto`, `reload`, `goBack` or `goForward` is stopped, so the tab stays on the page it was on.
 
 ### Capture
 
@@ -701,6 +734,8 @@ const text = await page.evaluate('(el) => el.textContent', { ref: 'e1' });
 const count = await page.evaluate('() => document.querySelectorAll("img").length');
 const slow = await page.evaluate('() => document.readyState', { timeoutMs: 5000 }); // bounded (default 20s); pass an AbortSignal to cancel
 ```
+
+`timeoutMs` is a hard limit, even for a synchronous loop: browserclaw stops the script and rejects with `EvaluateTimeoutError`, whose `executionStopped` and `pageResponsive` say what state the tab is in. Timers or promises the script started earlier can still run. Stopping a script also stops a long task of the page's own. While another `evaluate` on the tab, or on a tab sharing its process, still holds the page, the timed-out script is left queued (`executionStopped: false`) and stopped later if it still holds the page.
 
 #### `evaluateInAllFrames(fn, opts?)`
 

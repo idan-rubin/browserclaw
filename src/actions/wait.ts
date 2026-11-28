@@ -2,12 +2,80 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import type { Frame, JSHandle } from 'playwright-core';
 
+import { pendingRequestsForState } from '../cdp-network-log.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, resolveBoundedDelayMs } from '../connection.js';
-import type { SsrfPolicy, WaitOptions } from '../types.js';
+import { LoadStateTimeoutError } from '../errors.js';
+import { describeUrlForError } from '../security.js';
+import type { PageState, SsrfPolicy, WaitOptions } from '../types.js';
 
 import { assertInteractionNavigationCompletedSafely } from './navigation.js';
 
 const MAX_WAIT_TIME_MS = 30000;
+const MAX_REPORTED_PENDING_REQUESTS = 20;
+const READY_STATE_READ_MS = 1000;
+const SELECTOR_STATES = new Set(['attached', 'detached', 'visible', 'hidden']);
+
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TimeoutError' || /Timeout \d+ms exceeded/.test(error.message));
+}
+
+function describeUrlMatcher(url: NonNullable<WaitOptions['url']>): string {
+  if (typeof url === 'string') return JSON.stringify(url);
+  if (url instanceof RegExp) return String(url);
+  return 'the url predicate';
+}
+
+function urlWaitTimeoutError(
+  url: NonNullable<WaitOptions['url']>,
+  currentUrl: string,
+  timeoutMs: number,
+  cause: unknown,
+): Error {
+  const hint =
+    typeof url === 'string' && !url.includes('*') && !/^[a-z][a-z0-9+.-]*:/i.test(url)
+      ? ` A string must match the whole URL: use '**/${url.replace(/^\/+/, '')}' or a RegExp to match part of it.`
+      : '';
+  return new Error(
+    `waitFor url ${describeUrlMatcher(url)} timed out after ${String(timeoutMs)}ms; the page is at ${describeUrlForError(currentUrl)}.${hint}`,
+    { cause },
+  );
+}
+
+// Adapted from ego lite (MIT): src/driver/page-waits.ts
+function loadStateTimeoutError(
+  state: PageState,
+  loadState: NonNullable<WaitOptions['loadState']>,
+  readyState: string,
+  timeoutMs: number,
+  cause: unknown,
+): LoadStateTimeoutError {
+  const now = Date.now();
+  const pendingRequests = pendingRequestsForState(state)
+    .slice(0, MAX_REPORTED_PENDING_REQUESTS)
+    .map(({ method, url, resourceType, startedAt }) => ({ method, url, resourceType, ageMs: now - startedAt }));
+  const listed = pendingRequests
+    .slice(0, 5)
+    .map(
+      (request) =>
+        `${request.method} ${describeUrlForError(request.url)} (${request.resourceType}, ${String(request.ageMs)}ms)`,
+    );
+  const more =
+    pendingRequests.length > listed.length ? `, and ${String(pendingRequests.length - listed.length)} more` : '';
+  const inFlight =
+    pendingRequests.length > 0 ? ` Still in flight: ${listed.join('; ')}${more}.` : ' No tracked request is in flight.';
+  const next =
+    loadState === 'networkidle'
+      ? ' Pages that poll or stream never reach networkidle: wait for a selector or text instead.'
+      : ' Wait for a selector or text the page shows when it is ready instead.';
+  return new LoadStateTimeoutError({
+    loadState,
+    timeoutMs,
+    pendingRequests,
+    readyState,
+    message: `waitFor loadState "${loadState}" timed out after ${String(timeoutMs)}ms (document.readyState: ${readyState}).${inFlight}${next}`,
+    cause,
+  });
+}
 
 function waitPredicateSource(fn: WaitOptions['fn']): string {
   const source = typeof fn === 'function' ? fn.toString() : (fn?.trim() ?? '');
@@ -67,7 +135,12 @@ export async function waitForViaPlaywright(
   opts.signal?.throwIfAborted();
   const page = await getPageForTargetId(opts);
   opts.signal?.throwIfAborted();
-  ensurePageState(page);
+  const state = ensurePageState(page);
+  if (opts.state !== undefined) {
+    if (!SELECTOR_STATES.has(opts.state))
+      throw new Error(`waitFor state must be 'attached', 'detached', 'visible' or 'hidden'`);
+    if (opts.selector === undefined || opts.selector.trim() === '') throw new Error('waitFor state requires selector');
+  }
   const totalTimeout = normalizeTimeoutMs(opts.timeoutMs, 20000);
   const deadline = Date.now() + totalTimeout;
 
@@ -120,15 +193,47 @@ export async function waitForViaPlaywright(
           page
             .locator(selector)
             .first()
-            .waitFor({ state: 'visible', ...waitOptions() }),
+            .waitFor({ state: opts.state ?? 'visible', ...waitOptions() }),
         );
     }
-    if (opts.url !== undefined && opts.url !== '') {
-      const url = opts.url.trim();
-      if (url !== '') await step(() => page.waitForURL(url, waitOptions()));
+    const url = typeof opts.url === 'string' ? opts.url.trim() : opts.url;
+    if (url !== undefined && url !== '') {
+      await step(async () => {
+        try {
+          await page.waitForURL(url, waitOptions());
+        } catch (error) {
+          if (!isTimeoutError(error) || opts.signal?.aborted === true) throw error;
+          throw urlWaitTimeoutError(url, page.url(), totalTimeout, error);
+        }
+      });
     }
     if (opts.loadState !== undefined) {
-      await step(() => page.waitForLoadState(opts.loadState, waitOptions()));
+      const loadState = opts.loadState;
+      await step(async () => {
+        try {
+          await page.waitForLoadState(loadState, waitOptions());
+        } catch (error) {
+          if (!isTimeoutError(error) || opts.signal?.aborted === true) throw error;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const readyState = await Promise.race([
+            page
+              .evaluate(() => document.readyState)
+              .catch((readError: unknown) => {
+                console.warn(
+                  `[browserclaw] could not read document.readyState: ${readError instanceof Error ? readError.message : String(readError)}`,
+                );
+                return 'unknown';
+              }),
+            new Promise<string>((resolve) => {
+              timer = setTimeout(() => {
+                resolve('unknown');
+              }, READY_STATE_READ_MS);
+            }),
+          ]);
+          clearTimeout(timer);
+          throw loadStateTimeoutError(state, loadState, readyState, totalTimeout, error);
+        }
+      });
     }
     if (predicate) {
       opts.signal?.throwIfAborted();

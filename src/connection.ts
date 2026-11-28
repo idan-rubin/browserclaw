@@ -67,9 +67,11 @@ export {
   requireRef,
   requireRefOrSelector,
   resolveInteractionTimeoutMs,
+  createActionDeadline,
   resolveBoundedDelayMs,
   refLocator,
 } from './ref-resolver.js';
+export type { ActionDeadline } from './ref-resolver.js';
 
 // ── Errors ──
 
@@ -79,6 +81,11 @@ export {
   SnapshotHydrationError,
   NavigationRaceError,
   UnresponsiveCdpTargetError,
+  TargetNotFoundError,
+  EvaluateTimeoutError,
+  FieldValueRejectedError,
+  LoadStateTimeoutError,
+  NavigationTimeoutError,
 } from './errors.js';
 
 /**
@@ -1148,6 +1155,33 @@ interface PageSelectionOptions {
   signal?: AbortSignal;
 }
 
+const ATTACHING_PAGE_WAIT_MS = 10_000;
+const ATTACHING_PAGE_POLL_MS = 50;
+
+// Playwright surfaces a new tab, such as a popup, only once its first document commits.
+async function waitForAttachingPage(
+  browser: Browser,
+  known: Page[],
+  targetId: string,
+  signal: AbortSignal | undefined,
+): Promise<Page | 'loading' | undefined> {
+  const log = cdpNetworkLogs.get(browser);
+  if (log?.hasPage(targetId) !== true) return undefined;
+  const seen = new Set(known);
+  const deadline = Date.now() + ATTACHING_PAGE_WAIT_MS;
+  while (log.hasPage(targetId) && browser.isConnected()) {
+    signal?.throwIfAborted();
+    for (const page of getAllPages(browser)) {
+      if (seen.has(page)) continue;
+      seen.add(page);
+      if ((await pageTargetId(page).catch(() => null)) === targetId) return page;
+    }
+    if (Date.now() >= deadline) return 'loading';
+    await new Promise((resolve) => setTimeout(resolve, ATTACHING_PAGE_POLL_MS));
+  }
+  return undefined;
+}
+
 async function getPageForTargetIdOnce(opts: PageSelectionOptions) {
   opts.signal?.throwIfAborted();
   if (
@@ -1178,7 +1212,24 @@ async function getPageForTargetIdOnce(opts: PageSelectionOptions) {
   const identities = await Promise.all(
     accessible.map(async (page) => ({ page, targetId: await pageTargetId(page).catch(() => null) })),
   );
-  const found = identities.find((entry) => entry.targetId === opts.targetId)?.page;
+  let found = identities.find((entry) => entry.targetId === opts.targetId)?.page;
+  if (!found) {
+    const attaching = await waitForAttachingPage(browser, pages, opts.targetId, opts.signal);
+    if (attaching === 'loading')
+      throw new BrowserTabNotFoundError(
+        `Tab ${opts.targetId} has not loaded its first page after ${String(ATTACHING_PAGE_WAIT_MS)}ms. The site may be slow: retry, or call browser.tabs() to list open tabs.`,
+      );
+    if (attaching !== undefined) {
+      const admitted = await partitionAccessiblePages({
+        browser,
+        cdpUrl: opts.cdpUrl,
+        pages: [attaching],
+        ssrfPolicy: opts.ssrfPolicy,
+      });
+      if (admitted.accessible.length === 0) throw new BlockedBrowserTargetError();
+      found = attaching;
+    }
+  }
   if (!found) {
     throw new BrowserTabNotFoundError(
       `Tab not found (targetId: ${opts.targetId}). Call browser.tabs() to list open tabs.`,

@@ -123,7 +123,10 @@ await page.press('Escape');
 ```typescript
 await page.scrollIntoView('e15'); // preferred — scroll an element into view
 await page.evaluate('window.scrollBy(0, 500)'); // page-level scroll
+await page.mouseWheel(0, 600, { x: 400, y: 300 }); // real wheel: scrolls the panel, map or page under that point
 ```
+
+For sliders, canvases and custom drags, `mouseMove`, `mouseDown` and `mouseUp` give you the separate steps; `keyDown('Shift')` / `keyUp('Shift')` hold a modifier across them.
 
 ### Screenshot
 
@@ -150,12 +153,32 @@ await page.clickBySelector('#submit-btn');
 await page.mouseClick(400, 300); // coordinates
 ```
 
+A selector, text or role that matches nothing fails within about a second with `TargetNotFoundError` once the page has gone quiet; it does not wait out the timeout. If the element appears later (after a timer or a slow response), `waitFor` it first.
+
+### What an action reports
+
+Input actions (`click`, `type`, `press`, `select`, `mouseClick`, …) resolve to a receipt of what the browser showed while they ran. It is empty (`{}`) when nothing happened:
+
+```typescript
+const { popups, dialogs, fileChoosers } = await page.click('e5');
+if (popups?.[0]) {
+  const tab = browser.page(popups[0].targetId); // the tab the click opened
+  await tab.waitFor({ loadState: 'domcontentloaded' });
+}
+// dialogs: [{ type: 'confirm', message: 'Delete?', handled: 'dismissed', by: 'default' }]
+// fileChoosers: [{ multiple: false }] — nothing was uploaded; use page.upload(ref, paths) instead
+```
+
+A receipt reports what the browser did, not whether the site accepted it: re-snapshot to confirm. In `batch`, each step's result carries `receipt` only when it is non-empty, and `evaluate` steps carry `result`.
+
 ### `evaluate` — use it for _reading_, not _acting_
 
 ```typescript
 const title = await page.evaluate('document.title');
 const count = await page.evaluate('document.querySelectorAll(".item").length');
 ```
+
+`timeoutMs` (default 20000) is a hard limit: a script still running then, even a synchronous loop, is stopped and the call rejects with `EvaluateTimeoutError`. While another `evaluate` still holds the page, the timed-out script is left queued instead (`executionStopped: false`).
 
 Use `evaluate` to read DOM state (detection, extraction, queries) that native APIs don't expose. **Use native actions to click or type** — scripted DOM mutations can bypass keyboard, pointer, and input behavior the site expects. For actions, always use `page.click()`, `page.type()`, `page.press()`.
 
@@ -228,12 +251,14 @@ Use `page.onDialog(handler)` for a persistent handler that handles every dialog 
 ```typescript
 await page.waitFor({ text: 'Order confirmed' });
 await page.waitFor({ selector: '.results-list' });
-await page.waitFor({ url: 'checkout/success' });
+await page.waitFor({ selector: '.spinner', state: 'hidden' }); // or 'attached' / 'detached'
+await page.waitFor({ url: '**/checkout/success' }); // a string must match the whole URL
+await page.waitFor({ url: /checkout\/success/ });
 await page.waitFor({ loadState: 'networkidle' });
 await page.waitFor({ timeMs: 2000 }); // last resort
 ```
 
-`waitFor({ timeMs })` caps at 30 seconds. For longer waits, loop.
+`waitFor({ timeMs })` caps at 30 seconds. For longer waits, loop. A timed-out `loadState` wait rejects with `LoadStateTimeoutError`, which names the requests still in flight; pages that poll never reach `networkidle`, so wait for a selector or text instead.
 
 ### Multi-tab
 
@@ -244,7 +269,7 @@ await browser.focus(page.id); // switch back
 await browser.close(page2.id); // close a single tab
 ```
 
-For tabs opened by a click (not by explicit `open()`), see the tab-manager entry in [Agentic skills](#agentic-skills-browserclaw-agent) below.
+A tab a click opened is in that click's receipt (`popups`, see [What an action reports](#what-an-action-reports)). For tab lifecycle beyond that, see the tab-manager entry in [Agentic skills](#agentic-skills-browserclaw-agent) below.
 
 ### Extract data from a listing
 
@@ -278,6 +303,12 @@ Navigation to private or loopback addresses is blocked by default. For trusted l
 ## Recovery
 
 **Click didn't work / ref not found** — re-snapshot (ref is stale), try a different ref, `scrollIntoView(ref)` then click, or fall back to `clickByText(...)` / `clickByRole(...)`.
+
+**`TargetNotFoundError`** — nothing matched and the page is idle. Re-snapshot and use what is there, or `waitFor` the element if something still has to load it.
+
+**"is not interactable (covered)"** — the error names the covering element (for example `<div id="consent" role="dialog">`). Close or answer it, then retry.
+
+**`FieldValueRejectedError`** — the field did not keep the text (it stayed empty, kept its old value, appended, or hit `maxlength`). Try `type(ref, text, { slowly: true })`, click the field first, or shorten the text.
 
 **Repeated action isn't making progress** — you may be stuck in a loop. Check `page.url()` / `page.title()`, try a different element or navigate away and back.
 

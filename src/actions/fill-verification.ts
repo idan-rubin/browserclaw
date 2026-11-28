@@ -1,0 +1,167 @@
+import type { Locator, Page } from 'playwright-core';
+
+import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
+import type { ActionDeadline } from '../ref-resolver.js';
+
+const VERIFY_READS = 5;
+const VERIFY_INTERVAL_MS = 50;
+// Playwright sets these directly, and their value is normalized by the browser.
+const UNVERIFIED_INPUT_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range']);
+
+export interface FieldState {
+  kind: 'input' | 'textarea' | 'contenteditable' | 'other';
+  type: string;
+  value: string;
+  /** -1 when the field has no maxlength. */
+  maxLength: number;
+}
+
+export type FillOutcome = 'exact' | 'formatted' | 'changed' | FieldValueOutcome;
+
+function normalize(text: string, kind: FieldState['kind']): string {
+  const value = text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ');
+  return kind === 'contenteditable' && value.endsWith('\n') ? value.slice(0, -1) : value;
+}
+
+// Adapted from ego lite (MIT): src/driver/page-actions.ts
+/** Classify what a field shows after filling. `empty`, `unchanged`, `appended` and `truncated` are rejections. */
+export function classifyFillOutcome(before: FieldState, expectedText: string, actualText: string): FillOutcome {
+  const expected = normalize(expectedText, before.kind);
+  const actual = normalize(actualText, before.kind);
+  const previous = normalize(before.value, before.kind);
+  if (actual === expected) return 'exact';
+  if (expected === '') return 'unchanged';
+  if (before.maxLength > 0 && expected.length > before.maxLength && actual === expected.slice(0, before.maxLength))
+    return 'truncated';
+  if (actual !== '' && actual.toLowerCase() === expected.toLowerCase()) return 'formatted';
+  if (/^[\d\s()+\-./,]+$/.test(expected) && /\d/.test(expected)) {
+    const digits = (text: string): string => text.replace(/\D/g, '');
+    if (digits(actual) === digits(expected)) return 'formatted';
+  }
+  if (before.type === 'number' && actual.trim() !== '' && Number(actual) === Number(expected)) return 'formatted';
+  if (actual === '') return 'empty';
+  if (previous !== '' && actual === previous + expected) return 'appended';
+  if (previous !== '' && actual === previous) return 'unchanged';
+  return 'changed';
+}
+
+function isRejected(outcome: FillOutcome): outcome is FieldValueOutcome {
+  return outcome === 'empty' || outcome === 'unchanged' || outcome === 'appended' || outcome === 'truncated';
+}
+
+/** Read a field's kind, type, value and maxlength. Undefined when the read fails or hits the deadline. */
+export async function readFieldState(
+  locator: Locator,
+  deadline: ActionDeadline,
+  label: string,
+): Promise<FieldState | undefined> {
+  try {
+    const outcome = await deadline.race(
+      locator.evaluate(
+        (el: Element) => {
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'input' || tag === 'textarea') {
+            const field = el as HTMLInputElement | HTMLTextAreaElement;
+            return {
+              kind: tag,
+              type: tag === 'input' ? (field as HTMLInputElement).type.toLowerCase() : '',
+              value: field.value,
+              maxLength: field.maxLength,
+            };
+          }
+          if ((el as HTMLElement).isContentEditable)
+            return { kind: 'contenteditable', type: '', value: (el as HTMLElement).innerText, maxLength: -1 };
+          return { kind: 'other', type: '', value: '', maxLength: -1 };
+        },
+        undefined,
+        { timeout: deadline.remainingMs() },
+      ),
+    );
+    if (!outcome.timedOut) return outcome.value as FieldState;
+    console.warn(`[browserclaw] could not verify field "${label}": the read did not answer before the action timeout`);
+  } catch (error) {
+    console.warn(
+      `[browserclaw] could not verify field "${label}": ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return undefined;
+}
+
+async function settledOutcome(
+  locator: Locator,
+  before: FieldState,
+  text: string,
+  deadline: ActionDeadline,
+  label: string,
+): Promise<FillOutcome | undefined> {
+  let previous: string | undefined;
+  let outcome: FillOutcome | undefined;
+  for (let read = 0; read < VERIFY_READS; read++) {
+    const state = await readFieldState(locator, deadline, label);
+    if (state === undefined) return undefined;
+    outcome = classifyFillOutcome(before, text, state.value);
+    if (!isRejected(outcome) || outcome === 'truncated') return outcome;
+    // Two equal readings mean the page is done reacting.
+    const reading = `${outcome}\u0000${state.value}`;
+    if (reading === previous) return outcome;
+    previous = reading;
+    if (read + 1 < VERIFY_READS) await new Promise((resolve) => setTimeout(resolve, VERIFY_INTERVAL_MS));
+  }
+  return outcome;
+}
+
+function rejectionMessage(label: string, outcome: FieldValueOutcome, text: string, maxLength: number): string {
+  const expected = `expected ${String(text.length)} characters`;
+  const next =
+    'The page may need a different input (type(ref, text, { slowly: true }), or click the field first), or it rejects this value.';
+  switch (outcome) {
+    case 'truncated':
+      return `Field "${label}" kept only the first ${String(maxLength)} of ${String(text.length)} characters (maxlength ${String(maxLength)}). Shorten the text or use a field that accepts all of it.`;
+    case 'empty':
+      return `Field "${label}" did not accept the text: it is still empty after fill and after a retry with real key presses (${expected}). ${next}`;
+    case 'unchanged':
+      return `Field "${label}" did not accept the text: it still shows its previous value after fill and after a retry with real key presses (${expected}). ${next}`;
+    case 'appended':
+      return `Field "${label}" did not accept the text: the text was added after the existing value instead of replacing it, after fill and after a retry with real key presses (${expected}). ${next}`;
+  }
+}
+
+export async function fillAndVerify(opts: {
+  page: Page;
+  locator: Locator;
+  text: string;
+  label: string;
+  deadline: ActionDeadline;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { page, locator, text, label, deadline, signal } = opts;
+  const before = await readFieldState(locator, deadline, label);
+  await locator.fill(text, { timeout: deadline.remainingMs(), signal });
+  if (before === undefined || before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
+  const first = await settledOutcome(locator, before, text, deadline, label);
+  if (first === undefined || !isRejected(first)) return;
+  if (first === 'truncated')
+    throw new FieldValueRejectedError({
+      target: label,
+      outcome: first,
+      attempts: 1,
+      message: rejectionMessage(label, first, text, before.maxLength),
+    });
+  signal?.throwIfAborted();
+  await locator.click({ timeout: deadline.remainingMs(), signal });
+  signal?.throwIfAborted();
+  await page.keyboard.press('ControlOrMeta+a');
+  if (text === '') await page.keyboard.press('Backspace');
+  else await page.keyboard.type(text);
+  const second = await settledOutcome(locator, before, text, deadline, label);
+  if (second === undefined || !isRejected(second)) return;
+  throw new FieldValueRejectedError({
+    target: label,
+    outcome: second,
+    attempts: 2,
+    message: rejectionMessage(label, second, text, before.maxLength),
+  });
+}
