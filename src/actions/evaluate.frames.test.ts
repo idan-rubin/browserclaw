@@ -2,20 +2,27 @@ import type { Page } from 'playwright-core';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 
 import type * as ConnectionModule from '../connection.js';
+import { EvaluateTimeoutError } from '../errors.js';
 import * as security from '../security.js';
 
-const { mockGetPageForTargetId, mockTryTerminateExecutionForPage } = vi.hoisted(() => ({
+import type * as FenceModule from './navigation-fence.js';
+
+const { mockGetPageForTargetId, mockRecoverTabExecution, mockEnsureTabFence } = vi.hoisted(() => ({
   mockGetPageForTargetId: vi.fn<(opts: unknown) => Promise<Page>>(),
-  mockTryTerminateExecutionForPage: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
+  mockRecoverTabExecution: vi
+    .fn<() => Promise<{ executionStopped: boolean; navigationStopped: boolean; pageResponsive: boolean }>>()
+    .mockResolvedValue({ executionStopped: true, navigationStopped: false, pageResponsive: true }),
+  mockEnsureTabFence: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }));
 
 vi.mock('../connection.js', async (importOriginal) => {
   const actual = await importOriginal<typeof ConnectionModule>();
-  return {
-    ...actual,
-    getPageForTargetId: mockGetPageForTargetId,
-    tryTerminateExecutionForPage: mockTryTerminateExecutionForPage,
-  };
+  return { ...actual, getPageForTargetId: mockGetPageForTargetId };
+});
+
+vi.mock('./navigation-fence.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof FenceModule>();
+  return { ...actual, ensureTabFence: mockEnsureTabFence, recoverTabExecution: mockRecoverTabExecution };
 });
 
 const { evaluateInAllFramesViaPlaywright } = await import('./evaluate.js');
@@ -37,12 +44,12 @@ describe('evaluateInAllFramesViaPlaywright — per-frame SSRF validation', () =>
 
     await expect(
       evaluateInAllFramesViaPlaywright({ cdpUrl: 'http://localhost:9222', fn: '() => 1', timeoutMs: 500 }),
-    ).rejects.toThrow('All-frame evaluate timed out after 500ms');
+    ).rejects.toThrow(EvaluateTimeoutError);
     expect(frame.evaluate).not.toHaveBeenCalled();
   });
 
   it('does not terminate page execution when post-evaluation validation times out', async () => {
-    mockTryTerminateExecutionForPage.mockClear();
+    mockRecoverTabExecution.mockClear();
     let url = 'about:blank';
     const frame = {
       url: () => url,
@@ -65,9 +72,9 @@ describe('evaluateInAllFramesViaPlaywright — per-frame SSRF validation', () =>
         fn: '() => 1',
         timeoutMs: 500,
       }),
-    ).rejects.toThrow('All-frame evaluate timed out after 500ms');
+    ).rejects.toMatchObject({ name: 'EvaluateTimeoutError', executionStopped: false, mayHaveLateEffects: false });
     expect(frame.evaluate).toHaveBeenCalledOnce();
-    expect(mockTryTerminateExecutionForPage).not.toHaveBeenCalled();
+    expect(mockRecoverTabExecution).not.toHaveBeenCalled();
   });
 
   it('does not log blocked frame URL credentials or query tokens', async () => {
@@ -87,28 +94,45 @@ describe('evaluateInAllFramesViaPlaywright — per-frame SSRF validation', () =>
     expect(JSON.stringify(warn.mock.calls)).not.toContain('secret');
   });
 
-  it('bounds a frame whose Playwright evaluation never settles', async () => {
-    mockTryTerminateExecutionForPage.mockClear();
-    const frame = {
-      url: () => 'about:blank',
-      name: () => 'main',
-      evaluate: vi.fn(() => new Promise<never>(() => undefined)),
-    };
-    mockGetPageForTargetId.mockResolvedValue({ url: () => 'about:blank', frames: () => [frame] } as unknown as Page);
+  it.each([undefined, 'T1'])(
+    'stops a frame whose evaluation never settles through the fence session (targetId=%s)',
+    async (targetId) => {
+      mockRecoverTabExecution.mockClear();
+      mockEnsureTabFence.mockClear();
+      let stop: (error: Error) => void = () => undefined;
+      const frame = {
+        url: () => 'about:blank',
+        name: () => 'main',
+        evaluate: vi.fn(
+          () =>
+            new Promise<never>((_, reject) => {
+              stop = reject;
+            }),
+        ),
+      };
+      const page = { url: () => 'about:blank', frames: () => [frame] } as unknown as Page;
+      mockGetPageForTargetId.mockResolvedValue(page);
+      mockRecoverTabExecution.mockImplementationOnce(() => {
+        stop(new Error('Execution was terminated'));
+        return Promise.resolve({ executionStopped: true, navigationStopped: false, pageResponsive: true });
+      });
 
-    await expect(
-      evaluateInAllFramesViaPlaywright({
-        cdpUrl: 'http://localhost:9222',
-        targetId: 'T1',
-        fn: '() => 1',
+      await expect(
+        evaluateInAllFramesViaPlaywright({ cdpUrl: 'http://localhost:9222', targetId, fn: '() => 1', timeoutMs: 500 }),
+      ).rejects.toMatchObject({
+        name: 'EvaluateTimeoutError',
         timeoutMs: 500,
-      }),
-    ).rejects.toThrow('All-frame evaluate timed out after 500ms');
-    expect(frame.evaluate).toHaveBeenCalledOnce();
-    expect(mockTryTerminateExecutionForPage).toHaveBeenCalledWith(
-      expect.objectContaining({ cdpUrl: 'http://localhost:9222', targetId: 'T1' }),
-    );
-  });
+        executionStopped: true,
+        pageResponsive: true,
+      });
+      expect(frame.evaluate).toHaveBeenCalledOnce();
+      expect(mockEnsureTabFence).toHaveBeenCalledWith(page, expect.anything());
+      expect(mockRecoverTabExecution).toHaveBeenCalledWith(page, {
+        mayStopLoading: expect.any(Function) as unknown,
+        mayTerminate: expect.any(Function) as unknown,
+      });
+    },
+  );
 
   it('uses the shared evaluator for statement-form code', async () => {
     const frame = {

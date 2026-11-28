@@ -109,8 +109,17 @@ export function createPopupFence(link: PopupFenceLink) {
     return attempt;
   };
 
+  const settled = (target: OpenedTarget): void => {
+    target.opener?.tabSettled(target);
+    target.entry?.opener.tabSettled(target.entry);
+  };
+
   const prune = (now: number): void => {
-    pending = pending.filter((entry) => now - entry.at < DISPOSITION_TTL_MS);
+    pending = pending.filter((entry) => {
+      if (now - entry.at < DISPOSITION_TTL_MS) return true;
+      if (!entry.target) entry.opener.tabSettled(entry);
+      return false;
+    });
   };
 
   const netWanted = (): boolean => {
@@ -269,7 +278,17 @@ export function createPopupFence(link: PopupFenceLink) {
         },
       },
       session,
-      { birth: { targetId, opener, closeTab: () => closeTab(targetId) }, registry },
+      {
+        birth: {
+          targetId,
+          opener,
+          closeTab: () => closeTab(targetId),
+          onSettled: () => {
+            settled(target);
+          },
+        },
+        registry,
+      },
     );
     await fence.ready;
     target.fence = fence;
@@ -320,6 +339,7 @@ export function createPopupFence(link: PopupFenceLink) {
 
   const attribute = (target: OpenedTarget, opener: PopupOpener): void => {
     target.opener = opener;
+    opener.tabOpening(target.entry ?? target);
     target.standing = createOpenedTabStanding(opener);
     const arming = arm(target, opener);
     target.arming = arming;
@@ -550,6 +570,7 @@ export function createPopupFence(link: PopupFenceLink) {
       if (other.target) void refuse(other.target);
     }
     pending.push(entry);
+    opener.tabOpening(entry);
   };
 
   const claim = (params: CdpMessage): Promise<void> | undefined => {
@@ -635,7 +656,11 @@ export function createPopupFence(link: PopupFenceLink) {
         for (const done of closeWaiters.get(targetId) ?? []) done();
         closeWaiters.delete(targetId);
         closing.delete(targetId);
-        opened.get(targetId)?.release();
+        const target = opened.get(targetId);
+        if (target) {
+          target.release();
+          settled(target);
+        }
         opened.delete(targetId);
         for (const [frameId, owner] of frameOwners) if (owner === targetId) frameOwners.delete(frameId);
         for (const [requestId, target] of chains) if (target.targetId === targetId) chains.delete(requestId);

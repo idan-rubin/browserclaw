@@ -179,6 +179,45 @@ describe('toAIFriendlyError', () => {
     expect(result.message).toContain('hidden or covered');
   });
 
+  it('names a blocking dialog by allow-listed attributes only', () => {
+    const err = new Error(
+      [
+        'locator.click: Timeout 8000ms exceeded.',
+        'Call log:',
+        "  - waiting for locator('#save')",
+        '    - <div id="consent" role="dialog" class="modal x" data-token="secret" aria-modal="true" aria-label="Cookie consent">We use cookies</div> intercepts pointer events',
+      ].join('\n'),
+    );
+    const result = toAIFriendlyError(err, '#save', 3000);
+    expect(result.message).toBe(
+      'Element "#save" is not interactable (covered): <div id="consent" role="dialog" aria-label="Cookie consent" aria-modal="true"> intercepts pointer events. It is a dialog ("Cookie consent"): close or answer it (find its close, accept or cancel button in a new snapshot, or press Escape), then retry. If the dialog is what you meant to use, act on its controls instead.',
+    );
+  });
+
+  it('names the hit element and its covering ancestor, and drops values on a parse failure', () => {
+    const subtree = toAIFriendlyError(
+      new Error(
+        '<span class="icon"></span> from <iframe title="Chat" src="https://chat.test/?t=secret"></iframe> subtree intercepts pointer events',
+      ),
+      'e4',
+    );
+    expect(subtree.message).toContain('<iframe title="Chat"> intercepts pointer events at the click point (<span>)');
+    expect(subtree.message).toContain('It is an embedded frame');
+    expect(subtree.message).not.toContain('secret');
+    const unparsable = toAIFriendlyError(
+      new Error('<div title="a "quoted" thing" id="x">text</div> intercepts pointer events'),
+      'e5',
+    );
+    expect(unparsable.message).toContain('<div> intercepts pointer events');
+    expect(unparsable.message).not.toContain('quoted');
+  });
+
+  it('reports the caller timeout instead of the remaining budget', () => {
+    expect(toAIFriendlyError(new Error('Timeout 7312ms exceeded'), 'e2', 8000).message).toContain(
+      'timed out after 8000ms',
+    );
+  });
+
   it('transforms generic timeout', () => {
     const err = new Error('Timeout 5000ms exceeded');
     const result = toAIFriendlyError(err, 'e2');

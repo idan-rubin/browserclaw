@@ -5,7 +5,7 @@ import { AmbiguousTargetError, formatAmbiguousCandidates } from '../errors.js';
 import { deadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
 import { describeTargetCandidates } from '../target-candidates.js';
 
-import { waitForTargetPresence } from './target-presence.js';
+import { pollTargetPresence, waitForTargetPresence } from './target-presence.js';
 
 export interface StrictTargetSearch {
   page: Page;
@@ -30,6 +30,14 @@ export async function clickStrictTarget(
   if (search.index !== undefined && (!Number.isInteger(search.index) || search.index < 0))
     throw new Error(`index must be a non-negative integer, got ${String(search.index)}.`);
   const visible = search.tiers.map((tier) => tier.filter({ visible: true }));
+  await pollTargetPresence({
+    page: search.page,
+    count: async () =>
+      (await Promise.all(search.tiers.map((tier) => tier.count()))).reduce((sum, count) => sum + count, 0),
+    deadline: search.deadline,
+    target: search.target,
+    signal: search.signal,
+  });
   let shortOf: number | undefined;
   const decided = await waitForTargetPresence(
     async () => {

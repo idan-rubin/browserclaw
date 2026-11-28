@@ -47,6 +47,8 @@ function opener(): PopupOpener & { reportClosedPopup: ReturnType<typeof vi.fn<(e
     standingPolicy: () => ({ standingSsrfPolicy: { allowedHostnames: ['localhost'] } }),
     reportClosedPopup: vi.fn<(error: unknown) => void>(),
     notify: () => undefined,
+    tabOpening: () => undefined,
+    tabSettled: () => undefined,
   };
 }
 

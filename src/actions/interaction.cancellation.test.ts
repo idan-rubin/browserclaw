@@ -3,13 +3,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as ConnectionModule from '../connection.js';
 
-import { clickViaPlaywright, fillFormViaPlaywright, typeViaPlaywright } from './interaction.js';
+import { clickViaPlaywright, fillFormViaPlaywright, pressAndHoldViaCdp, typeViaPlaywright } from './interaction.js';
 import type * as NavigationModule from './navigation.js';
 
 const mocks = vi.hoisted(() => ({
   getPage: vi.fn(),
   disconnect: vi.fn(),
   locator: vi.fn(),
+  send: vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(),
 }));
 
 vi.mock('../connection.js', async (importOriginal) => {
@@ -17,6 +18,8 @@ vi.mock('../connection.js', async (importOriginal) => {
   return {
     ...actual,
     getRestoredPageForTarget: mocks.getPage,
+    getPageForTargetId: mocks.getPage,
+    withPageScopedCdpClient: ({ fn }: Parameters<typeof actual.withPageScopedCdpClient>[0]) => fn(mocks.send),
     resolveRefLocator: mocks.locator,
     forceDisconnectPlaywrightConnection: mocks.disconnect,
   };
@@ -43,6 +46,15 @@ describe('native action cancellation', () => {
       locator: () => locator,
     } as unknown as Page);
   }
+
+  it('propagates a failed mouse release after a successful press', async () => {
+    mocks.getPage.mockResolvedValue({ url: () => 'about:blank', on: vi.fn(), isClosed: () => false });
+    const failure = new Error('release failed');
+    mocks.send.mockImplementation((_method, params) =>
+      params?.type === 'mouseReleased' ? Promise.reject(failure) : Promise.resolve(),
+    );
+    await expect(pressAndHoldViaCdp({ cdpUrl, x: 5, y: 6 })).rejects.toBe(failure);
+  });
 
   it('cancels the actual click signal without disconnecting the browser', async () => {
     const controller = new AbortController();

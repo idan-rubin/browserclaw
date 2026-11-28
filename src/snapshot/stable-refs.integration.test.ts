@@ -45,8 +45,8 @@ function refOf(result: SnapshotResult, name: string): string {
 
 const ALLOW_LOCAL = { dangerouslyAllowPrivateNetwork: true };
 
-function click(ref: string): Promise<void> {
-  return clickViaPlaywright({ cdpUrl: 'test', ref, ssrfPolicy: ALLOW_LOCAL });
+async function click(ref: string): Promise<void> {
+  await clickViaPlaywright({ cdpUrl: 'test', ref, ssrfPolicy: ALLOW_LOCAL });
 }
 
 async function staleReason(ref: string): Promise<string | undefined> {

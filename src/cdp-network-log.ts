@@ -1,7 +1,26 @@
 import type { Browser } from 'playwright-core';
 
-import type { NetworkRequest, PageState } from './types.js';
+import type { ActionPopup, NetworkRequest, PageState } from './types.js';
 import { truncateUtf16Safe } from './utf16.js';
+
+interface InFlightRequest {
+  method: string;
+  url: string;
+  resourceType: string;
+  sessionId: string;
+  frameId?: string;
+  loaderId?: string;
+  startedAt: number;
+}
+
+interface PopupRecord extends ActionPopup {
+  seq: number;
+}
+
+interface PendingPopup {
+  at: number;
+  url: string;
+}
 
 interface TargetLog {
   targetId: string;
@@ -9,13 +28,81 @@ interface TargetLog {
   state: Pick<PageState, 'requests' | 'nextRequestId'>;
   pending: Map<string, NetworkRequest>;
   requestKeys: WeakMap<NetworkRequest, string>;
+  inFlight: Map<string, InFlightRequest>;
+  frameParents: Map<string, string | undefined>;
+  lastActivityAt: number;
+  popupSeq: number;
+  popups: PopupRecord[];
+  pendingOpens: PendingPopup[];
+  dispositions: PendingPopup[];
+  possibleOpeners?: { targetId: string; intent: PendingPopup }[];
 }
 
+const MAX_IN_FLIGHT = 1000;
+const MAX_POPUPS = 20;
+// A popup's attach trails its windowOpen by a few milliseconds; anything older is not that popup.
+const POPUP_PAIRING_WINDOW_MS = 1000;
+
 const pendingByState = new WeakMap<PageState, Map<string, NetworkRequest>>();
+const logByState = new WeakMap<PageState, { log: TargetLog; isOpen: (targetId: string) => boolean }>();
 
 export function clearNetworkRequests(state: PageState): void {
   state.requests = [];
   pendingByState.get(state)?.clear();
+}
+
+/** In-flight requests of the page, its iframes and workers, or undefined when no CDP tap observes it. */
+export function networkActivityForState(state: PageState): { inflight: number; lastActivityAt: number } | undefined {
+  const entry = logByState.get(state);
+  if (!entry) return undefined;
+  return { inflight: entry.log.inFlight.size, lastActivityAt: entry.log.lastActivityAt };
+}
+
+/** Requests of the current documents still in flight, oldest first. */
+export function pendingRequestsForState(
+  state: PageState,
+): readonly { method: string; url: string; resourceType: string; startedAt: number }[] {
+  const entry = logByState.get(state);
+  if (!entry) return [];
+  return [...entry.log.inFlight.values()]
+    .sort((a, b) => a.startedAt - b.startedAt)
+    .map(({ method, url, resourceType, startedAt }) => ({ method, url, resourceType, startedAt }));
+}
+
+/** Where a page's popup record stands, so an action can read only what it opened. */
+export interface PopupMark {
+  seq: number;
+  at: number;
+}
+
+export function popupMarkForState(state: PageState): PopupMark {
+  return { seq: logByState.get(state)?.log.popupSeq ?? 0, at: Date.now() };
+}
+
+/** Popups recorded after `mark` whose tabs are still open. */
+export function popupsForState(state: PageState, mark: PopupMark): ActionPopup[] {
+  const entry = logByState.get(state);
+  if (!entry) return [];
+  return entry.log.popups
+    .filter((popup) => popup.seq > mark.seq && entry.isOpen(popup.targetId))
+    .map(({ targetId, url }) => ({ targetId, url }));
+}
+
+/** True while a window the page asked to open since `mark` has not attached yet. */
+export function hasUnpairedPopupSince(state: PageState, mark: PopupMark): boolean {
+  const entry = logByState.get(state);
+  return (
+    entry !== undefined &&
+    [entry.log.pendingOpens, entry.log.dispositions].some((queue) => queue.some((open) => open.at >= mark.at))
+  );
+}
+
+/** Forget windows the page asked to open since `mark` that never attached, such as blocked popups. */
+export function discardUnpairedPopupsSince(state: PageState, mark: PopupMark): void {
+  const log = logByState.get(state)?.log;
+  if (!log) return;
+  for (const queue of [log.pendingOpens, log.dispositions])
+    for (let index = queue.length - 1; index >= 0; index--) if (queue[index].at >= mark.at) queue.splice(index, 1);
 }
 
 function resourceType(value: unknown): string {
@@ -45,6 +132,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined;
 }
 
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
 function setResponse(request: NetworkRequest | undefined, response: unknown): void {
   const status = record(response)?.status;
   if (request && typeof status === 'number') {
@@ -53,54 +144,183 @@ function setResponse(request: NetworkRequest | undefined, response: unknown): vo
   }
 }
 
+const OBSERVED_METHODS = new Set([
+  'Target.attachedToTarget',
+  'Target.detachedFromTarget',
+  'Network.requestWillBeSent',
+  'Network.responseReceived',
+  'Network.loadingFailed',
+  'Network.loadingFinished',
+  'Page.frameAttached',
+  'Page.frameNavigated',
+  'Page.frameDetached',
+  'Page.windowOpen',
+  'Page.frameRequestedNavigation',
+]);
+
 /** Observe Chromium's existing Playwright sessions without creating remote request handles. */
 export function createCdpNetworkLog() {
   const targets = new Map<string, TargetLog>();
-  const sessions = new Map<string, { log: TargetLog; parent?: string }>();
+  const frameTargets = new Map<string, TargetLog>();
+  const sessions = new Map<string, { log: TargetLog; parent?: string; targetId: string }>();
+  const isOpen = (targetId: string): boolean => targets.has(targetId);
+
+  const dropInFlight = (log: TargetLog, drop: (request: InFlightRequest) => boolean): void => {
+    let dropped = false;
+    for (const [id, request] of log.inFlight)
+      if (drop(request)) {
+        log.inFlight.delete(id);
+        dropped = true;
+      }
+    if (dropped) log.lastActivityAt = Date.now();
+  };
+
+  const isDescendant = (log: TargetLog, frameId: string | undefined, ancestorId: string): boolean => {
+    let current = frameId === undefined ? undefined : log.frameParents.get(frameId);
+    for (let depth = 0; current !== undefined && depth < 64; depth++) {
+      if (current === ancestorId) return true;
+      current = log.frameParents.get(current);
+    }
+    return false;
+  };
+
+  const recordPopup = (log: TargetLog, targetId: string, url: string): void => {
+    log.popups.push({ seq: ++log.popupSeq, targetId, url });
+    if (log.popups.length > MAX_POPUPS) log.popups.splice(0, log.popups.length - MAX_POPUPS);
+  };
+
+  const takeRecent = <T extends { at: number; url: string }>(queue: T[], url: string | undefined): T | undefined => {
+    const cutoff = Date.now() - POPUP_PAIRING_WINDOW_MS;
+    while (queue.length > 0 && queue[0].at < cutoff) queue.shift();
+    const index = url !== undefined && url !== 'about:blank' ? queue.findIndex((entry) => entry.url === url) : -1;
+    return index > 0 ? queue.splice(index, 1)[0] : queue.shift();
+  };
+
+  function matchFirstDocument(log: TargetLog, frameId: unknown, url: unknown): void {
+    if (!log.possibleOpeners || frameId !== log.targetId || typeof url !== 'string' || !url || url === 'about:blank')
+      return;
+    const candidates = log.possibleOpeners.filter(
+      ({ targetId, intent }) =>
+        targets.get(targetId)?.dispositions.includes(intent) === true &&
+        intent.at >= Date.now() - POPUP_PAIRING_WINDOW_MS &&
+        intent.url.split('#', 1)[0] === url.split('#', 1)[0],
+    );
+    delete log.possibleOpeners;
+    if (candidates.length !== 1) return;
+    const { targetId, intent } = candidates[0];
+    const owner = targets.get(targetId);
+    if (!owner) return;
+    owner.dispositions.splice(owner.dispositions.indexOf(intent), 1);
+    recordPopup(owner, log.targetId, intent.url);
+  }
 
   function detach(sessionId: string): void {
     const session = sessions.get(sessionId);
     if (!session) return;
     sessions.delete(sessionId);
+    dropInFlight(session.log, (request) => request.sessionId === sessionId);
     if (session.log.sessionId === sessionId) targets.delete(session.log.targetId);
+    else if (frameTargets.get(session.targetId) === session.log) frameTargets.delete(session.targetId);
     for (const [id, child] of sessions) {
       if (child.parent === sessionId) detach(id);
+    }
+  }
+
+  function attached(params: Record<string, unknown>, sessionId: unknown): void {
+    const id = params.sessionId;
+    const info = record(params.targetInfo);
+    const targetId = info?.targetId;
+    if (typeof id !== 'string' || !id || typeof targetId !== 'string' || !targetId) return;
+    if (info.type === 'page' && !targets.has(targetId)) {
+      const log: TargetLog = {
+        targetId,
+        sessionId: id,
+        state: { requests: [], nextRequestId: 0 },
+        pending: new Map(),
+        requestKeys: new WeakMap(),
+        inFlight: new Map(),
+        frameParents: new Map(),
+        lastActivityAt: Date.now(),
+        popupSeq: 0,
+        popups: [],
+        pendingOpens: [],
+        dispositions: [],
+      };
+      targets.set(targetId, log);
+      sessions.set(id, { log, targetId });
+      const openerId = optionalString(info.openerId);
+      const opener = openerId === undefined ? undefined : (targets.get(openerId) ?? frameTargets.get(openerId));
+      const url = optionalString(info.url);
+      if (opener) {
+        const open = takeRecent(opener.pendingOpens, url);
+        recordPopup(opener, targetId, open?.url ?? url ?? '');
+      } else if (openerId === undefined && params.waitingForDebugger === true && info.url === '') {
+        const cutoff = Date.now() - POPUP_PAIRING_WINDOW_MS;
+        log.possibleOpeners = [...targets.values()].flatMap((owner) =>
+          owner.dispositions
+            .filter((intent) => intent.at >= cutoff)
+            .map((intent) => ({ targetId: owner.targetId, intent })),
+        );
+      }
+    } else if ((info.type === 'iframe' || info.type === 'worker') && typeof sessionId === 'string') {
+      const parent = sessions.get(sessionId);
+      if (parent) {
+        sessions.set(id, { log: parent.log, parent: sessionId, targetId });
+        if (info.type === 'iframe') frameTargets.set(targetId, parent.log);
+      }
+    }
+  }
+
+  function page(method: string, params: Record<string, unknown>, sessionId: string, log: TargetLog): void {
+    if (method === 'Page.frameAttached') {
+      const frameId = optionalString(params.frameId);
+      if (frameId !== undefined) log.frameParents.set(frameId, optionalString(params.parentFrameId));
+      return;
+    }
+    if (method === 'Page.frameNavigated') {
+      const frame = record(params.frame);
+      const frameId = optionalString(frame?.id);
+      if (frameId === undefined) return;
+      matchFirstDocument(log, frameId, frame?.url);
+      const parentId = optionalString(frame?.parentId);
+      const loaderId = optionalString(frame?.loaderId);
+      log.frameParents.set(frameId, parentId);
+      // Chrome never reports completion for requests of a replaced document or of its same-process frames.
+      dropInFlight(log, (request) => {
+        if (request.frameId === frameId) return request.loaderId !== loaderId;
+        if (parentId === undefined) return request.sessionId === sessionId;
+        return isDescendant(log, request.frameId, frameId);
+      });
+      return;
+    }
+    if (method === 'Page.frameDetached') {
+      const frameId = optionalString(params.frameId);
+      if (frameId === undefined) return;
+      dropInFlight(log, (request) => request.frameId === frameId || isDescendant(log, request.frameId, frameId));
+      if (params.reason !== 'swap') log.frameParents.delete(frameId);
+      return;
+    }
+    // Only Playwright's own sessions are mapped, so a second session on the same tab does not double-count.
+    if (method === 'Page.windowOpen') {
+      log.pendingOpens.push({ url: typeof params.url === 'string' ? params.url : '', at: Date.now() });
+      if (log.pendingOpens.length > MAX_POPUPS) log.pendingOpens.shift();
+      return;
+    }
+    if (method === 'Page.frameRequestedNavigation') {
+      if (params.disposition !== 'newTab' && params.disposition !== 'newWindow') return;
+      log.dispositions.push({ url: typeof params.url === 'string' ? params.url : '', at: Date.now() });
+      if (log.dispositions.length > MAX_POPUPS) log.dispositions.shift();
     }
   }
 
   return {
     receive(message: Record<string, unknown>): void {
       const { method, sessionId } = message;
-      if (
-        method !== 'Target.attachedToTarget' &&
-        method !== 'Target.detachedFromTarget' &&
-        method !== 'Network.requestWillBeSent' &&
-        method !== 'Network.responseReceived' &&
-        method !== 'Network.loadingFailed' &&
-        method !== 'Network.loadingFinished'
-      )
-        return;
+      if (typeof method !== 'string' || !OBSERVED_METHODS.has(method)) return;
       const params = record(message.params);
       if (!params) return;
       if (method === 'Target.attachedToTarget') {
-        const id = params.sessionId;
-        const info = record(params.targetInfo);
-        const targetId = info?.targetId;
-        if (typeof id !== 'string' || !id || typeof targetId !== 'string' || !targetId) return;
-        if (info.type === 'page' && !targets.has(targetId)) {
-          const log: TargetLog = {
-            targetId,
-            sessionId: id,
-            state: { requests: [], nextRequestId: 0 },
-            pending: new Map(),
-            requestKeys: new WeakMap(),
-          };
-          targets.set(targetId, log);
-          sessions.set(id, { log });
-        } else if ((info.type === 'iframe' || info.type === 'worker') && typeof sessionId === 'string') {
-          const parent = sessions.get(sessionId);
-          if (parent) sessions.set(id, { log: parent.log, parent: sessionId });
-        }
+        attached(params, sessionId);
         return;
       }
       if (method === 'Target.detachedFromTarget') {
@@ -108,11 +328,17 @@ export function createCdpNetworkLog() {
         return;
       }
       const log = typeof sessionId === 'string' ? sessions.get(sessionId)?.log : undefined;
+      if (!log || typeof sessionId !== 'string') return;
+      if (method.startsWith('Page.')) {
+        page(method, params, sessionId, log);
+        return;
+      }
       const id = params.requestId;
-      if (!log || typeof id !== 'string' || !id) return;
+      if (typeof id !== 'string' || !id) return;
       const previous = log.pending.get(id);
       if (method === 'Network.requestWillBeSent') {
         const request = record(params.request);
+        if (params.type === 'Document') matchFirstDocument(log, params.frameId, request?.url);
         if (
           typeof request?.url !== 'string' ||
           !request.url ||
@@ -132,6 +358,21 @@ export function createCdpNetworkLog() {
         log.state.requests.push(row);
         log.pending.set(id, row);
         log.requestKeys.set(row, id);
+        log.lastActivityAt = Date.now();
+        log.inFlight.delete(id);
+        log.inFlight.set(id, {
+          method: row.method,
+          url: row.url,
+          resourceType: row.resourceType,
+          sessionId,
+          frameId: optionalString(params.frameId),
+          loaderId: optionalString(params.loaderId),
+          startedAt: Date.now(),
+        });
+        if (log.inFlight.size > MAX_IN_FLIGHT) {
+          const oldest = log.inFlight.keys().next().value;
+          if (oldest !== undefined) log.inFlight.delete(oldest);
+        }
         if (log.state.requests.length > 550) {
           for (const evicted of log.state.requests.splice(0, 50)) {
             const key = log.requestKeys.get(evicted);
@@ -150,6 +391,7 @@ export function createCdpNetworkLog() {
           previous.ok = false;
         }
         log.pending.delete(id);
+        if (log.inFlight.delete(id)) log.lastActivityAt = Date.now();
       }
     },
     bind(targetId: string, state: PageState): void {
@@ -159,11 +401,17 @@ export function createCdpNetworkLog() {
       state.nextRequestId = log.state.nextRequestId;
       log.state = state;
       pendingByState.set(state, log.pending);
+      logByState.set(state, { log, isOpen });
     },
+    hasPage: isOpen,
     clear(): void {
-      for (const log of targets.values()) log.pending.clear();
+      for (const log of targets.values()) {
+        log.pending.clear();
+        log.inFlight.clear();
+      }
       sessions.clear();
       targets.clear();
+      frameTargets.clear();
     },
   };
 }

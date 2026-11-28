@@ -1,18 +1,20 @@
 import { stripVTControlCharacters } from 'node:util';
 
-import type { Page, Frame, BrowserContext, Browser } from 'playwright-core';
+import type { Page, Frame, BrowserContext, Browser, Dialog } from 'playwright-core';
 
 import { BlockedBrowserTargetError } from './connection.js';
 import {
   AmbiguousTargetError,
   BrowserTabNotFoundError,
+  FieldValueRejectedError,
   NavigationRaceError,
   SnapshotHydrationError,
   StaleRefError,
+  TargetNotFoundError,
 } from './errors.js';
 import { BrowserCdpEndpointBlockedError, InvalidBrowserNavigationUrlError } from './security.js';
 import { STEALTH_SCRIPT } from './stealth.js';
-import type { PageState, ContextState, NetworkRequest, DialogHandler } from './types.js';
+import type { PageState, ContextState, NetworkRequest, DialogHandler, ActionDialog } from './types.js';
 import { truncateUtf16Safe } from './utf16.js';
 
 export { truncateUtf16Safe } from './utf16.js';
@@ -20,6 +22,7 @@ export { truncateUtf16Safe } from './utf16.js';
 const MAX_CONSOLE_MESSAGES = 500;
 const MAX_PAGE_ERRORS = 200;
 const MAX_OBSERVED_PAGE_TEXT_CHARS = 2048;
+const MAX_DIALOG_LOG = 20;
 
 function truncateObservedPageText(value: string): string {
   return truncateUtf16Safe(value, MAX_OBSERVED_PAGE_TEXT_CHARS);
@@ -35,6 +38,35 @@ const stealthAppliedPages = new WeakSet<Page>();
 const headlessBrowsers = new WeakSet<Browser>();
 const passkeyContextGuards = new WeakMap<BrowserContext, Promise<void>>();
 const HEADLESS_PASSKEY_GUARD_TIMEOUT_MS = 5000;
+const dialogRecords = new WeakMap<Dialog, ActionDialog>();
+
+function recordDialog(state: PageState, dialog: Dialog, by: ActionDialog['by']): ActionDialog {
+  const entry = {
+    seq: (state.dialogSeq = (state.dialogSeq ?? 0) + 1),
+    type: dialog.type(),
+    message: truncateObservedPageText(dialog.message()),
+    handled: 'pending' as ActionDialog['handled'],
+    by,
+  };
+  const log = (state.dialogLog ??= []);
+  log.push(entry);
+  if (log.length > MAX_DIALOG_LOG) log.splice(0, log.length - MAX_DIALOG_LOG);
+  dialogRecords.set(dialog, entry);
+  return entry;
+}
+
+/** @internal Record how a dialog was answered for the receipt of the action that opened it. */
+export function markDialogHandled(dialog: Dialog, handled: 'accepted' | 'dismissed'): void {
+  const entry = dialogRecords.get(dialog);
+  if (entry) entry.handled = handled;
+}
+
+/** @internal Dialogs recorded after `sinceSeq`. */
+export function dialogsSince(state: PageState, sinceSeq: number): ActionDialog[] {
+  return (state.dialogLog ?? [])
+    .filter((entry) => (entry as ActionDialog & { seq: number }).seq > sinceSeq)
+    .map(({ type, message, handled, by }) => ({ type, message, handled, by }));
+}
 
 /** @internal Record the launch mode without extending the public connection result. */
 export function markHeadlessBrowser(browser: Browser): void {
@@ -215,6 +247,11 @@ export function ensurePageState(page: Page): PageState {
     });
 
     page.on('dialog', (dialog) => {
+      const entry = recordDialog(
+        state,
+        dialog,
+        state.armIdDialog > 0 ? 'armDialog' : state.dialogHandler ? 'onDialog' : 'default',
+      );
       // If a one-shot armDialog is active, let it handle the dialog.
       if (state.armIdDialog > 0) return;
 
@@ -228,10 +265,12 @@ export function ensurePageState(page: Page): PageState {
           defaultValue: dialog.defaultValue(),
           accept: (promptText?: string) => {
             handled = true;
+            entry.handled = 'accepted';
             return dialog.accept(promptText);
           },
           dismiss: () => {
             handled = true;
+            entry.handled = 'dismissed';
             return dialog.dismiss();
           },
         };
@@ -239,6 +278,7 @@ export function ensurePageState(page: Page): PageState {
           .then(() => handler(event))
           .then(() => {
             if (!handled) {
+              entry.handled = 'dismissed';
               dialog.dismiss().catch((err: unknown) => {
                 console.warn(
                   `[browserclaw] Failed to auto-dismiss dialog: ${err instanceof Error ? err.message : String(err)}`,
@@ -249,6 +289,7 @@ export function ensurePageState(page: Page): PageState {
           .catch((err: unknown) => {
             console.warn(`[browserclaw] onDialog handler error: ${err instanceof Error ? err.message : String(err)}`);
             if (!handled) {
+              entry.handled = 'dismissed';
               dialog.dismiss().catch((dismissErr: unknown) => {
                 console.warn(
                   `[browserclaw] Failed to dismiss dialog after handler error: ${dismissErr instanceof Error ? dismissErr.message : String(dismissErr)}`,
@@ -260,6 +301,7 @@ export function ensurePageState(page: Page): PageState {
       }
 
       // Default: auto-dismiss unexpected dialogs.
+      entry.handled = 'dismissed';
       dialog.dismiss().catch((err: unknown) => {
         console.warn(`[browserclaw] Failed to dismiss dialog: ${err instanceof Error ? err.message : String(err)}`);
       });
@@ -365,12 +407,86 @@ export async function observeBrowser(browser: Browser, opts?: ObserveOptions): P
 
 // ── Error Helpers ──
 
-export function toAIFriendlyError(error: unknown, selector: string): Error {
+const BLOCKER_ATTRIBUTES = ['id', 'role', 'aria-label', 'aria-modal', 'title'] as const;
+const MAX_BLOCKER_ATTRIBUTE_CHARS = 80;
+
+interface ElementPreview {
+  tag: string;
+  attributes: Map<string, string>;
+}
+
+function parseElementPreview(preview: string): ElementPreview | undefined {
+  const head = /^<([a-z][a-z0-9-]*)/i.exec(preview);
+  if (!head) return undefined;
+  const attributes = new Map<string, string>();
+  let rest = preview.slice(head[0].length);
+  for (;;) {
+    if (rest.startsWith('>') || rest.startsWith('/>')) break;
+    const token = /^ ([^\s="'>/]+)(?:="([^"]*)")?/.exec(rest);
+    if (!token) {
+      // Playwright trims long attribute lists with an ellipsis; the attributes before it are whole.
+      if (!rest.includes('\u2026')) attributes.clear();
+      break;
+    }
+    const name = token[1].toLowerCase();
+    if ((BLOCKER_ATTRIBUTES as readonly string[]).includes(name) && !attributes.has(name))
+      attributes.set(name, truncateUtf16Safe(token.at(2) ?? '', MAX_BLOCKER_ATTRIBUTE_CHARS));
+    rest = rest.slice(token[0].length);
+  }
+  return { tag: head[1].toLowerCase(), attributes };
+}
+
+function renderElementPreview(preview: ElementPreview): string {
+  const attributes = BLOCKER_ATTRIBUTES.flatMap((name) => {
+    const value = preview.attributes.get(name);
+    return value === undefined ? [] : [` ${name}="${value}"`];
+  }).join('');
+  return `<${preview.tag}${attributes}>`;
+}
+
+// Adapted from ego lite (MIT): src/driver/action-target.ts
+function describeInterceptedClick(label: string, diagnostic: string): Error | undefined {
+  const suffix = ' intercepts pointer events';
+  if (!diagnostic.endsWith(suffix) || !diagnostic.startsWith('<')) return undefined;
+  const body = diagnostic.slice(0, -suffix.length);
+  let hitText = body;
+  let blockerText = body;
+  if (body.endsWith(' subtree')) {
+    const within = body.slice(0, -' subtree'.length);
+    let split = within.indexOf(' from <');
+    while (split !== -1 && !within.slice(0, split).endsWith('>')) split = within.indexOf(' from <', split + 1);
+    if (split === -1) return undefined;
+    hitText = within.slice(0, split);
+    blockerText = within.slice(split + ' from '.length);
+  }
+  const blocker = parseElementPreview(blockerText);
+  if (!blocker) return undefined;
+  const hit = hitText !== blockerText ? parseElementPreview(hitText) : undefined;
+  const role = blocker.attributes.get('role');
+  const name = blocker.attributes.get('aria-label') ?? blocker.attributes.get('title');
+  const next =
+    role === 'dialog' ||
+    role === 'alertdialog' ||
+    blocker.attributes.get('aria-modal') === 'true' ||
+    blocker.tag === 'dialog'
+      ? `It is a dialog${name !== undefined && name !== '' ? ` ("${name}")` : ''}: close or answer it (find its close, accept or cancel button in a new snapshot, or press Escape), then retry. If the dialog is what you meant to use, act on its controls instead.`
+      : blocker.tag === 'iframe'
+        ? 'It is an embedded frame (for example an ad or chat widget): close it or scroll the element clear of it, then retry.'
+        : 'Close or dismiss that element (look for its close or accept button in a new snapshot, or press Escape), then retry. If it is the control you meant, act on it instead.';
+  return new Error(
+    `Element "${label}" is not interactable (covered): ${renderElementPreview(blocker)} intercepts pointer events${hit ? ` at the click point (${renderElementPreview(hit)})` : ''}. ${next}`,
+  );
+}
+
+/** `timeoutMs`, when given, is the caller's budget reported in timeout messages. */
+export function toAIFriendlyError(error: unknown, selector: string, timeoutMs?: number): Error {
   if (
     error instanceof BrowserTabNotFoundError ||
     error instanceof NavigationRaceError ||
     error instanceof SnapshotHydrationError ||
     error instanceof StaleRefError ||
+    error instanceof TargetNotFoundError ||
+    error instanceof FieldValueRejectedError ||
     error instanceof AmbiguousTargetError ||
     error instanceof InvalidBrowserNavigationUrlError ||
     error instanceof BrowserCdpEndpointBlockedError ||
@@ -413,6 +529,8 @@ export function toAIFriendlyError(error: unknown, selector: string): Error {
   const diagnostics = timeoutMatch ? message.split('\n').reverse() : [headline];
   for (const line of diagnostics) {
     const diagnostic = line.trim().replace(/^(?:-\s*|\d+\s*×\s*)/, '');
+    const intercepted = describeInterceptedClick(label, diagnostic);
+    if (intercepted) return intercepted;
     const state = /^element is not (editable|enabled|visible|stable)$/i.exec(diagnostic)?.[1]?.toLowerCase();
     if (state === 'editable')
       return new Error(`Element "${label}" is not editable (for example, read-only). Use an editable control.`);
@@ -438,7 +556,7 @@ export function toAIFriendlyError(error: unknown, selector: string): Error {
   }
   if (timeoutMatch) {
     return new Error(
-      `Element "${label}" timed out after ${timeoutMatch[1]}ms — element may be hidden or not interactable. Run a new snapshot to see current page elements.`,
+      `Element "${label}" timed out after ${timeoutMs !== undefined ? String(timeoutMs) : timeoutMatch[1]}ms — element may be hidden or not interactable. Run a new snapshot to see current page elements.`,
     );
   }
   // Strip Playwright locator internals so AI agents don't see implementation details

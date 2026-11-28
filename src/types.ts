@@ -417,9 +417,85 @@ export interface TypeOptions {
   timeoutMs?: number;
 }
 
+/** Options for select(). */
+export interface SelectOptions {
+  /** Timeout in milliseconds. Default: `8000` (500–60000) */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** Options for mouseDown() and mouseUp(). */
+export interface MouseButtonOptions {
+  /** Default: `'left'` */
+  button?: 'left' | 'right' | 'middle';
+  /** 1–3. Default: `1` */
+  clickCount?: number;
+  signal?: AbortSignal;
+}
+
+/** Options for mouseMove(). */
+export interface MouseMoveOptions {
+  /** Intermediate move events, 1–100. Each takes about one frame. Default: `1` */
+  steps?: number;
+  signal?: AbortSignal;
+}
+
+/** Options for mouseWheel(). */
+export interface MouseWheelOptions {
+  /** Viewport point to scroll at; the pointer moves there first. Give both or neither. Default: the current pointer position. */
+  x?: number;
+  y?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * What the browser reported while an input action ran and settled. Empty when nothing happened.
+ *
+ * A receipt reports what the browser showed immediately; it does not confirm application state.
+ * A popup or dialog a page timer opens after the action settles is not included, and concurrent
+ * actions on one page may see each other's popups and dialogs.
+ */
+export interface ActionReceipt {
+  /** Tabs this page or its iframes opened during the action: window.open, target=_blank, form target, and modifier or middle clicks on links. */
+  popups?: ActionPopup[];
+  /** JavaScript dialogs the page opened during the action. */
+  dialogs?: ActionDialog[];
+  /**
+   * File choosers the action opened while no upload was armed. Nothing was uploaded and no system
+   * dialog was shown. Use page.upload(ref, paths), or armFileUpload(paths) before the action.
+   */
+  fileChoosers?: ActionFileChooser[];
+}
+
+/** A tab an action opened. */
+export interface ActionPopup {
+  /** Pass to browser.page(targetId). Until the tab's first document commits, a lookup waits for it, up to 10 s. */
+  targetId: string;
+  /** The URL the page asked to open, before redirects; '' when Chrome reported none. */
+  url: string;
+}
+
+/** A JavaScript dialog an action opened. */
+export interface ActionDialog {
+  type: string;
+  message: string;
+  /** 'pending' only when an onDialog handler had not decided when the action settled. */
+  handled: 'accepted' | 'dismissed' | 'pending';
+  by: 'default' | 'armDialog' | 'onDialog';
+}
+
+/** A file chooser an action opened while no upload was armed. */
+export interface ActionFileChooser {
+  /** True when the input accepts several files. */
+  multiple: boolean;
+}
+
 /**
  * Options for waiting on various conditions.
  * Multiple conditions can be combined — they are checked in order.
+ *
+ * Actions fail fast with `TargetNotFoundError` when nothing matches and the page has gone idle,
+ * so wait here first for an element a page timer or a late response creates.
  */
 export interface WaitOptions {
   /** Wait for a fixed duration (milliseconds) */
@@ -428,10 +504,16 @@ export interface WaitOptions {
   text?: string;
   /** Wait until text disappears from the page */
   textGone?: string;
-  /** Wait until a CSS selector matches a visible element */
+  /** Wait until a CSS selector reaches `state` (default: a visible element) */
   selector?: string;
-  /** Wait until the URL matches a pattern (supports `**` wildcards) */
-  url?: string;
+  /** Selector state to wait for. Requires `selector`. Default: `'visible'` */
+  state?: 'attached' | 'detached' | 'visible' | 'hidden';
+  /**
+   * Wait until the URL matches. A string must match the whole URL; use `**` wildcards
+   * (`'**\/checkout/success'`) or a RegExp to match part of it. A function receives a `URL`
+   * and runs in Node, so unlike `fn` it can use closures.
+   */
+  url?: string | RegExp | ((url: URL) => boolean);
   /** Wait for a specific page load state */
   loadState?: 'load' | 'domcontentloaded' | 'networkidle';
   /** Wait until a JavaScript function returns truthy (evaluated in browser context). Accepts a string or a serializable function. */
@@ -568,7 +650,7 @@ export interface DialogOptions {
   accept: boolean;
   /** Text to enter in a prompt dialog */
   promptText?: string;
-  /** Timeout for waiting for the dialog. Default: `30000` */
+  /** Timeout for waiting for the dialog. Default: `120000` */
   timeoutMs?: number;
 }
 
@@ -688,6 +770,8 @@ export interface PageState {
   nextArmIdDownload: number;
   downloadWaiterDepth: number;
   dialogHandler?: DialogHandler;
+  dialogSeq?: number;
+  dialogLog?: (ActionDialog & { seq: number })[];
 }
 
 // ── Anti-Bot ──

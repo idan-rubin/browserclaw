@@ -1,5 +1,5 @@
 import { getPageForTargetId, ensurePageState } from '../connection.js';
-import type { SsrfPolicy } from '../types.js';
+import type { ActionReceipt, SsrfPolicy } from '../types.js';
 
 import { runGuardedInput } from './guarded-input.js';
 
@@ -10,16 +10,22 @@ interface KeyboardOptions {
   signal?: AbortSignal;
 }
 
+function requireKey(key: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) throw new Error('key is required');
+  return trimmed;
+}
+
 /** Paste text into the currently focused editable control. */
 export async function insertTextViaPlaywright(
   opts: KeyboardOptions & {
     text: string;
   },
-): Promise<void> {
+): Promise<ActionReceipt> {
   opts.signal?.throwIfAborted();
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  await runGuardedInput(page, opts, () => page.keyboard.insertText(opts.text));
+  return await runGuardedInput(page, opts, () => page.keyboard.insertText(opts.text));
 }
 
 export async function pressKeyViaPlaywright(
@@ -27,13 +33,28 @@ export async function pressKeyViaPlaywright(
     key: string;
     delayMs?: number;
   },
-): Promise<void> {
+): Promise<ActionReceipt> {
   opts.signal?.throwIfAborted();
-  const key = opts.key.trim();
-  if (!key) throw new Error('key is required');
+  const key = requireKey(opts.key);
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  await runGuardedInput(page, opts, async () => {
+  return await runGuardedInput(page, { ...opts, fileChooser: 'press' }, async () => {
     await page.keyboard.press(key, { delay: Math.max(0, Math.floor(opts.delayMs ?? 0)) });
   });
+}
+
+/** Hold a key down, or release one held with keyDown. Held state lives in Playwright's per-page keyboard. */
+export async function keyTransitionViaPlaywright(
+  opts: KeyboardOptions & {
+    key: string;
+    direction: 'down' | 'up';
+  },
+): Promise<ActionReceipt> {
+  opts.signal?.throwIfAborted();
+  const key = requireKey(opts.key);
+  const page = await getPageForTargetId(opts);
+  ensurePageState(page);
+  return await runGuardedInput(page, { ...opts, fileChooser: opts.direction === 'down' ? 'keyDown' : 'keyUp' }, () =>
+    opts.direction === 'down' ? page.keyboard.down(key) : page.keyboard.up(key),
+  );
 }

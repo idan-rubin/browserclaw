@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+
 import type { Locator, Page } from 'playwright-core';
 
 import {
@@ -16,13 +18,25 @@ import {
   createActionDeadline,
   interactionDeadline,
 } from '../connection.js';
-import { AmbiguousTargetError, NavigationRaceError, StaleRefError } from '../errors.js';
+import {
+  AmbiguousTargetError,
+  FieldValueRejectedError,
+  NavigationRaceError,
+  StaleRefError,
+  TargetNotFoundError,
+  renderTarget,
+  type ActionTarget,
+} from '../errors.js';
+import { markDialogHandled } from '../page-utils.js';
 import type { ActionDeadline, ResolvedRef } from '../ref-resolver.js';
-import type { FormField, SsrfPolicy } from '../types.js';
+import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
 
+import { recordActionReceipt } from './action-receipt.js';
+import { fillAndVerify } from './fill-verification.js';
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
-import { clickStrictTarget } from './strict-target.js';
+import { clickStrictTarget, type StrictTargetSearch } from './strict-target.js';
+import { pollTargetPresence, selectorEntersFrame } from './target-presence.js';
 import { awaitUploadWithAbort, resolveUploadFiles, type UploadOptions } from './upload-files.js';
 import { armPageUpload } from './upload-lifecycle.js';
 
@@ -30,10 +44,14 @@ type MouseButton = 'left' | 'right' | 'middle';
 type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 
 const MAX_CLICK_DELAY_MS = 5000;
+const MAX_HOLD_MS = 30_000;
+const MAX_MOUSE_MOVE_STEPS = 100;
+const WHEEL_FRAME_WAIT_MS = 250;
+const MOUSE_BUTTONS = new Set(['left', 'right', 'middle']);
 const DEFAULT_SCROLL_TIMEOUT_MS = 20_000;
 const CHECKABLE_ROLES = new Set(['menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'switch']);
 
-function interactionError(error: unknown, label: string, signal?: AbortSignal): Error {
+function interactionError(error: unknown, label: string, signal?: AbortSignal, timeoutMs?: number): Error {
   if (signal?.aborted === true && error === signal.reason) signal.throwIfAborted();
   if (
     signal?.aborted === true &&
@@ -43,7 +61,26 @@ function interactionError(error: unknown, label: string, signal?: AbortSignal): 
   ) {
     signal.throwIfAborted();
   }
-  return toAIFriendlyError(error, label);
+  return toAIFriendlyError(error, label, timeoutMs);
+}
+
+/** The presence gate covers selector targets; refs belong to the ref registry and its StaleRefError. */
+function presenceTarget(resolved: { ref?: string; selector?: string }): ActionTarget | undefined {
+  if (resolved.ref !== undefined && resolved.ref !== '') return undefined;
+  const selector = resolved.selector ?? '';
+  if (selector === '' || selectorEntersFrame(selector)) return undefined;
+  return { kind: 'selector', selector };
+}
+
+async function awaitTargetPresence(
+  page: Page,
+  locator: Locator,
+  target: ActionTarget | undefined,
+  deadline: ActionDeadline,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (target === undefined) return;
+  await pollTargetPresence({ page, count: () => locator.count(), deadline, target: renderTarget(target), signal });
 }
 
 export async function awaitActionWithAbort<T>(actionPromise: Promise<T>, abortPromise?: Promise<never>): Promise<T> {
@@ -92,10 +129,10 @@ export async function mouseClickViaPlaywright(opts: {
   delayMs?: number;
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   opts.signal?.throwIfAborted();
   const page = await getRestoredPageForTarget(opts);
-  await runGuardedInput(page, opts, async () => {
+  return await runGuardedInput(page, { ...opts, fileChooser: 'mouseClick' }, async () => {
     await page.mouse.click(opts.x, opts.y, {
       button: opts.button,
       clickCount: opts.clickCount,
@@ -104,18 +141,121 @@ export async function mouseClickViaPlaywright(opts: {
   });
 }
 
-// Note: pressAndHold is not cancellable once the mousePressed event is dispatched.
-// The holdMs sleep runs to completion — there is no AbortSignal support because
-// interrupting mid-hold would leave the mouse button in a pressed state.
+function requireFiniteCoordinates(x: number, y: number, label: string): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`${label} must be finite numbers`);
+}
+
+function requireMouseButton(button: MouseButton | undefined, clickCount: number | undefined): void {
+  if (button !== undefined && !MOUSE_BUTTONS.has(button)) throw new Error(`button must be 'left', 'right' or 'middle'`);
+  if (clickCount !== undefined && (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 3))
+    throw new Error('clickCount must be an integer from 1 to 3');
+}
+
+export async function mouseMoveViaPlaywright(opts: {
+  cdpUrl: string;
+  targetId?: string;
+  x: number;
+  y: number;
+  steps?: number;
+  ssrfPolicy?: SsrfPolicy;
+  signal?: AbortSignal;
+}): Promise<ActionReceipt> {
+  requireFiniteCoordinates(opts.x, opts.y, 'x and y');
+  const steps = opts.steps ?? 1;
+  if (!Number.isInteger(steps) || steps < 1 || steps > MAX_MOUSE_MOVE_STEPS)
+    throw new Error(`steps must be an integer from 1 to ${String(MAX_MOUSE_MOVE_STEPS)}`);
+  opts.signal?.throwIfAborted();
+  const page = await getRestoredPageForTarget(opts);
+  return await runGuardedInput(page, opts, () => page.mouse.move(opts.x, opts.y, { steps }));
+}
+
+export async function mouseButtonViaPlaywright(opts: {
+  cdpUrl: string;
+  targetId?: string;
+  direction: 'down' | 'up';
+  button?: MouseButton;
+  clickCount?: number;
+  ssrfPolicy?: SsrfPolicy;
+  signal?: AbortSignal;
+}): Promise<ActionReceipt> {
+  requireMouseButton(opts.button, opts.clickCount);
+  opts.signal?.throwIfAborted();
+  const page = await getRestoredPageForTarget(opts);
+  const options = { button: opts.button, clickCount: opts.clickCount };
+  return await runGuardedInput(page, { ...opts, ...(opts.direction === 'up' ? { fileChooser: 'mouseUp' } : {}) }, () =>
+    opts.direction === 'down' ? page.mouse.down(options) : page.mouse.up(options),
+  );
+}
+
+// Adapted from ego lite (MIT): src/driver/pointer.ts
+/** A real wheel event scrolls whatever is under the pointer; there is deliberately no window.scrollBy fallback. */
+export async function mouseWheelViaPlaywright(opts: {
+  cdpUrl: string;
+  targetId?: string;
+  deltaX: number;
+  deltaY: number;
+  x?: number;
+  y?: number;
+  ssrfPolicy?: SsrfPolicy;
+  signal?: AbortSignal;
+}): Promise<ActionReceipt> {
+  requireFiniteCoordinates(opts.deltaX, opts.deltaY, 'deltaX and deltaY');
+  if ((opts.x === undefined) !== (opts.y === undefined)) throw new Error('mouseWheel x and y must be given together');
+  if (opts.x !== undefined && opts.y !== undefined) requireFiniteCoordinates(opts.x, opts.y, 'x and y');
+  opts.signal?.throwIfAborted();
+  const page = await getRestoredPageForTarget(opts);
+  return await runGuardedInput(page, opts, async () => {
+    if (opts.x !== undefined && opts.y !== undefined) await page.mouse.move(opts.x, opts.y);
+    await page.mouse.wheel(opts.deltaX, opts.deltaY);
+    // The scroll lands about two frames after the wheel resolves; a snapshot right away would read the old position.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      page
+        .evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
+                  resolve();
+                });
+              });
+            }),
+        )
+        .catch((error: unknown) => {
+          console.warn(
+            `[browserclaw] mouseWheel could not wait for the scroll to apply: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, WHEEL_FRAME_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+  });
+}
+
+function abortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  return reason instanceof Error ? reason : new Error('Input action aborted', { cause: reason });
+}
+
 export async function pressAndHoldViaCdp(opts: {
   cdpUrl: string;
   targetId?: string;
   x: number;
   y: number;
+  /** Milliseconds between the move and the press, at most 5000. */
   delay?: number;
+  /** Milliseconds to hold, at most 30000. */
   holdMs?: number;
   ssrfPolicy?: SsrfPolicy;
-}): Promise<void> {
+  /** Aborting releases the button before the call rejects. */
+  signal?: AbortSignal;
+}): Promise<ActionReceipt> {
+  const delay = resolveBoundedDelayMs(opts.delay, 'pressAndHold delay', MAX_CLICK_DELAY_MS);
+  const holdMs = resolveBoundedDelayMs(opts.holdMs, 'pressAndHold holdMs', MAX_HOLD_MS);
+  const { signal } = opts;
+  signal?.throwIfAborted();
   const page = await getPageForTargetId({
     cdpUrl: opts.cdpUrl,
     targetId: opts.targetId,
@@ -125,28 +265,48 @@ export async function pressAndHoldViaCdp(opts: {
 
   const { x, y } = opts;
   const previousUrl = page.url();
-
-  await assertInteractionNavigationCompletedSafely({
-    action: async () => {
-      await withPageScopedCdpClient({
-        cdpUrl: opts.cdpUrl,
-        page,
-        targetId: opts.targetId,
-        fn: async (send) => {
-          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
-          if (opts.delay !== undefined && opts.delay !== 0) await new Promise((r) => setTimeout(r, opts.delay));
-          await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-          if (opts.holdMs !== undefined && opts.holdMs !== 0) await new Promise((r) => setTimeout(r, opts.holdMs));
-          await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-        },
-      });
-    },
-    cdpUrl: opts.cdpUrl,
-    page,
-    previousUrl,
-    ssrfPolicy: opts.ssrfPolicy,
-    targetId: opts.targetId,
-  });
+  const receipt = recordActionReceipt(page, { fileChooser: 'pressAndHold' });
+  try {
+    // No abortPromise: the call settles only after mouseReleased was sent, so a following action cannot race it.
+    await assertInteractionNavigationCompletedSafely({
+      action: async () => {
+        await withPageScopedCdpClient({
+          cdpUrl: opts.cdpUrl,
+          page,
+          targetId: opts.targetId,
+          timeoutMs: delay + holdMs + 10_000,
+          fn: async (send) => {
+            await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
+            if (delay > 0) await sleep(delay, undefined, { signal });
+            signal?.throwIfAborted();
+            await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+            try {
+              if (holdMs > 0) await sleep(holdMs, undefined, { signal });
+            } finally {
+              await send('Input.dispatchMouseEvent', {
+                type: 'mouseReleased',
+                x,
+                y,
+                button: 'left',
+                clickCount: 1,
+              });
+            }
+          },
+        });
+      },
+      cdpUrl: opts.cdpUrl,
+      page,
+      previousUrl,
+      ssrfPolicy: opts.ssrfPolicy,
+      targetId: opts.targetId,
+    });
+    return await receipt.finish();
+  } catch (error) {
+    if (signal?.aborted === true) throw abortError(signal);
+    throw error;
+  } finally {
+    receipt.stop();
+  }
 }
 
 export async function clickByTextViaPlaywright(opts: {
@@ -159,37 +319,25 @@ export async function clickByTextViaPlaywright(opts: {
   modifiers?: KeyModifier[];
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const page = await getRestoredPageForTarget(opts);
   const deadline = interactionDeadline(opts.timeoutMs);
   const tiers = [page.getByText(opts.text, { exact: true }), page.getByTitle(opts.text, { exact: true })];
   if (opts.exact !== true) tiers.push(page.getByText(opts.text), page.getByTitle(opts.text));
-  const previousUrl = page.url();
-  try {
-    await assertInteractionNavigationCompletedSafely({
-      action: async () => {
-        await clickStrictTarget(
-          {
-            page,
-            tiers,
-            target: `text ${JSON.stringify(opts.text)}`,
-            call: `clickByText(${JSON.stringify(opts.text)})`,
-            options: opts.exact === true ? '' : ', { exact: true }',
-            index: opts.index,
-            deadline,
-          },
-          { button: opts.button, modifiers: opts.modifiers },
-        );
-      },
-      cdpUrl: opts.cdpUrl,
+  return await clickStrictTargetWithReceipt({
+    ...opts,
+    search: {
       page,
-      previousUrl,
-      ssrfPolicy: opts.ssrfPolicy,
-      targetId: opts.targetId,
-    });
-  } catch (err) {
-    throw toAIFriendlyError(err, `text="${opts.text}"`);
-  }
+      tiers,
+      target: renderTarget({ kind: 'text', text: opts.text }),
+      call: `clickByText(${JSON.stringify(opts.text)})`,
+      options: opts.exact === true ? '' : ', { exact: true }',
+      index: opts.index,
+      deadline,
+    },
+    label: `text="${opts.text}"`,
+    action: 'clickByText',
+  });
 }
 
 export async function clickByRoleViaPlaywright(opts: {
@@ -202,40 +350,58 @@ export async function clickByRoleViaPlaywright(opts: {
   modifiers?: KeyModifier[];
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const page = await getRestoredPageForTarget(opts);
   const deadline = interactionDeadline(opts.timeoutMs);
   const named = opts.name !== undefined && opts.name !== '';
-  const label = `role=${opts.role}${named ? ` name="${opts.name ?? ''}"` : ''}`;
   const role = opts.role as Parameters<typeof page.getByRole>[0];
   const tiers = named
     ? [page.getByRole(role, { name: opts.name, exact: true }), page.getByRole(role, { name: opts.name })]
     : [page.getByRole(role)];
-  const previousUrl = page.url();
+  return await clickStrictTargetWithReceipt({
+    ...opts,
+    search: {
+      page,
+      tiers,
+      target: renderTarget({ kind: 'role', role: opts.role, name: opts.name }),
+      call: `clickByRole(${JSON.stringify(opts.role)}${named ? `, ${JSON.stringify(opts.name)}` : ''})`,
+      options: '',
+      index: opts.index,
+      deadline,
+    },
+    label: `role=${opts.role}${named ? ` name="${opts.name ?? ''}"` : ''}`,
+    action: 'clickByRole',
+  });
+}
+
+async function clickStrictTargetWithReceipt(opts: {
+  cdpUrl: string;
+  targetId?: string;
+  search: StrictTargetSearch;
+  label: string;
+  action: string;
+  button?: MouseButton;
+  modifiers?: KeyModifier[];
+  ssrfPolicy?: SsrfPolicy;
+}): Promise<ActionReceipt> {
+  const { page, deadline } = opts.search;
+  const receipt = recordActionReceipt(page, { fileChooser: opts.action });
   try {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
-        await clickStrictTarget(
-          {
-            page,
-            tiers,
-            target: `role ${opts.role}${named ? ` ${JSON.stringify(opts.name)}` : ''}`,
-            call: `clickByRole(${JSON.stringify(opts.role)}${named ? `, ${JSON.stringify(opts.name)}` : ''})`,
-            options: '',
-            index: opts.index,
-            deadline,
-          },
-          { button: opts.button, modifiers: opts.modifiers },
-        );
+        await clickStrictTarget(opts.search, { button: opts.button, modifiers: opts.modifiers });
       },
       cdpUrl: opts.cdpUrl,
       page,
-      previousUrl,
+      previousUrl: page.url(),
       ssrfPolicy: opts.ssrfPolicy,
       targetId: opts.targetId,
     });
+    return await receipt.finish();
   } catch (err) {
-    throw toAIFriendlyError(err, label);
+    throw toAIFriendlyError(err, opts.label, deadline.timeoutMs);
+  } finally {
+    receipt.stop();
   }
 }
 
@@ -254,7 +420,7 @@ export async function clickViaPlaywright(opts: {
   signal?: AbortSignal;
   /** @internal Keeps atomic chooser clicks on the page that owns their listener. */
   resolvedPage?: Page;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const resolved = requireRefOrSelector(opts.ref, opts.selector);
   const page = opts.resolvedPage ?? (await getRestoredPageForTarget(opts));
   const label = resolved.ref ?? resolved.selector ?? '';
@@ -281,6 +447,7 @@ export async function clickViaPlaywright(opts: {
     signal.addEventListener('abort', abortListener, { once: true });
   }
 
+  const receipt = recordActionReceipt(page, { fileChooser: opts.doubleClick === true ? 'doubleClick' : 'click' });
   try {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
@@ -289,6 +456,7 @@ export async function clickViaPlaywright(opts: {
         // Determine if this is a checkable role element so we can verify the click worked.
         const checkableRole = info !== undefined && CHECKABLE_ROLES.has(info.role);
         const delayMs = resolveBoundedDelayMs(opts.delayMs, 'click delayMs', MAX_CLICK_DELAY_MS);
+        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, signal);
         if (delayMs > 0) {
           await locator.hover({ timeout: deadline.remaining(), force: opts.force, signal });
           await awaitActionWithAbort(new Promise<void>((resolve) => setTimeout(resolve, delayMs)), abortPromise);
@@ -377,9 +545,11 @@ export async function clickViaPlaywright(opts: {
       signal: opts.signal,
     });
     signal?.throwIfAborted();
+    return await receipt.finish();
   } catch (err) {
-    throw interactionError(err, label, signal);
+    throw interactionError(err, label, signal, deadline.timeoutMs);
   } finally {
+    receipt.stop();
     if (signal && abortListener) signal.removeEventListener('abort', abortListener);
     abortReject = undefined;
     abortListener = undefined;
@@ -394,11 +564,12 @@ export async function hoverViaPlaywright(opts: {
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const resolved = requireRefOrSelector(opts.ref, opts.selector);
   const page = await getRestoredPageForTarget(opts);
   const label = resolved.ref ?? resolved.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
+  const receipt = recordActionReceipt(page);
 
   try {
     opts.signal?.throwIfAborted();
@@ -408,12 +579,16 @@ export async function hoverViaPlaywright(opts: {
       previousUrl: page.url(),
       action: async () => {
         const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
+        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
         await locator.hover({ timeout: deadline.remaining(), signal: opts.signal });
       },
     });
     opts.signal?.throwIfAborted();
+    return await receipt.finish();
   } catch (err) {
-    throw interactionError(err, label, opts.signal);
+    throw interactionError(err, label, opts.signal, deadline.timeoutMs);
+  } finally {
+    receipt.stop();
   }
 }
 
@@ -428,12 +603,13 @@ export async function typeViaPlaywright(opts: {
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const resolved = requireRefOrSelector(opts.ref, opts.selector);
   const text = opts.text;
   const page = await getRestoredPageForTarget(opts);
   const label = resolved.ref ?? resolved.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
+  const receipt = recordActionReceipt(page);
 
   try {
     opts.signal?.throwIfAborted();
@@ -444,12 +620,13 @@ export async function typeViaPlaywright(opts: {
       action: async () => {
         opts.signal?.throwIfAborted();
         const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
+        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
         if (opts.slowly === true) {
           await locator.click({ timeout: deadline.remaining(), signal: opts.signal });
           opts.signal?.throwIfAborted();
           await locator.pressSequentially(text, { timeout: deadline.remaining(), delay: 75, signal: opts.signal });
         } else {
-          await locator.fill(text, { timeout: deadline.remaining(), signal: opts.signal });
+          await fillAndVerify({ page, locator, text, label, deadline, signal: opts.signal });
         }
         opts.signal?.throwIfAborted();
         if (opts.submit === true) await locator.press('Enter', { timeout: deadline.remaining(), signal: opts.signal });
@@ -462,8 +639,11 @@ export async function typeViaPlaywright(opts: {
       signal: opts.signal,
     });
     opts.signal?.throwIfAborted();
+    return await receipt.finish();
   } catch (err) {
-    throw interactionError(err, label, opts.signal);
+    throw interactionError(err, label, opts.signal, deadline.timeoutMs);
+  } finally {
+    receipt.stop();
   }
 }
 
@@ -476,23 +656,22 @@ export async function selectOptionViaPlaywright(opts: {
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const resolved = requireRefOrSelector(opts.ref, opts.selector);
   if (opts.values.length === 0) throw new Error('values are required');
   const page = await getRestoredPageForTarget(opts);
   const label = resolved.ref ?? resolved.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
   const previousUrl = page.url();
+  const receipt = recordActionReceipt(page);
 
   try {
     opts.signal?.throwIfAborted();
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
         const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
-        await locator.selectOption(opts.values, {
-          timeout: deadline.remaining(),
-          signal: opts.signal,
-        });
+        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
+        await locator.selectOption(opts.values, { timeout: deadline.remaining(), signal: opts.signal });
       },
       cdpUrl: opts.cdpUrl,
       page,
@@ -502,8 +681,11 @@ export async function selectOptionViaPlaywright(opts: {
       signal: opts.signal,
     });
     opts.signal?.throwIfAborted();
+    return await receipt.finish();
   } catch (err) {
-    throw interactionError(err, label, opts.signal);
+    throw interactionError(err, label, opts.signal, deadline.timeoutMs);
+  } finally {
+    receipt.stop();
   }
 }
 
@@ -517,7 +699,7 @@ export async function dragViaPlaywright(opts: {
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const resolvedStart = requireRefOrSelector(opts.startRef, opts.startSelector);
   const resolvedEnd = requireRefOrSelector(opts.endRef, opts.endSelector);
   const page = await getRestoredPageForTarget(opts);
@@ -525,6 +707,7 @@ export async function dragViaPlaywright(opts: {
   const endLabel = resolvedEnd.ref ?? resolvedEnd.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
   const previousUrl = page.url();
+  const receipt = recordActionReceipt(page);
 
   try {
     opts.signal?.throwIfAborted();
@@ -532,10 +715,9 @@ export async function dragViaPlaywright(opts: {
       action: async () => {
         const start = await resolveLocator(page, resolvedStart, { deadline, signal: opts.signal });
         const end = await resolveLocator(page, resolvedEnd, { deadline, signal: opts.signal });
-        await start.locator.dragTo(end.locator, {
-          timeout: deadline.remaining(),
-          signal: opts.signal,
-        });
+        await awaitTargetPresence(page, start.locator, presenceTarget(resolvedStart), deadline, opts.signal);
+        await awaitTargetPresence(page, end.locator, presenceTarget(resolvedEnd), deadline, opts.signal);
+        await start.locator.dragTo(end.locator, { timeout: deadline.remaining(), signal: opts.signal });
       },
       cdpUrl: opts.cdpUrl,
       page,
@@ -545,9 +727,33 @@ export async function dragViaPlaywright(opts: {
       signal: opts.signal,
     });
     opts.signal?.throwIfAborted();
+    return await receipt.finish();
   } catch (err) {
-    throw interactionError(err, `${startLabel} -> ${endLabel}`, opts.signal);
+    throw interactionError(err, `${startLabel} -> ${endLabel}`, opts.signal, deadline.timeoutMs);
+  } finally {
+    receipt.stop();
   }
+}
+
+function prefixFieldError(error: Error, prefix: string): Error {
+  if (error instanceof FieldValueRejectedError)
+    return new FieldValueRejectedError({
+      target: error.target,
+      outcome: error.outcome,
+      attempts: error.attempts,
+      message: prefix + error.message,
+    });
+  if (error instanceof TargetNotFoundError)
+    return new TargetNotFoundError({ target: error.target, idleMs: error.idleMs, message: prefix + error.message });
+  if (error instanceof StaleRefError) return new StaleRefError(error.ref, prefix + error.message, error.reason);
+  if (error instanceof AmbiguousTargetError)
+    return new AmbiguousTargetError({
+      target: error.target,
+      count: error.count,
+      candidates: error.candidates,
+      message: prefix + error.message,
+    });
+  return new Error(prefix + error.message);
 }
 
 export async function fillFormViaPlaywright(opts: {
@@ -557,91 +763,82 @@ export async function fillFormViaPlaywright(opts: {
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<ActionReceipt> {
   const page = await getRestoredPageForTarget(opts);
   const previousUrl = page.url();
+  const receipt = recordActionReceipt(page);
 
-  await assertInteractionNavigationCompletedSafely({
-    action: async () => {
-      let filledCount = 0;
-      let navigated = false;
-      for (const field of opts.fields) {
-        opts.signal?.throwIfAborted();
-        if (didCrossDocumentUrlChange(page, previousUrl)) {
-          navigated = true;
-          break;
-        }
-        const ref = field.ref.trim();
-        const type = (typeof field.type === 'string' ? field.type.trim() : '') || 'text';
-        const rawValue = field.value;
-        const value =
-          typeof rawValue === 'string'
-            ? rawValue
-            : typeof rawValue === 'number' || typeof rawValue === 'boolean'
-              ? String(rawValue)
-              : '';
+  try {
+    await assertInteractionNavigationCompletedSafely({
+      action: async () => {
+        let filledCount = 0;
+        let navigated = false;
+        for (const field of opts.fields) {
+          opts.signal?.throwIfAborted();
+          if (didCrossDocumentUrlChange(page, previousUrl)) {
+            navigated = true;
+            break;
+          }
+          const ref = field.ref.trim();
+          const type = (typeof field.type === 'string' ? field.type.trim() : '') || 'text';
+          const rawValue = field.value;
+          const value =
+            typeof rawValue === 'string'
+              ? rawValue
+              : typeof rawValue === 'number' || typeof rawValue === 'boolean'
+                ? String(rawValue)
+                : '';
 
-        if (!ref) continue;
-        const deadline = interactionDeadline(opts.timeoutMs);
-        const progress = `Failed at field "${ref}" (${String(filledCount)}/${String(opts.fields.length)} filled)`;
-        let locator: Locator;
-        try {
-          ({ locator } = await resolveRefLocator(page, ref, { deadline, signal: opts.signal }));
-        } catch (err) {
-          if (err instanceof StaleRefError) throw new StaleRefError(err.ref, `${progress}: ${err.message}`, err.reason);
-          if (err instanceof AmbiguousTargetError)
-            throw new AmbiguousTargetError({
-              target: err.target,
-              count: err.count,
-              candidates: err.candidates,
-              message: `${progress}: ${err.message}`,
-            });
-          const friendly = interactionError(err, ref, opts.signal);
-          throw new Error(`${progress}: ${friendly.message}`);
-        }
-
-        if (type === 'checkbox' || type === 'radio') {
-          const checked = rawValue === true || rawValue === 1 || rawValue === '1' || rawValue === 'true';
+          if (!ref) continue;
+          const deadline = interactionDeadline(opts.timeoutMs);
+          const prefix = `Failed at field "${ref}" (${String(filledCount)}/${String(opts.fields.length)} filled): `;
+          let locator: Locator;
           try {
-            await locator.setChecked(checked, { timeout: deadline.remaining(), force: true, signal: opts.signal });
-          } catch (setCheckedErr) {
-            opts.signal?.throwIfAborted();
-            console.warn(
-              `[browserclaw] setChecked fallback for ref "${ref}": ${setCheckedErr instanceof Error ? setCheckedErr.message : String(setCheckedErr)}`,
-            );
+            ({ locator } = await resolveRefLocator(page, ref, { deadline, signal: opts.signal }));
+          } catch (err) {
+            throw prefixFieldError(interactionError(err, ref, opts.signal, deadline.timeoutMs), prefix);
+          }
+
+          if (type === 'checkbox' || type === 'radio') {
+            const checked = rawValue === true || rawValue === 1 || rawValue === '1' || rawValue === 'true';
             try {
-              await setCheckedViaEvaluate(locator, checked);
-            } catch (err) {
-              const friendly = toAIFriendlyError(err, ref);
-              throw new Error(
-                `Failed at field "${ref}" (${String(filledCount)}/${String(opts.fields.length)} filled): ${friendly.message}`,
+              await locator.setChecked(checked, { timeout: deadline.remaining(), force: true, signal: opts.signal });
+            } catch (setCheckedErr) {
+              opts.signal?.throwIfAborted();
+              console.warn(
+                `[browserclaw] setChecked fallback for ref "${ref}": ${setCheckedErr instanceof Error ? setCheckedErr.message : String(setCheckedErr)}`,
               );
+              try {
+                await setCheckedViaEvaluate(locator, checked);
+              } catch (err) {
+                throw prefixFieldError(toAIFriendlyError(err, ref), prefix);
+              }
             }
+            filledCount += 1;
+            continue;
+          }
+
+          try {
+            await fillAndVerify({ page, locator, text: value, label: ref, deadline, signal: opts.signal });
+          } catch (err) {
+            throw prefixFieldError(interactionError(err, ref, opts.signal, deadline.timeoutMs), prefix);
           }
           filledCount += 1;
-          continue;
         }
-
-        try {
-          await locator.fill(value, { timeout: deadline.remaining(), signal: opts.signal });
-        } catch (err) {
-          const friendly = interactionError(err, ref, opts.signal);
-          throw new Error(
-            `Failed at field "${ref}" (${String(filledCount)}/${String(opts.fields.length)} filled): ${friendly.message}`,
-          );
-        }
-        filledCount += 1;
-      }
-      if (navigated) throw new NavigationRaceError({ fromUrl: previousUrl, toUrl: page.url() });
-      opts.signal?.throwIfAborted();
-    },
-    cdpUrl: opts.cdpUrl,
-    page,
-    previousUrl,
-    ssrfPolicy: opts.ssrfPolicy,
-    targetId: opts.targetId,
-    signal: opts.signal,
-  });
+        if (navigated) throw new NavigationRaceError({ fromUrl: previousUrl, toUrl: page.url() });
+        opts.signal?.throwIfAborted();
+      },
+      cdpUrl: opts.cdpUrl,
+      page,
+      previousUrl,
+      ssrfPolicy: opts.ssrfPolicy,
+      targetId: opts.targetId,
+      signal: opts.signal,
+    });
+    return await receipt.finish();
+  } finally {
+    receipt.stop();
+  }
 }
 
 export async function scrollIntoViewViaPlaywright(opts: {
@@ -666,6 +863,7 @@ export async function scrollIntoViewViaPlaywright(opts: {
       previousUrl: page.url(),
       action: async () => {
         const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
+        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
         await locator.waitFor({
           state: 'attached',
           timeout: deadline.remaining(),
@@ -679,7 +877,7 @@ export async function scrollIntoViewViaPlaywright(opts: {
     });
     opts.signal?.throwIfAborted();
   } catch (err) {
-    throw interactionError(err, label, opts.signal);
+    throw interactionError(err, label, opts.signal, deadline.timeoutMs);
   }
 }
 
@@ -733,12 +931,19 @@ export async function setInputFilesViaPlaywright(
         locator = inputRef
           ? (await resolveRefLocator(page, inputRef, { deadline, signal: opts.signal })).locator
           : page.locator(element).first();
+        await awaitTargetPresence(
+          page,
+          locator,
+          inputRef ? undefined : presenceTarget({ selector: element }),
+          deadline,
+          opts.signal,
+        );
         await locator.setInputFiles(resolvedFiles, {
           timeout: deadline.remaining(),
           signal: opts.signal,
         });
       } catch (err) {
-        throw interactionError(err, inputRef || element, opts.signal);
+        throw interactionError(err, inputRef || element, opts.signal, deadline.timeoutMs);
       }
 
       try {
@@ -787,6 +992,7 @@ export async function armDialogViaPlaywright(opts: {
     .then(async (dialog) => {
       if (state.armIdDialog !== armId) return;
       try {
+        markDialogHandled(dialog, opts.accept ? 'accepted' : 'dismissed');
         if (opts.accept) await dialog.accept(opts.promptText);
         else await dialog.dismiss();
       } finally {

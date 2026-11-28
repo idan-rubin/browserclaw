@@ -23,10 +23,31 @@ const REQUIRED_EXPORTS = [
   'STEALTH_SCRIPT',
   'uploadViaPlaywright',
   'UploadOptions',
+  'TargetNotFoundError',
+  'EvaluateTimeoutError',
+  'FieldValueRejectedError',
+  'LoadStateTimeoutError',
+  'NavigationTimeoutError',
+  'ActionReceipt',
+  'BatchActionOk',
 ];
 
 // Methods that must exist on CrawlPage (checked via declaration in the .d.ts)
-const REQUIRED_METHODS = ['pressAndHold', 'waitForRequest', 'waitForTab', 'upload', 'text', 'insertText', 'setCookies'];
+const REQUIRED_METHODS = [
+  'pressAndHold',
+  'waitForRequest',
+  'waitForTab',
+  'upload',
+  'text',
+  'insertText',
+  'setCookies',
+  'mouseMove',
+  'mouseDown',
+  'mouseUp',
+  'mouseWheel',
+  'keyDown',
+  'keyUp',
+];
 
 let dts: string;
 try {

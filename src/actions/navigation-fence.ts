@@ -7,6 +7,8 @@ import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { assertBrowserNavigationAllowed, type BrowserNavigationPolicyOptions } from '../security.js';
 
 export const NAVIGATION_AUTHORITY_TIMEOUT_MS = 20_000;
+const RESPONSIVE_PROBE_MS = 500;
+const RECOVERY_COMMAND_MS = 1000;
 
 type FailureReason = 'Aborted' | 'BlockedByClient' | 'Failed';
 
@@ -86,6 +88,9 @@ export interface PopupOpener {
   standingPolicy: () => BrowserNavigationPolicyOptions | undefined;
   reportClosedPopup: (error: unknown) => void;
   notify: () => void;
+  /** A tab this page is opening; an action's settle waits for it, within its cap, until `tabSettled`. */
+  tabOpening: (tab: object) => void;
+  tabSettled: (tab: object) => void;
 }
 
 export interface PopupFenceRegistry {
@@ -101,6 +106,8 @@ interface BirthOptions {
   targetId: string;
   opener: PopupOpener;
   closeTab: () => Promise<void>;
+  /** The tab's first page committed, stopped loading or went away. */
+  onSettled: () => void;
 }
 
 interface FenceInvocation {
@@ -137,6 +144,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function isRetiredFetchInterceptionError(error: unknown): boolean {
   return error instanceof Error && error.message.includes('Invalid InterceptionId');
+}
+
+function isClosedTargetError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Target page, context or browser has been closed|Target closed|Session closed|has been detached|frame target detached/i.test(
+    message,
+  );
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function networkOrigin(url: string): string | undefined {
@@ -709,6 +727,7 @@ export function createTabFence(
     'Page.frameNavigated',
     'Page.frameStoppedLoading',
     'Page.frameRequestedNavigation',
+    'Page.navigatedWithinDocument',
     'Page.frameDetached',
     'Target.attachedToTarget',
     'Target.receivedMessageFromTarget',
@@ -722,6 +741,142 @@ export function createTabFence(
       rawSession.off(name, forward);
     });
   }
+  // A main-frame navigation the page requested stays pending here until it commits, stops or its frame goes away.
+  let requestSeq = 0;
+  const requestedMain = new Map<number, string>();
+  const openingTabs = new Map<object, number>();
+  const onRequestedNavigation = (event: { frameId?: string; disposition?: string }): void => {
+    if (event.frameId === undefined || event.frameId !== mainFrameId) return;
+    if (event.disposition !== undefined && event.disposition !== 'currentTab') return;
+    requestedMain.set(++requestSeq, event.frameId);
+    notify();
+  };
+  const onRequestedNavigationEnded = (event: { frameId?: string; frame?: { id?: string } }): void => {
+    const frameId = event.frameId ?? event.frame?.id;
+    let ended = false;
+    for (const [seq, requestedFrameId] of requestedMain)
+      if (requestedFrameId === frameId) {
+        requestedMain.delete(seq);
+        ended = true;
+      }
+    if (ended) notify();
+  };
+  rootEvents.on('Page.frameRequestedNavigation', onRequestedNavigation);
+  for (const name of [
+    'Page.frameNavigated',
+    'Page.navigatedWithinDocument',
+    'Page.frameStoppedLoading',
+    'Page.frameDetached',
+  ]) {
+    rootEvents.on(name, onRequestedNavigationEnded);
+    disposers.add(() => {
+      rootEvents.off(name, onRequestedNavigationEnded);
+    });
+  }
+  disposers.add(() => {
+    rootEvents.off('Page.frameRequestedNavigation', onRequestedNavigation);
+    requestedMain.clear();
+  });
+  // Adapted from ego lite (MIT): src/page-model.ts
+  const settle = async (sinceSeq: number, capMs: number): Promise<void> => {
+    if (owner.isClosed()) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cap = new Promise<'cap'>((resolve) => {
+      timer = setTimeout(() => {
+        resolve('cap');
+      }, capMs);
+    });
+    try {
+      // CDP replies in order, so this drains the events the input caused synchronously.
+      const barrier = Promise.all(
+        [...states.keys()].map((target) =>
+          answeredUnlessHeld(target, target.send('Runtime.evaluate', { expression: 'void 0', returnByValue: true })),
+        ),
+      ).then(
+        () => 'answered' as const,
+        (error: unknown) => {
+          if (!owner.isClosed() && !isClosedTargetError(error))
+            console.warn(`[browserclaw] could not settle the action: ${describeError(error)}`);
+          return 'failed' as const;
+        },
+      );
+      if ((await Promise.race([barrier, cap])) !== 'answered') return;
+      const awaitingCommit = (): boolean =>
+        !owner.isClosed() && [...requestedMain.keys(), ...openingTabs.values()].some((seq) => seq > sinceSeq);
+      while (awaitingCommit()) {
+        if ((await Promise.race([change.promise.then(() => 'changed' as const), cap])) === 'cap') return;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const bounded = async (operation: Promise<unknown>, ms: number, action: string): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        operation.then(
+          () => true,
+          (error: unknown) => {
+            if (!owner.isClosed() && !isClosedTargetError(error))
+              console.warn(`[browserclaw] could not ${action}: ${describeError(error)}`);
+            return false;
+          },
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(false);
+          }, ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const answers = (target: FenceTarget): Promise<boolean> =>
+    bounded(
+      target.send('Runtime.evaluate', { expression: '1', returnByValue: true }),
+      RESPONSIVE_PROBE_MS,
+      'probe the page',
+    );
+  // Adapted from ego lite (MIT): src/page-model.ts
+  // These sessions were attached before the script ran, so recovery never waits on an attach to a busy renderer.
+  const recoverExecution = async ({
+    mayStopLoading,
+    mayTerminate,
+  }: TabExecutionRecoveryGate): Promise<{
+    executionStopped: boolean;
+    navigationStopped: boolean;
+    pageResponsive: boolean;
+  }> => {
+    if (owner.isClosed()) return { executionStopped: false, navigationStopped: false, pageResponsive: false };
+    const targets = [...states.keys()];
+    // Chrome holds a target's renderer commands while its document is pending, so stop that document first.
+    const pending = targets.filter((target) => states.get(target)?.documentPending() === true);
+    const keepPending = pending.length > 0 && !mayStopLoading();
+    const stops = await Promise.all(
+      (keepPending ? [] : pending).map((target) =>
+        bounded(target.send('Page.stopLoading'), RECOVERY_COMMAND_MS, 'stop loading'),
+      ),
+    );
+    const navigationStopped = pending.some((target, index) => !target.parent && stops[index]);
+    // A kept document holds its own target, so only the others can be probed or stopped.
+    const reachable = keepPending ? targets.filter((target) => !pending.includes(target)) : targets;
+    const responsive = await Promise.all(reachable.map(answers));
+    const busy = reachable.filter((_, index) => !responsive[index]);
+    if (busy.length === 0) return { executionStopped: false, navigationStopped, pageResponsive: !keepPending };
+    if (!(await mayTerminate())) return { executionStopped: false, navigationStopped, pageResponsive: false };
+    const terminated = await Promise.all(
+      busy.map((target) =>
+        bounded(target.send('Runtime.terminateExecution'), RECOVERY_COMMAND_MS, 'stop the running script'),
+      ),
+    );
+    const recovered = await Promise.all(busy.map(answers));
+    return {
+      executionStopped: terminated.some(Boolean),
+      navigationStopped,
+      pageResponsive: !keepPending && recovered.every(Boolean),
+    };
+  };
   const onSessionClose = (): void => {
     rootEvents.emit('navigationDetached');
     detachTarget(rootTarget);
@@ -845,6 +1000,7 @@ export function createTabFence(
   };
   const onPageClose = (): void => {
     for (const state of states.values()) state.documents.clear();
+    requestedMain.clear();
     dispose();
     notify();
   };
@@ -863,14 +1019,28 @@ export function createTabFence(
       );
     },
     notify,
+    tabOpening: (tab) => {
+      if (!openingTabs.has(tab)) openingTabs.set(tab, ++requestSeq);
+    },
+    tabSettled: (tab) => {
+      if (openingTabs.delete(tab)) notify();
+    },
   };
   if (birth) {
     const onCommitted = (event: { frame: { id: string; url: string } }): void => {
-      if (event.frame.id === mainFrameId && /^https?:/i.test(event.frame.url)) committed = true;
+      if (event.frame.id !== mainFrameId || !/^https?:/i.test(event.frame.url)) return;
+      committed = true;
+      birth.onSettled();
+    };
+    const onStoppedLoading = (event: { frameId: string }): void => {
+      if (event.frameId === mainFrameId) birth.onSettled();
     };
     rootEvents.on('Page.frameNavigated', onCommitted);
+    rootEvents.on('Page.frameStoppedLoading', onStoppedLoading);
     disposers.add(() => {
       rootEvents.off('Page.frameNavigated', onCommitted);
+      rootEvents.off('Page.frameStoppedLoading', onStoppedLoading);
+      birth.onSettled();
     });
   }
   const register = async (targetId: string): Promise<void> => {
@@ -915,6 +1085,10 @@ export function createTabFence(
     },
     changed: () => change.promise,
     answeredUnlessHeld,
+    requestSeq: (): number => requestSeq,
+    settle,
+    recoverExecution,
+    answers: (): Promise<boolean> => answers(rootTarget),
     untilReleased: async (): Promise<void> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -949,14 +1123,13 @@ export function createTabFence(
 export type NavigationAuthorityRelease = ((options?: {
   stopLoading?: boolean;
   handOffPendingDocuments?: boolean;
-}) => Promise<unknown>) & { stopAdmittingDocuments: () => void };
+}) => Promise<unknown>) & {
+  stopAdmittingDocuments: () => void;
+  /** Wait for the renderer barrier and any main-frame navigation requested since install, at most `capMs`. Never rejects. */
+  settle: (capMs: number) => Promise<void>;
+};
 
-export async function installNavigationAuthorityFence(
-  page: Page,
-  policy: BrowserNavigationPolicyOptions,
-  onFailure: (error: unknown) => void,
-  handleDocument?: FencedDocumentHandler,
-): Promise<NavigationAuthorityRelease> {
+async function tabFenceFor(page: Page): Promise<TabFence> {
   let fence = tabFences.get(page);
   if (!fence) {
     const registry = popupFenceRegistry(page);
@@ -979,8 +1152,53 @@ export async function installNavigationAuthorityFence(
       tabFences.set(page, fence);
     }
   }
-  const tab = fence;
+  return fence;
+}
+
+export async function ensureTabFence(page: Page, policy: BrowserNavigationPolicyOptions): Promise<void> {
+  const fence = await tabFenceFor(page);
+  fence.standing.set(policy);
+  await fence.ready;
+}
+
+export interface TabExecutionRecovery {
+  /** A target did not answer and was told to stop its running script. */
+  executionStopped: boolean;
+  /** A main-frame document that had not committed was stopped. */
+  navigationStopped: boolean;
+  /** Every target answered a probe at the end. */
+  pageResponsive: boolean;
+}
+
+export interface TabExecutionRecoveryGate {
+  mayStopLoading: () => boolean;
+  mayTerminate: () => Promise<boolean>;
+}
+
+export async function recoverTabExecution(page: Page, gate: TabExecutionRecoveryGate): Promise<TabExecutionRecovery> {
+  const fence = tabFences.get(page);
+  if (!fence) {
+    console.warn('[browserclaw] could not stop the running script: the tab has no attached session');
+    return { executionStopped: false, navigationStopped: false, pageResponsive: false };
+  }
+  return await fence.recoverExecution(gate);
+}
+
+/** True when the tab's main frame answers a probe; a tab without a fence counts as answering. */
+export async function tabAnswers(page: Page): Promise<boolean> {
+  const fence = tabFences.get(page);
+  return fence === undefined || page.isClosed() ? true : await fence.answers();
+}
+
+export async function installNavigationAuthorityFence(
+  page: Page,
+  policy: BrowserNavigationPolicyOptions,
+  onFailure: (error: unknown) => void,
+  handleDocument?: FencedDocumentHandler,
+): Promise<NavigationAuthorityRelease> {
+  const tab = await tabFenceFor(page);
   const { session, states, initialization, invocations, notify } = tab;
+  const sinceSeq = tab.requestSeq();
   const inFlight = new Set<Promise<void>>();
   let closed = false;
   let failed = false;
@@ -1058,7 +1276,9 @@ export async function installNavigationAuthorityFence(
         notify();
         return undefined;
       }
-      fail(error);
+      // The caller receives this as the release result, so an action error keeps precedence over it.
+      failed = true;
+      notify();
       for (const state of states.values()) state.documents.clear();
       // A closed invocation left here would refuse every later document on the tab.
       invocations.delete(invocation);
@@ -1069,7 +1289,10 @@ export async function installNavigationAuthorityFence(
       clearTimeout(timer);
     }
   };
-  const release: NavigationAuthorityRelease = Object.assign(cleanUp, { stopAdmittingDocuments });
+  const release: NavigationAuthorityRelease = Object.assign(cleanUp, {
+    stopAdmittingDocuments,
+    settle: (capMs: number) => tab.settle(sinceSeq, capMs),
+  });
   let claimed = false;
   try {
     await tab.ready;
