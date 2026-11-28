@@ -107,6 +107,8 @@ interface PageNavigationRequestGuardOptions<T> {
   onPolicyDenied?: (event: NavigationPolicyDenialEvent) => void;
   /** Stop the tab's pending document on release when the action failed this way. */
   stopLoadingOnActionError?: (error: unknown) => boolean;
+  /** Return the action's error without waiting for a held page to answer; cleanup finishes in the background. */
+  releaseInBackgroundOnActionError?: (error: unknown) => boolean;
 }
 
 type GuardedActionOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
@@ -264,7 +266,15 @@ export async function withPageNavigationRequestGuard<T>(opts: PageNavigationRequ
     release?.stopAdmittingDocuments();
     while (inFlight.size > 0) await Promise.allSettled(inFlight);
     const stopLoading = guardState.hasError || (!outcome.ok && opts.stopLoadingOnActionError?.(outcome.error) === true);
-    const cleanupError = await release?.({ stopLoading, handOffPendingDocuments: true });
+    const cleanup = release?.({ stopLoading, handOffPendingDocuments: true });
+    if (!outcome.ok && !guardState.hasError && opts.releaseInBackgroundOnActionError?.(outcome.error) === true) {
+      void cleanup?.then((error) => {
+        if (error !== undefined)
+          console.warn(`[browserclaw] navigation authority cleanup failed: ${formatThrown(error)}`);
+      });
+      throw toNavigationError(outcome.error);
+    }
+    const cleanupError = await cleanup;
     if (guardState.hasError) {
       const sourcePreserved =
         isPolicyDenyNavigationError(firstGuardError) &&
@@ -464,6 +474,7 @@ export async function assertInteractionNavigationCompletedSafely<T>(opts: {
   ssrfPolicy?: SsrfPolicy;
   targetId?: string;
   stopLoadingOnActionError?: (error: unknown) => boolean;
+  releaseInBackgroundOnActionError?: (error: unknown) => boolean;
 }): Promise<T> {
   let observedPolicyError: unknown;
   let unsafeSourceQuarantine: Promise<void> | undefined;

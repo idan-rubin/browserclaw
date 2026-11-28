@@ -636,9 +636,10 @@ function createTabFence(page: Page, session: CDPSession) {
     );
   // Adapted from ego lite (MIT): src/page-model.ts
   // These sessions were attached before the script ran, so recovery never waits on an attach to a busy renderer.
-  const recoverExecution = async (
-    mayTerminate: () => Promise<boolean>,
-  ): Promise<{
+  const recoverExecution = async ({
+    mayStopLoading,
+    mayTerminate,
+  }: TabExecutionRecoveryGate): Promise<{
     executionStopped: boolean;
     navigationStopped: boolean;
     pageResponsive: boolean;
@@ -647,6 +648,8 @@ function createTabFence(page: Page, session: CDPSession) {
     const targets = [...states.keys()];
     // Chrome holds a target's renderer commands while its document is pending, so stop that document first.
     const pending = targets.filter((target) => states.get(target)?.documentPending() === true);
+    if (pending.length > 0 && !mayStopLoading())
+      return { executionStopped: false, navigationStopped: false, pageResponsive: false };
     const stops = await Promise.all(
       pending.map((target) => bounded(target.send('Page.stopLoading'), RECOVERY_COMMAND_MS, 'stop loading')),
     );
@@ -885,16 +888,18 @@ export interface TabExecutionRecovery {
   pageResponsive: boolean;
 }
 
-export async function recoverTabExecution(
-  page: Page,
-  mayTerminate: () => Promise<boolean> = () => Promise.resolve(true),
-): Promise<TabExecutionRecovery> {
+export interface TabExecutionRecoveryGate {
+  mayStopLoading: () => boolean;
+  mayTerminate: () => Promise<boolean>;
+}
+
+export async function recoverTabExecution(page: Page, gate: TabExecutionRecoveryGate): Promise<TabExecutionRecovery> {
   const fence = tabFences.get(page);
   if (!fence) {
     console.warn('[browserclaw] could not stop the running script: the tab has no attached session');
     return { executionStopped: false, navigationStopped: false, pageResponsive: false };
   }
-  return await fence.recoverExecution(mayTerminate);
+  return await fence.recoverExecution(gate);
 }
 
 /** True when the tab's main frame answers a probe; a tab without a fence counts as answering. */

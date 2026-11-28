@@ -127,7 +127,10 @@ describe('evaluateInAllFramesViaPlaywright — per-frame SSRF validation', () =>
       });
       expect(frame.evaluate).toHaveBeenCalledOnce();
       expect(mockEnsureTabFence).toHaveBeenCalledWith(page, expect.anything());
-      expect(mockRecoverTabExecution).toHaveBeenCalledWith(page, expect.any(Function));
+      expect(mockRecoverTabExecution).toHaveBeenCalledWith(page, {
+        mayStopLoading: expect.any(Function) as unknown,
+        mayTerminate: expect.any(Function) as unknown,
+      });
     },
   );
 

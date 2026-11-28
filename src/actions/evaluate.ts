@@ -67,30 +67,43 @@ function describeError(error: unknown): string {
 }
 
 // Runtime.terminateExecution stops whatever holds the renderer, which may be another evaluate still in its budget.
-async function possibleHolders(page: Page, self: RunningEvaluation | undefined): Promise<RunningEvaluation[]> {
+async function possibleHolders(page: Page, self: RunningEvaluation): Promise<RunningEvaluation[]> {
   const others = [...runningEvaluations].filter((entry) => entry !== self);
   const holds = await Promise.all(others.map(async (entry) => entry.page === page || !(await tabAnswers(entry.page))));
   return others.filter((_, index) => holds[index]);
 }
 
+function othersOnTab(page: Page, self: RunningEvaluation): RunningEvaluation[] {
+  return [...runningEvaluations].filter((entry) => entry !== self && entry.page === page);
+}
+
 async function stopOverrunningScript(
   page: Page,
-  self: RunningEvaluation | undefined,
+  self: RunningEvaluation,
+  afterHolders = false,
 ): Promise<TabExecutionRecovery & { deferred: boolean }> {
   let holders: RunningEvaluation[] = [];
-  const recovery = await recoverTabExecution(page, async () => {
-    holders = await possibleHolders(page, self);
-    return holders.length === 0;
+  const recovery = await recoverTabExecution(page, {
+    // Once the holders end, a document still pending may be one they started.
+    mayStopLoading: () => {
+      if (afterHolders) return false;
+      holders = othersOnTab(page, self);
+      return holders.length === 0;
+    },
+    mayTerminate: async () => {
+      holders = await possibleHolders(page, self);
+      return holders.length === 0;
+    },
   });
-  if (holders.length > 0) stopOnceReleased(page, holders);
+  if (holders.length > 0) stopOnceReleased(page, holders, self);
   return { ...recovery, deferred: holders.length > 0 };
 }
 
-function stopOnceReleased(page: Page, holders: RunningEvaluation[]): void {
+function stopOnceReleased(page: Page, holders: RunningEvaluation[], self: RunningEvaluation): void {
   void Promise.all(holders.map((entry) => entry.done))
     .then(async () => {
-      if (page.isClosed() || [...runningEvaluations].some((entry) => entry.page === page)) return;
-      await stopOverrunningScript(page, undefined);
+      if (page.isClosed() || othersOnTab(page, self).length > 0) return;
+      await stopOverrunningScript(page, self, true);
     })
     .catch((error: unknown) => {
       console.warn(`[browserclaw] could not stop the timed-out script: ${describeError(error)}`);
@@ -126,6 +139,10 @@ async function timeoutAfterRecovery(
   ]);
   clearTimeout(timer);
   return new EvaluateTimeoutError({ timeoutMs, ...recovery, executionStopped: settled });
+}
+
+function leavesPageHeld(error: unknown): boolean {
+  return error instanceof EvaluateTimeoutError && !error.pageResponsive;
 }
 
 function recoverInBackground(page: Page, self: RunningEvaluation): void {
@@ -426,6 +443,7 @@ export async function evaluateViaPlaywright(opts: {
         ssrfPolicy: opts.ssrfPolicy,
         targetId: opts.targetId,
         signal: opts.signal,
+        releaseInBackgroundOnActionError: leavesPageHeld,
       });
     }
 
@@ -444,6 +462,7 @@ export async function evaluateViaPlaywright(opts: {
       ssrfPolicy: opts.ssrfPolicy,
       targetId: opts.targetId,
       signal: opts.signal,
+      releaseInBackgroundOnActionError: leavesPageHeld,
     });
   } finally {
     if (signal && abortListener) signal.removeEventListener('abort', abortListener);

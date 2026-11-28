@@ -67,6 +67,7 @@ export async function readFieldState(
   locator: Locator,
   deadline: ActionDeadline,
   label: string,
+  signal?: AbortSignal,
 ): Promise<FieldState | undefined> {
   try {
     const outcome = await deadline.race(
@@ -87,12 +88,13 @@ export async function readFieldState(
           return { kind: 'other', type: '', value: '', maxLength: -1 };
         },
         undefined,
-        { timeout: deadline.remainingMs() },
+        { timeout: deadline.remainingMs(), signal },
       ),
     );
     if (!outcome.timedOut) return outcome.value as FieldState;
     console.warn(`[browserclaw] could not verify field "${label}": the read did not answer before the action timeout`);
   } catch (error) {
+    signal?.throwIfAborted();
     console.warn(
       `[browserclaw] could not verify field "${label}": ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -106,11 +108,12 @@ async function settledOutcome(
   text: string,
   deadline: ActionDeadline,
   label: string,
+  signal?: AbortSignal,
 ): Promise<FillOutcome | undefined> {
   let previous: string | undefined;
   let outcome: FillOutcome | undefined;
   for (let read = 0; read < VERIFY_READS; read++) {
-    const state = await readFieldState(locator, deadline, label);
+    const state = await readFieldState(locator, deadline, label, signal);
     if (state === undefined) return undefined;
     outcome = classifyFillOutcome(before, text, state.value);
     if (!isRejected(outcome) || outcome === 'truncated') return outcome;
@@ -173,10 +176,10 @@ export async function fillAndVerify(opts: {
   signal?: AbortSignal;
 }): Promise<void> {
   const { page, locator, text, label, deadline, signal } = opts;
-  const before = await readFieldState(locator, deadline, label);
+  const before = await readFieldState(locator, deadline, label, signal);
   await locator.fill(text, { timeout: deadline.remainingMs(), signal });
   if (before === undefined || before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
-  const first = await settledOutcome(locator, before, text, deadline, label);
+  const first = await settledOutcome(locator, before, text, deadline, label, signal);
   if (first === undefined || !isRejected(first)) return;
   const { maxLength } = before;
   const rejected = (outcome: FieldValueOutcome, attempts: number, attempted?: string): FieldValueRejectedError =>
@@ -191,19 +194,25 @@ export async function fillAndVerify(opts: {
   if (/[\r\n]/.test(text))
     throw rejected(first, 1, 'after fill (not retried with key presses: the text has a line break)');
   const focusLost = 'after fill (the retry with key presses stopped because focus left the field)';
+  const outOfTime = 'after fill (the retry with key presses ran out of time)';
+  const withinBudget = async (input: Promise<void>): Promise<void> => {
+    if ((await deadline.race(input)).timedOut) throw rejected(first, 1, outOfTime);
+  };
   signal?.throwIfAborted();
   await locator.click({ timeout: deadline.remainingMs(), signal });
   signal?.throwIfAborted();
-  if (!(await fieldHasFocus(locator, deadline))) throw rejected(first, 1, focusLost);
-  await page.keyboard.press('ControlOrMeta+a');
-  if (text === '') await page.keyboard.press('Backspace');
+  if (!(await fieldHasFocus(locator, deadline))) throw rejected(first, 1, deadline.expired() ? outOfTime : focusLost);
+  await withinBudget(page.keyboard.press('ControlOrMeta+a'));
+  if (text === '') await withinBudget(page.keyboard.press('Backspace'));
   else
     for (const char of text) {
       signal?.throwIfAborted();
-      if (!(await fieldHasFocus(locator, deadline))) throw rejected(first, 1, focusLost);
-      await page.keyboard.type(char);
+      if (!(await fieldHasFocus(locator, deadline)))
+        throw rejected(first, 1, deadline.expired() ? outOfTime : focusLost);
+      await withinBudget(page.keyboard.type(char));
     }
-  const second = await settledOutcome(locator, before, text, deadline, label);
+  const second = await settledOutcome(locator, before, text, deadline, label, signal);
+  if (second === undefined && deadline.expired()) throw rejected(first, 1, outOfTime);
   if (second === undefined || !isRejected(second)) return;
   throw rejected(second, 2);
 }

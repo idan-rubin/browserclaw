@@ -20,16 +20,17 @@ function fixture(evaluate: () => Promise<unknown>) {
       for (const stop of running) stop(new Error('Execution was terminated'));
     return await answer?.(method, params);
   });
+  const run = vi.fn(() => Promise.race([evaluate(), new Promise((_, reject) => running.add(reject))]));
   const page = Object.assign(new EventEmitter(), {
     url: () => 'http://93.184.216.34/',
     mainFrame: () => ({}),
     isClosed: () => false,
-    evaluate: vi.fn(() => Promise.race([evaluate(), new Promise((_, reject) => running.add(reject))])),
+    evaluate: run,
     context: () => ({ newCDPSession: fence.newCDPSession }),
   }) as unknown as Page;
   vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page);
   const sent = (method: string): number => fence.session.send.mock.calls.filter(([name]) => name === method).length;
-  return { page, fence, sent };
+  return { page, fence, sent, run };
 }
 
 const permissive = { dangerouslyAllowPrivateNetwork: true };
@@ -96,6 +97,111 @@ describe('evaluate hard timeout', () => {
     await expect(other).resolves.toBe('other done');
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(sent('Runtime.terminateExecution')).toBe(0);
+  }, 10_000);
+
+  it('reports the timeout without waiting for the evaluate that holds the page', async () => {
+    let finishOther: (value: unknown) => void = () => undefined;
+    const scripts: Promise<unknown>[] = [
+      new Promise((resolve) => {
+        finishOther = resolve;
+      }),
+    ];
+    const { fence, sent } = fixture(() => scripts.shift() ?? new Promise(() => undefined));
+    const call = (timeoutMs: number): Promise<unknown> =>
+      evaluateViaPlaywright({
+        cdpUrl: 'http://localhost:9222',
+        fn: '() => 1',
+        timeoutMs,
+        ssrfPolicy: permissive,
+      });
+    const other = call(15_000);
+    await vi.waitFor(() => {
+      expect(sent('Network.enable')).toBe(1);
+    });
+    const open = fence.hold(['Runtime.evaluate']);
+    const started = Date.now();
+    await expect(call(500)).rejects.toMatchObject({ name: 'EvaluateTimeoutError', pageResponsive: false });
+    expect(Date.now() - started).toBeLessThan(3000);
+    open();
+    finishOther('other done');
+    await expect(other).resolves.toBe('other done');
+  }, 10_000);
+
+  it('stops an aborted script that runs once the evaluate holding the page ends', async () => {
+    let finishOther: (value: unknown) => void = () => undefined;
+    const scripts: Promise<unknown>[] = [
+      new Promise((resolve) => {
+        finishOther = resolve;
+      }),
+    ];
+    const { fence, sent, run } = fixture(() => scripts.shift() ?? new Promise(() => undefined));
+    const other = evaluateViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      fn: '() => 1',
+      timeoutMs: 15_000,
+      ssrfPolicy: permissive,
+    });
+    await vi.waitFor(() => {
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+    const controller = new AbortController();
+    const aborted = evaluateViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      fn: '() => { while (true) {} }',
+      timeoutMs: 15_000,
+      signal: controller.signal,
+      ssrfPolicy: permissive,
+    });
+    await vi.waitFor(() => {
+      expect(run).toHaveBeenCalledTimes(2);
+    });
+    const open = fence.hold(['Runtime.evaluate'], { until: 'Runtime.terminateExecution' });
+    controller.abort(new Error('stop'));
+    await expect(aborted).rejects.toThrow('stop');
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(sent('Runtime.terminateExecution')).toBe(0);
+    finishOther('other done');
+    await vi.waitFor(
+      () => {
+        expect(sent('Runtime.terminateExecution')).toBe(1);
+      },
+      { timeout: 3000 },
+    );
+    open();
+    await expect(other).resolves.toBe('other done');
+  }, 10_000);
+
+  it('leaves a navigation alone while another evaluate on the tab is within its budget', async () => {
+    let finishOther: (value: unknown) => void = () => undefined;
+    const scripts: Promise<unknown>[] = [
+      new Promise((resolve) => {
+        finishOther = resolve;
+      }),
+    ];
+    const { fence, sent, run } = fixture(() => scripts.shift() ?? new Promise(() => undefined));
+    const other = evaluateViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      fn: '() => { location.href = "/next"; return new Promise(() => {}); }',
+      timeoutMs: 15_000,
+      ssrfPolicy: permissive,
+    });
+    await vi.waitFor(() => {
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+    await fence.pauseDocument('http://93.184.216.34/next');
+    await expect(
+      evaluateViaPlaywright({
+        cdpUrl: 'http://localhost:9222',
+        fn: '() => new Promise(() => {})',
+        timeoutMs: 500,
+        ssrfPolicy: permissive,
+      }),
+    ).rejects.toMatchObject({ name: 'EvaluateTimeoutError', navigationStopped: false });
+    expect(sent('Page.stopLoading')).toBe(0);
+    finishOther('other done');
+    await expect(other).resolves.toBe('other done');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sent('Page.stopLoading')).toBe(0);
   }, 10_000);
 
   it('does not terminate a pending asynchronous script on a responsive page', async () => {

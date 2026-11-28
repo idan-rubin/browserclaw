@@ -41,9 +41,10 @@ function field(readings: string[], before: Partial<FieldState> = {}, focus: bool
     reads++;
     return Promise.resolve({ ...input(), ...before, value });
   });
+  const fill = vi.fn(() => Promise.resolve());
   const locator = {
     evaluate,
-    fill: vi.fn(() => Promise.resolve()),
+    fill,
     click: vi.fn(() => Promise.resolve()),
   } as unknown as Locator;
   const keyboard = {
@@ -51,7 +52,7 @@ function field(readings: string[], before: Partial<FieldState> = {}, focus: bool
     type: vi.fn<(text: string) => Promise<void>>(() => Promise.resolve()),
   };
   const page = { keyboard } as unknown as Page;
-  return { locator, page, keyboard, evaluate };
+  return { locator, page, keyboard, evaluate, fill };
 }
 
 describe('fillAndVerify', () => {
@@ -59,6 +60,46 @@ describe('fillAndVerify', () => {
     const { locator, page, keyboard } = field(['555-123-4567']);
     await fillAndVerify({ page, locator, text: '5551234567', label: 'e1', deadline: createActionDeadline(5000) });
     expect(keyboard.type).not.toHaveBeenCalled();
+  });
+
+  it('rejects when the key press retry runs out of time', async () => {
+    const { locator, page, keyboard } = field(['']);
+    keyboard.type.mockImplementation(() => new Promise(() => undefined));
+    const started = Date.now();
+    const error: unknown = await fillAndVerify({
+      page,
+      locator,
+      text: 'abc',
+      label: 'e1',
+      deadline: createActionDeadline(1000),
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(FieldValueRejectedError);
+    expect((error as Error).message).toContain('ran out of time');
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('stops reading the field when the caller aborts', async () => {
+    const { locator, page, evaluate, fill } = field(['abc']);
+    const controller = new AbortController();
+    evaluate.mockImplementation(
+      ((_fn: unknown, _arg: unknown, options?: { signal?: AbortSignal }) =>
+        new Promise((_, reject) => {
+          options?.signal?.addEventListener('abort', () => {
+            reject(new Error('aborted read'));
+          });
+        })) as never,
+    );
+    const result = fillAndVerify({
+      page,
+      locator,
+      text: 'abc',
+      label: 'e1',
+      deadline: createActionDeadline(5000),
+      signal: controller.signal,
+    });
+    controller.abort(new Error('caller stopped'));
+    await expect(result).rejects.toThrow('caller stopped');
+    expect(fill).not.toHaveBeenCalled();
   });
 
   it('reports maxlength truncation at once, with lengths only', async () => {
