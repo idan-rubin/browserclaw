@@ -47,8 +47,6 @@ Prefer plugins? In Claude Code, `/plugin marketplace add idan-rubin/browserclaw`
 
 The skill has the agent run `npx browserclaw skill`, which prints the guide for the version you installed, and `npx browserclaw help page.click` for any method. Unknown options fail with the right call instead of being ignored.
 
-<!-- demo: coding agent adds a to-do with browserclaw; short screen recording, assets/agent-quickstart.mp4 -->
-
 browserclaw starts its own browser with a separate profile, or `connect()`s to one you started with remote debugging. It is not a desktop browser that works inside your everyday signed-in tabs; for that, see ego lite in the comparison below.
 
 ### Bring your own agent loop — or use ours
@@ -100,13 +98,13 @@ browserclaw provides browser primitives you can call from an agent loop you alre
 
 Choose by the integration surface your application needs. Competitor details checked against their official documentation on October 10, 2026 (ego lite on November 24, 2026):
 
-| Tool                                                          | Integration surface                                                                                                                 | Action selection                                                                                                               |
-| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| [browserclaw](https://github.com/idan-rubin/browserclaw)      | JS/TS library; caller owns the loop                                                                                                 | Snapshot refs → Playwright locators; no model calls inside the library                                                         |
-| [browser-use](https://github.com/browser-use/browser-use)     | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers                                                                      |
-| [Stagehand](https://github.com/browserbase/stagehand)         | SDK with browser methods and AI primitives; local or Browserbase browsers                                                           | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached                         |
-| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation                                                                                    | Snapshot refs or selectors through Playwright tools                                                                            |
-| [ego lite](https://github.com/citrolabs/ego-lite)             | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile       | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
+| Tool | Integration surface | Action selection |
+| ---- | ------------------- | ---------------- |
+| [browserclaw](https://github.com/idan-rubin/browserclaw) | JS/TS library; caller owns the loop | Snapshot refs → Playwright locators; no model calls inside the library |
+| [browser-use](https://github.com/browser-use/browser-use) | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers |
+| [Stagehand](https://github.com/browserbase/stagehand) | SDK with browser methods and AI primitives; local or Browserbase browsers | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation | Snapshot refs or selectors through Playwright tools |
+| [ego lite](https://github.com/citrolabs/ego-lite) | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
 
 browserclaw exposes snapshots and actions directly in application code. It ships no agent loop or hosted browser service. browser-use, Stagehand, and Playwright MCP also support composing browser operations into your application; their APIs, hosting options, and model involvement differ.
 
@@ -727,13 +725,10 @@ const slow = await page.evaluate('() => document.readyState', { timeoutMs: 5000 
 Run JavaScript across the page's frames, including cross-origin iframes, subject to the configured SSRF policy. Results include successful evaluations; blocked frames and ordinary per-frame evaluation failures are skipped. `timeoutMs` sets one total evaluation budget across all frames (default 20 seconds). Exhausting it rejects the call rather than returning partial results.
 
 ```typescript
-const results = await page.evaluateInAllFrames(
-  `() => {
+const results = await page.evaluateInAllFrames(`() => {
   const el = document.querySelector('input[name="cardnumber"]');
   return el ? 'found' : null;
-}`,
-  { timeoutMs: 5000 },
-);
+}`, { timeoutMs: 5000 });
 // Returns: [{ frameUrl: '...', frameName: '...', result: 'found' }, ...]
 ```
 
