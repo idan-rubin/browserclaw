@@ -459,10 +459,12 @@ export async function captureAriaSnapshot(opts: {
     lines: enrichedItems.map((item) => item.line),
     refs: Object.fromEntries(Object.entries(enriched.refs).filter(([ref]) => keptRefs.has(ref))),
   });
-  const budget =
-    opts.maxChars !== undefined && hint !== '' ? Math.max(1, opts.maxChars - hint.length - 1) : opts.maxChars;
+  const limit = opts.maxChars === undefined ? undefined : Math.floor(opts.maxChars);
+  if (hint === '' || (limit !== undefined && limit >= 1 && limit <= hint.length + 1)) {
+    return { result: finalizeSnapshot(merged.snapshot, merged.refs, opts.maxChars), interactive };
+  }
+  const budget = limit === undefined ? undefined : limit - hint.length - 1;
   const finalized = finalizeSnapshot(merged.snapshot, merged.refs, budget);
-  if (hint === '') return { result: finalized, interactive };
   const snapshot = `${finalized.snapshot}\n${hint}`;
   return {
     result: { ...finalized, snapshot, stats: getRoleSnapshotStats(snapshot, finalized.refs) },

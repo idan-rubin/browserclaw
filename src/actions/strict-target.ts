@@ -23,7 +23,10 @@ export interface StrictTargetSearch {
 }
 
 /** Find the one visible element a text or role target means, in the main document only. */
-export async function findStrictTarget(search: StrictTargetSearch): Promise<Locator> {
+export async function clickStrictTarget(
+  search: StrictTargetSearch,
+  options: Pick<NonNullable<Parameters<Locator['click']>[0]>, 'button' | 'modifiers'>,
+): Promise<void> {
   if (search.index !== undefined && (!Number.isInteger(search.index) || search.index < 0))
     throw new Error(`index must be a non-negative integer, got ${String(search.index)}.`);
   const visible = search.tiers.map((tier) => tier.filter({ visible: true }));
@@ -57,13 +60,24 @@ export async function findStrictTarget(search: StrictTargetSearch): Promise<Loca
         : {}),
     },
   );
-  if (search.index !== undefined) return decided.tier.nth(search.index);
-  if (decided.count === 1) return decided.tier.first();
+  let count = decided.count;
+  if (search.index !== undefined || count === 1) {
+    const target = search.index === undefined ? decided.tier : decided.tier.nth(search.index);
+    try {
+      await target.click({ ...options, timeout: search.deadline.remaining() });
+      return;
+    } catch (error) {
+      const match =
+        error instanceof Error ? /strict mode violation:[^\n]* resolved to (\d+) elements/.exec(error.message) : null;
+      if (match === null || search.index !== undefined) throw error;
+      count = Number(match[1]);
+    }
+  }
   const candidates = await describeTargetCandidates(search.page, decided.tier, search);
   throw new AmbiguousTargetError({
     target: search.target,
-    count: decided.count,
+    count,
     candidates,
-    message: `${search.call} matched ${String(decided.count)} visible elements on the page. ${formatAmbiguousCandidates(candidates, decided.count)} Pass { index: N } (0-based)${search.options}, or click a snapshot ref.`,
+    message: `${search.call} matched ${String(count)} visible elements on the page. ${formatAmbiguousCandidates(candidates, count)} Pass { index: N } (0-based)${search.options}, or click a snapshot ref.`,
   });
 }

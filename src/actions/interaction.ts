@@ -22,7 +22,7 @@ import type { FormField, SsrfPolicy } from '../types.js';
 
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
-import { findStrictTarget } from './strict-target.js';
+import { clickStrictTarget } from './strict-target.js';
 import { awaitUploadWithAbort, resolveUploadFiles, type UploadOptions } from './upload-files.js';
 import { armPageUpload } from './upload-lifecycle.js';
 
@@ -168,16 +168,18 @@ export async function clickByTextViaPlaywright(opts: {
   try {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
-        const locator = await findStrictTarget({
-          page,
-          tiers,
-          target: `text ${JSON.stringify(opts.text)}`,
-          call: `clickByText(${JSON.stringify(opts.text)})`,
-          options: opts.exact === true ? '' : ', { exact: true }',
-          index: opts.index,
-          deadline,
-        });
-        await locator.click({ timeout: deadline.remaining(), button: opts.button, modifiers: opts.modifiers });
+        await clickStrictTarget(
+          {
+            page,
+            tiers,
+            target: `text ${JSON.stringify(opts.text)}`,
+            call: `clickByText(${JSON.stringify(opts.text)})`,
+            options: opts.exact === true ? '' : ', { exact: true }',
+            index: opts.index,
+            deadline,
+          },
+          { button: opts.button, modifiers: opts.modifiers },
+        );
       },
       cdpUrl: opts.cdpUrl,
       page,
@@ -213,16 +215,18 @@ export async function clickByRoleViaPlaywright(opts: {
   try {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
-        const locator = await findStrictTarget({
-          page,
-          tiers,
-          target: `role ${opts.role}${named ? ` ${JSON.stringify(opts.name)}` : ''}`,
-          call: `clickByRole(${JSON.stringify(opts.role)}${named ? `, ${JSON.stringify(opts.name)}` : ''})`,
-          options: '',
-          index: opts.index,
-          deadline,
-        });
-        await locator.click({ timeout: deadline.remaining(), button: opts.button, modifiers: opts.modifiers });
+        await clickStrictTarget(
+          {
+            page,
+            tiers,
+            target: `role ${opts.role}${named ? ` ${JSON.stringify(opts.name)}` : ''}`,
+            call: `clickByRole(${JSON.stringify(opts.role)}${named ? `, ${JSON.stringify(opts.name)}` : ''})`,
+            options: '',
+            index: opts.index,
+            deadline,
+          },
+          { button: opts.button, modifiers: opts.modifiers },
+        );
       },
       cdpUrl: opts.cdpUrl,
       page,

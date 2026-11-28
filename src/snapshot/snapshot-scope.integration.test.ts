@@ -90,6 +90,44 @@ describe.skipIf(executablePath === undefined)('snapshot scope (real Chromium)', 
     expect(lastLine(viewport.snapshot)).toContain('more content below');
   });
 
+  it.each([1, 32])('honors maxChars=%i when the viewport hint cannot fit', async (maxChars) => {
+    await page.setContent(ROWS);
+    const viewport = await snapshotAi({ cdpUrl: 'test', maxChars, options: { scope: 'viewport' } });
+    expect(viewport.snapshot.length).toBeLessThanOrEqual(maxChars);
+    expect(viewport.refs).toEqual({});
+  });
+
+  it('retires a native ref when a replacement inherits its only marker', async () => {
+    await page.setContent('<button onclick="document.title=this.textContent">Monday</button>');
+    const ref = refOf(await snapshotRole({ cdpUrl: 'test' }), 'Monday');
+    await page.locator('button').evaluate((original) => {
+      const replacement = original.cloneNode(true);
+      replacement.textContent = 'Tuesday';
+      original.replaceWith(replacement);
+    });
+    await expect(clickViaPlaywright({ cdpUrl: 'test', ref, timeoutMs: 1000 })).rejects.toMatchObject({
+      name: 'StaleRefError',
+      reason: 'removed',
+    });
+    expect(await page.title()).toBe('');
+  });
+
+  it('keeps a native-ref click from dispatching to a clone during actionability checks', async () => {
+    await page.setContent('<button onclick="document.title=this.textContent">Monday</button>');
+    const ref = refOf(await snapshotRole({ cdpUrl: 'test' }), 'Monday');
+    await page.addLocatorHandler(
+      page.locator('button'),
+      async () => {
+        await page.locator('button').evaluate((original) => {
+          original.replaceWith(original.cloneNode(true));
+        });
+      },
+      { times: 1, noWaitAfter: true },
+    );
+    await expect(clickViaPlaywright({ cdpUrl: 'test', ref, timeoutMs: 800 })).rejects.toThrow();
+    expect(await page.title()).toBe('');
+  });
+
   it('ref from a full_page snapshot still clicks after a viewport snapshot', async () => {
     await page.setContent(ROWS);
     const full = await snapshotAi({ cdpUrl: 'test' });

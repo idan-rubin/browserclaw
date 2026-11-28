@@ -62,6 +62,22 @@ describe.skipIf(executablePath === undefined)('strict text and role targeting (r
     expect(await page.title()).toBe('');
   });
 
+  it('rejects a formerly unique target if two buttons appear before dispatch', async () => {
+    await page.setContent('<button disabled>Save</button>');
+    await page.addLocatorHandler(
+      page.locator('button:disabled'),
+      async () => {
+        await page.setContent(`<button ${title('one')}>Save</button><button ${title('two')}>Save</button>`);
+      },
+      { times: 1 },
+    );
+    await expect(clickByRoleViaPlaywright({ cdpUrl: 'test', role: 'button', name: 'Save' })).rejects.toMatchObject({
+      name: 'AmbiguousTargetError',
+      count: 2,
+    });
+    expect(await page.title()).toBe('');
+  });
+
   it('index picks the Nth visible match and skips hidden ones', async () => {
     await page.setContent(
       `<button style="display:none">Open</button><button ${title('first')}>Open</button><button ${title('second')}>Open</button>`,

@@ -2,6 +2,7 @@ import type { Frame, Page } from 'playwright-core';
 import { describe, it, expect, vi } from 'vitest';
 
 import { AmbiguousTargetError, StaleRefError } from './errors.js';
+import { nativeRefLocator } from './native-ref-identity.js';
 import { ensurePageState } from './page-utils.js';
 import { allocateRefId, type RefSpec } from './ref-registry.js';
 import {
@@ -16,6 +17,8 @@ import {
   resolveBoundedDelayMs,
   resolveRefLocator,
 } from './ref-resolver.js';
+
+vi.mock('./native-ref-identity.js', () => ({ nativeRefLocator: vi.fn() }));
 
 // ─── Minimal mock helpers ───
 
@@ -330,8 +333,10 @@ describe('resolveRefLocator', () => {
     });
     const counted = fakeFrame({ [`[data-browserclaw-ref="${id}"]`]: 1 }).frame;
     Object.assign(frame, { locator: (selector: string) => counted.locator(selector) });
+    vi.mocked(nativeRefLocator).mockResolvedValue(frame.locator('pinned'));
     const resolved = await resolveRefLocator(page, `@${id}`, { deadline: deadline() });
-    expect((resolved.locator as unknown as FakeLocator).selector).toBe(`[data-browserclaw-ref="${id}"]`);
+    expect((resolved.locator as unknown as FakeLocator).selector).toBe('pinned');
+    expect(nativeRefLocator).toHaveBeenCalledWith(frame, 7, 'data-browserclaw-ref', id, expect.any(Function));
     expect(resolved.info).toEqual({ role: 'checkbox', name: 'Agree' });
   });
 

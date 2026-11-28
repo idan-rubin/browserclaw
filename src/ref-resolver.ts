@@ -3,6 +3,7 @@ import type { Frame, JSHandle, Locator, Page } from 'playwright-core';
 import { waitForTargetPresence } from './actions/target-presence.js';
 import { AmbiguousTargetError, StaleRefError, formatAmbiguousCandidates } from './errors.js';
 import { resolveLocatorHint } from './locator-hint.js';
+import { nativeRefLocator } from './native-ref-identity.js';
 import { ensurePageState, getPageState } from './page-utils.js';
 import { RefRegistry, refIdIssued, type RefEntry } from './ref-registry.js';
 import { describeTargetCandidates } from './target-candidates.js';
@@ -335,5 +336,16 @@ export async function resolveRefLocator(page: Page, ref: string, opts: ResolveRe
     throw staleRef(id, 'removed');
   }
   if (count > 1) throw await ambiguousRef(entry, locator, count, opts);
+  if (entry.backendNodeId !== undefined && (entry.kind === 'native' || entry.kind === 'ax')) {
+    const attribute = entry.kind === 'native' ? BROWSER_REF_MARKER_ATTRIBUTE : AX_REF_MARKER_ATTRIBUTE;
+    const pinned = await raceDeadline(
+      nativeRefLocator(entry.frame, entry.backendNodeId, attribute, id, () => opts.deadline.remaining()),
+      opts.deadline,
+      opts,
+    );
+    if (pinned) return { locator: pinned, info: entry.info };
+    registry.markRemoved(id);
+    throw staleRef(id, 'removed');
+  }
   return { locator, info: entry.info };
 }
