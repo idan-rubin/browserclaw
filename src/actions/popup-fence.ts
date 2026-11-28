@@ -33,7 +33,9 @@ interface PendingDisposition {
   frameId: string | undefined;
   at: number;
   reporters: Set<string>;
-  consumed: boolean;
+  target?: OpenedTarget;
+  ambiguous: boolean;
+  sawDocument: boolean;
 }
 
 interface OpenedTarget {
@@ -75,6 +77,7 @@ export function createPopupFence(link: PopupFenceLink) {
   const openers = new Map<string, PopupOpener>();
   const births = new Map<string, TabFence>();
   const sessionTargets = new Map<string, string>();
+  const frameOwners = new Map<string, string>();
   const hidden = new Map<string, HiddenSession>();
   let pending: PendingDisposition[] = [];
   const opened = new Map<string, OpenedTarget>();
@@ -115,7 +118,7 @@ export function createPopupFence(link: PopupFenceLink) {
     const now = Date.now();
     prune(now);
     if (openers.size > 0 || [...opened.values()].some((target) => target.fence === undefined)) return true;
-    const waiting = pending.filter((entry) => !entry.consumed);
+    const waiting = pending.filter((entry) => entry.target === undefined);
     if (waiting.length === 0) return false;
     const newest = Math.max(...waiting.map((entry) => entry.at));
     netRecheck = setTimeout(
@@ -251,6 +254,10 @@ export function createPopupFence(link: PopupFenceLink) {
     const sessionId = text(reply.sessionId);
     if (sessionId === undefined) throw new Error('Target.attachToTarget: no session');
     const session = hiddenSession(sessionId);
+    if (closing.has(targetId) || opened.get(targetId) !== target) {
+      await session.detach();
+      return;
+    }
     const fence = createTabFence(
       {
         isClosed: session.isClosed,
@@ -266,13 +273,15 @@ export function createPopupFence(link: PopupFenceLink) {
     );
     await fence.ready;
     target.fence = fence;
-    if (!session.isClosed()) births.set(targetId, fence);
+    if (!session.isClosed() && !closing.has(targetId) && opened.get(targetId) === target) births.set(targetId, fence);
   };
 
   // Closing a tab that still waits for its debugger stalls input to its opener.
   const refuse = async (target: OpenedTarget): Promise<void> => {
     const { targetId, sessionId } = target;
+    if (closing.has(targetId)) return;
     closing.add(targetId);
+    births.delete(targetId);
     if (sessionId !== undefined) {
       quarantined.add(sessionId);
       try {
@@ -320,18 +329,6 @@ export function createPopupFence(link: PopupFenceLink) {
     });
   };
 
-  const repoint = (target: OpenedTarget, url: string): void => {
-    const claimed = target.entry;
-    if (!claimed || claimed.url === url) return;
-    const match = pending.find((entry) => !entry.consumed && entry.url === url && entry.opener !== claimed.opener);
-    if (!match) return;
-    claimed.consumed = false;
-    match.consumed = true;
-    target.entry = match;
-    target.opener = match.opener;
-    target.standing = createOpenedTabStanding(match.opener);
-  };
-
   const track = (targetId: string, sessionId: string | undefined): OpenedTarget & { held: Promise<void> } => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -363,8 +360,15 @@ export function createPopupFence(link: PopupFenceLink) {
   };
 
   // A modifier-click tab can commit a document the network never sees (service worker, blob:) before its fence arms.
-  const decideUnplaced = (requestId: string, params: CdpMessage): void => {
-    const guards = [...opened.values()]
+  const decideUnplaced = (requestId: string, params: CdpMessage, frameId: string | undefined): void => {
+    const ownerId = frameId === undefined ? undefined : frameOwners.get(frameId);
+    const owner = ownerId === undefined ? undefined : opened.get(ownerId);
+    const candidates = ownerId === undefined ? [...opened.values()] : owner ? [owner] : [];
+    if (candidates.some((target) => target.entry?.ambiguous === true)) {
+      stopNet(requestId);
+      return;
+    }
+    const guards = candidates
       .filter((target) => target.entry !== undefined && target.fence === undefined && !closing.has(target.targetId))
       .flatMap((target) => (target.standing ? [target.standing] : []));
     if (guards.length === 0) {
@@ -412,7 +416,8 @@ export function createPopupFence(link: PopupFenceLink) {
       target.standing ?? createOpenedTabStanding(opener),
       {
         continue: async () => {
-          if ((await target.arming) === true) await settleNet('Fetch.continueRequest', { requestId });
+          if ((await target.arming) === true && !closing.has(target.targetId))
+            await settleNet('Fetch.continueRequest', { requestId });
           else await settleNet('Fetch.failRequest', { requestId, errorReason: 'Aborted' });
         },
         stop,
@@ -431,13 +436,13 @@ export function createPopupFence(link: PopupFenceLink) {
       if (!target && frameId !== undefined) {
         const known = opened.get(frameId);
         if (known?.fence?.committed() !== true) target = known;
-        if (target && redirected === undefined) repoint(target, stripHash(text(record(params.request)?.url) ?? ''));
+        if (target?.entry) target.entry.sawDocument = true;
       }
       if (!target) {
-        decideUnplaced(requestId, params);
+        decideUnplaced(requestId, params, frameId);
         return;
       }
-      if (!target.opener) {
+      if (!target.opener || target.entry?.ambiguous === true) {
         stopNet(requestId);
         return;
       }
@@ -474,8 +479,13 @@ export function createPopupFence(link: PopupFenceLink) {
       const targetId = text(info?.targetId);
       if (child === undefined || targetId === undefined) return;
       const parent = sessionId !== undefined ? sessionTargets.get(sessionId) : undefined;
-      if (info?.type === 'page') sessionTargets.set(child, targetId);
-      else if (parent !== undefined) sessionTargets.set(child, parent);
+      if (info?.type === 'page') {
+        sessionTargets.set(child, targetId);
+        frameOwners.set(targetId, targetId);
+      } else if (parent !== undefined) {
+        sessionTargets.set(child, parent);
+        if (info?.type === 'iframe') frameOwners.set(targetId, parent);
+      }
       return;
     }
     if (message.method === 'Target.detachedFromTarget') {
@@ -486,10 +496,23 @@ export function createPopupFence(link: PopupFenceLink) {
       }
       return;
     }
-    if (message.method !== 'Page.frameRequestedNavigation' || sessionId === undefined) return;
-    if (params.disposition !== 'newTab' && params.disposition !== 'newWindow') return;
+    if (sessionId === undefined) return;
     const openerId = sessionTargets.get(sessionId);
-    const opener = openerId !== undefined ? openers.get(openerId) : undefined;
+    if (openerId === undefined) return;
+    if (message.method === 'Page.frameAttached' || message.method === 'Page.frameNavigated') {
+      const frameId = text(params.frameId) ?? text(record(params.frame)?.id);
+      if (frameId !== undefined) frameOwners.set(frameId, openerId);
+      return;
+    }
+    if (message.method === 'Page.frameDetached') {
+      const frameId = text(params.frameId);
+      if (frameId !== undefined && params.reason !== 'swap' && frameOwners.get(frameId) === openerId)
+        frameOwners.delete(frameId);
+      return;
+    }
+    if (message.method !== 'Page.frameRequestedNavigation') return;
+    if (params.disposition !== 'newTab' && params.disposition !== 'newWindow') return;
+    const opener = openers.get(openerId);
     const url = text(params.url);
     if (!opener || url === undefined) return;
     const now = Date.now();
@@ -501,8 +524,32 @@ export function createPopupFence(link: PopupFenceLink) {
       (entry) =>
         entry.opener === opener && entry.url === target && entry.frameId === frameId && !entry.reporters.has(sessionId),
     );
-    if (copy) copy.reporters.add(sessionId);
-    else pending.push({ opener, url: target, frameId, at: now, reporters: new Set([sessionId]), consumed: false });
+    if (copy) {
+      copy.reporters.add(sessionId);
+      return;
+    }
+    const entry: PendingDisposition = {
+      opener,
+      url: target,
+      frameId,
+      at: now,
+      reporters: new Set([sessionId]),
+      ambiguous: false,
+      sawDocument: false,
+    };
+    for (const other of pending) {
+      if (
+        (!other.ambiguous && other.opener === opener) ||
+        other.sawDocument ||
+        other.target?.fence?.committed() === true
+      )
+        continue;
+      if (other.target && opened.get(other.target.targetId) !== other.target) continue;
+      if (other.target && closing.has(other.target.targetId)) continue;
+      entry.ambiguous = other.ambiguous = true;
+      if (other.target) void refuse(other.target);
+    }
+    pending.push(entry);
   };
 
   const claim = (params: CdpMessage): Promise<void> | undefined => {
@@ -521,12 +568,15 @@ export function createPopupFence(link: PopupFenceLink) {
     }
     if (info.url !== '') return undefined;
     prune(Date.now());
-    const entry = pending.find((candidate) => !candidate.consumed);
+    const entry = pending.find((candidate) => candidate.target === undefined);
     if (!entry) return undefined;
-    entry.consumed = true;
     const target = track(targetId, sessionId);
     target.entry = entry;
-    if (netRefused) {
+    entry.target = target;
+    if (entry.ambiguous) {
+      console.warn('[browserclaw] closed a tab because multiple pages could have opened it');
+      void refuse(target);
+    } else if (netRefused) {
       console.warn('[browserclaw] closed a tab the page opened because this endpoint cannot fence it');
       void refuse(target);
     } else attribute(target, entry.opener);
@@ -587,6 +637,7 @@ export function createPopupFence(link: PopupFenceLink) {
         closing.delete(targetId);
         opened.get(targetId)?.release();
         opened.delete(targetId);
+        for (const [frameId, owner] of frameOwners) if (owner === targetId) frameOwners.delete(frameId);
         for (const [requestId, target] of chains) if (target.targetId === targetId) chains.delete(requestId);
         void syncNet();
       });
@@ -605,6 +656,7 @@ export function createPopupFence(link: PopupFenceLink) {
       closeWaiters.clear();
       for (const target of opened.values()) target.release();
       pending = [];
+      frameOwners.clear();
       opened.clear();
       chains.clear();
       births.clear();

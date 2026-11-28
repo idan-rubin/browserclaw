@@ -145,6 +145,52 @@ describe('createPopupFence', () => {
     expect(fence.attach(pageAttach('P4'))).toBeInstanceOf(Promise);
   });
 
+  it('closes opener-less tabs when different pending openers cannot be distinguished', async () => {
+    const { fence, registry, sent } = await start();
+    const other = opener();
+    other.standingPolicy = () => ({ standingSsrfPolicy: { allowedHostnames: ['other.example'] } });
+    await registry.register('OTHER', other);
+    announce(fence, 'S-OTHER', 'OTHER');
+    requestNewTab(fence, 'S-OPENER', 'https://first.example/');
+    requestNewTab(fence, 'S-OTHER', 'https://other.example/');
+
+    await fence.attach(pageAttach('P1'));
+    requestNewTab(fence, 'S-OTHER', 'https://other.example/again');
+    await Promise.all([fence.attach(pageAttach('P2')), fence.attach(pageAttach('P3'))]);
+    expect(sent('Target.closeTarget').map((call) => call.params?.targetId)).toEqual(['P1', 'P2', 'P3']);
+    expect(registry.hasBirthFences()).toBe(false);
+
+    await fence.attach(pageAttach('EXPLICIT', { openerId: 'OTHER' }));
+    expect(registry.takeBirthFence('EXPLICIT')?.opener.standingPolicy()).toEqual(other.standingPolicy());
+  });
+
+  it('discards an in-flight birth fence when a second possible opener appears', async () => {
+    let arm!: () => void;
+    const armed = new Promise<void>((resolve) => {
+      arm = resolve;
+    });
+    const { fence, registry, sent } = await start({
+      'Target.attachToTarget': async () => {
+        await armed;
+        return { sessionId: 'BIRTH-P1' };
+      },
+    });
+    await registry.register('OTHER', opener());
+    announce(fence, 'S-OTHER', 'OTHER');
+    requestNewTab(fence, 'S-OPENER', 'https://first.example/');
+    const first = fence.attach(pageAttach('P1'));
+    requestNewTab(fence, 'S-OTHER', 'https://other.example/');
+    const second = fence.attach(pageAttach('P2'));
+
+    arm();
+    await Promise.all([first, second]);
+    expect(sent('Target.closeTarget').map((call) => call.params?.targetId)).toEqual(['P1', 'P2']);
+    await vi.waitFor(() => {
+      expect(sent('Target.detachFromTarget')).toHaveLength(1);
+    });
+    expect(registry.hasBirthFences()).toBe(false);
+  });
+
   it('fences the blank tab that claims the request, whatever its first document turns out to be', async () => {
     const { fence, sent } = await start();
     requestNewTab(fence, 'S-OPENER', 'http://localhost/asked');
@@ -184,6 +230,43 @@ describe('createPopupFence', () => {
     await new Promise((resolve) => setImmediate(resolve));
     paused(fence, 'r3', 'FRAME', SECRET);
     expect(sent('Fetch.continueRequest', 'r3')).toHaveLength(1);
+  });
+
+  it('continues documents in known independent tabs and their frames while a popup is arming', async () => {
+    let arm!: () => void;
+    const armed = new Promise<void>((resolve) => {
+      arm = resolve;
+    });
+    const { fence, sent, tab } = await start({
+      'Target.attachToTarget': async () => {
+        await armed;
+        return { sessionId: 'BIRTH-P1' };
+      },
+    });
+    tab.standingPolicy = () => ({ standingSsrfPolicy: { blockedHostnames: ['news.example'] } });
+    announce(fence, 'S-NEWS', 'NEWS');
+    fence.receive({
+      sessionId: 'S-NEWS',
+      method: 'Page.frameAttached',
+      params: { frameId: 'NEWS-FRAME', parentFrameId: 'NEWS' },
+    });
+    fence.receive({
+      sessionId: 'S-NEWS',
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S-SUBFRAME', targetInfo: { targetId: 'NEWS-OOPIF', type: 'iframe' } },
+    });
+    requestNewTab(fence, 'S-OPENER', 'https://first.example/');
+    const held = fence.attach(pageAttach('P1'));
+    for (const frame of ['NEWS', 'NEWS-FRAME', 'NEWS-OOPIF']) paused(fence, frame, frame, 'https://news.example/');
+
+    arm();
+    await held;
+    expect(sent('Fetch.continueRequest').map((call) => call.params?.requestId)).toEqual([
+      'NEWS',
+      'NEWS-FRAME',
+      'NEWS-OOPIF',
+    ]);
+    expect(sent('Fetch.failRequest')).toEqual([]);
   });
 
   it('keeps the browser-wide watcher on until the tab its last fenced page asked for is fenced', async () => {
