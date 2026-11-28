@@ -37,7 +37,7 @@
     "prepublishOnly": "npm run build && npx tsx scripts/check-exports.ts",
     "test": "vitest run",
     "sync:agent-skills": "node scripts/sync-agent-skills.mjs",
-    "version": "node scripts/sync-agent-skills.mjs",
+    "version": "node scripts/sync-agent-skills.mjs --stage",
     "prepare": "node scripts/install-git-hooks.mjs"
   },
   "keywords": [

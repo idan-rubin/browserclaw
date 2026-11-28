@@ -1,5 +1,15 @@
 // Adapted from ego lite (MIT): package/ego-browser/src/skill-package.test.mjs
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -101,6 +111,44 @@ describe('agent skill copies and plugin manifests', () => {
       expect(lstatSync(path.join(root, file)).isSymbolicLink(), file).toBe(false);
       expect(lstatSync(path.dirname(path.join(root, file))).isSymbolicLink(), file).toBe(false);
     }
+  });
+
+  it('tags the synchronized manifests with the release', () => {
+    const repo = mkdtempSync(path.join(dir, 'release-'));
+    for (const file of [
+      'package.json',
+      'scripts/sync-agent-skills.mjs',
+      CANONICAL,
+      ...COPIES,
+      ...PLUGIN_MANIFESTS,
+      ...MARKETPLACES,
+    ]) {
+      mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      copyFileSync(path.join(root, file), path.join(repo, file));
+    }
+    const run = (cmd: string, args: string[]) =>
+      execFileSync(cmd, args, {
+        cwd: repo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.org',
+          GIT_COMMITTER_EMAIL: 'test@example.org',
+        },
+      }).trim();
+    run('git', ['init', '--quiet']);
+    run('git', ['add', '.']);
+    run('git', ['commit', '-qm', 'fixture']);
+    const version = '99.0.0-test.1';
+    run('npm', ['version', version, '--git-tag-version=true', '--ignore-scripts=false']);
+    for (const file of [...PLUGIN_MANIFESTS, MARKETPLACES[0], MARKETPLACES[2]]) {
+      expect(run('git', ['show', `v${version}:${file}`])).toContain(`"version": "${version}"`);
+    }
+    expect(run('git', ['status', '--porcelain'])).toBe('');
   });
 
   it('all plugin and marketplace manifests parse and use the name browserclaw', () => {

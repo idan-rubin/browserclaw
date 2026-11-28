@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Adapted from ego lite (MIT): plugins/scripts/sync-skills.mjs
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -28,4 +29,12 @@ for (const [file, owner] of versioned) {
     throw new Error(`${file} must have exactly one "version" field, at the expected path`);
   writeFileSync(path, text.replace(/"version": "[^"]*"/, `"version": "${version}"`));
   console.log(`Set ${file} version to ${version}`);
+}
+
+if (
+  process.argv.includes('--stage') &&
+  !['', 'false'].includes(process.env.npm_config_git_tag_version ?? 'true') &&
+  existsSync(join(root, '.git'))
+) {
+  execFileSync('git', ['add', '--', ...copies, ...versioned.map(([file]) => file)], { cwd: root, stdio: 'inherit' });
 }
