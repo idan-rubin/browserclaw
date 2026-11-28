@@ -94,8 +94,11 @@ export function generateApiReference(root: string): ApiReference {
         const kind = variant.getProperty('kind');
         const kindType = kind === undefined ? undefined : checker.getTypeOfSymbol(kind);
         const props = objectProperties(variant);
-        if (kindType?.isStringLiteral() !== true || props === undefined) return [];
-        return [{ kind: kindType.value, properties: describeProperties(props, false, new Map()) }];
+        if (kindType === undefined || props === undefined) return [];
+        const kinds = kindType.isUnion() ? kindType.types : [kindType];
+        return kinds.flatMap((k) =>
+          k.isStringLiteral() ? [{ kind: k.value, properties: describeProperties(props, false, new Map()) }] : [],
+        );
       });
       return variants.length === 0 ? undefined : { ...base, variants };
     }

@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 
-import type { Page } from 'playwright-core';
+import type { Locator, Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as connection from '../connection.js';
@@ -40,10 +40,9 @@ describe('evaluate navigation guard lifetime', () => {
       context: () => ({ newCDPSession: fence.newCDPSession }),
     }) as unknown as Page;
     vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page);
-    vi.spyOn(connection, 'refLocator').mockReturnValue({ evaluate } as unknown as ReturnType<
-      typeof connection.refLocator
-    >);
-    vi.spyOn(connection, 'tryTerminateExecutionForPage').mockResolvedValue(undefined);
+    vi.spyOn(connection, 'resolveRefLocator').mockResolvedValue({
+      locator: { evaluate } as unknown as Locator,
+    });
     const controller = new AbortController();
     const reason = new Error('cancel before dispatch');
     const result = evaluateViaPlaywright({
@@ -95,12 +94,12 @@ describe('evaluate navigation guard lifetime', () => {
       context: () => ({ newCDPSession: fence.newCDPSession }),
     }) as unknown as Page;
     vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page);
-    vi.spyOn(connection, 'refLocator').mockReturnValue({ evaluate } as unknown as ReturnType<
-      typeof connection.refLocator
-    >);
-    const terminate = vi
-      .spyOn(connection, 'tryTerminateExecutionForPage')
-      .mockRejectedValue(new Error('CDP unavailable'));
+    vi.spyOn(connection, 'resolveRefLocator').mockResolvedValue({
+      locator: { evaluate } as unknown as Locator,
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const openRenderer = fence.hold(['Runtime.evaluate']);
+    fence.failNext('Runtime.terminateExecution', new Error('CDP unavailable'));
     const controller = new AbortController();
     const reason = new Error('cancel evaluation');
     const result = evaluateViaPlaywright({
@@ -116,7 +115,12 @@ describe('evaluate navigation guard lifetime', () => {
       await started;
       controller.abort(reason);
       await rejected;
-      expect(terminate).toHaveBeenCalledWith(expect.objectContaining({ page, targetId: 'owned' }));
+      await vi.waitFor(() => {
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining('could not stop the running script: CDP unavailable'),
+        );
+      });
+      openRenderer();
       // The former inner race removed the guard after its 250ms grace.
       await new Promise((resolve) => setTimeout(resolve, 350));
       expect(fence.releases()).toBe(0);
@@ -130,5 +134,36 @@ describe('evaluate navigation guard lifetime', () => {
     } finally {
       settle();
     }
+  });
+
+  it('stops waiting for an element before the evaluate budget ends, so the script never runs late', async () => {
+    const waits: (number | undefined)[] = [];
+    const evaluate = vi.fn(async (_fn: unknown, _args: unknown, options?: { timeout?: number }) => {
+      waits.push(options?.timeout);
+      await new Promise((resolve) => setTimeout(resolve, options?.timeout ?? 5000));
+      throw Object.assign(new Error('Timeout exceeded.'), { name: 'TimeoutError' });
+    });
+    const frame = {};
+    const fence = createFakeNavigationFence({ url: () => 'about:blank' });
+    const page = Object.assign(new EventEmitter(), {
+      url: () => 'about:blank',
+      mainFrame: () => frame,
+      isClosed: () => false,
+      context: () => ({ newCDPSession: fence.newCDPSession }),
+    }) as unknown as Page;
+    vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page);
+    vi.spyOn(connection, 'resolveRefLocator').mockResolvedValue({
+      locator: { evaluate } as unknown as Locator,
+    });
+    await expect(
+      evaluateViaPlaywright({ cdpUrl: 'http://localhost:9222', fn: '() => 1', ref: 'e1', timeoutMs: 1000 }),
+    ).rejects.toMatchObject({
+      name: 'EvaluateTimeoutError',
+      executionStopped: false,
+      mayHaveLateEffects: false,
+    });
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(0);
+    expect(waits[0]).toBeLessThan(1000);
   });
 });

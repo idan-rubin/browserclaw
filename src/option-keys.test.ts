@@ -240,10 +240,7 @@ describe('option registry', () => {
           return;
         }
         const variants = elements?.variants ?? [];
-        expect(
-          variants.map((v) => v.kind),
-          api,
-        ).toEqual(Object.keys(BATCH_ACTION_KEYS));
+        expect(variants.map((v) => v.kind).sort(), api).toEqual(Object.keys(BATCH_ACTION_KEYS).sort());
         for (const variant of variants) {
           const markers = BATCH_ACTION_KEYS[variant.kind as keyof typeof BATCH_ACTION_KEYS];
           expect(propNames(variant.properties), variant.kind).toEqual(names(markers));

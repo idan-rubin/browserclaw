@@ -1,6 +1,12 @@
 import { describe, it, expect } from 'vitest';
 
-import { BrowserTabNotFoundError, StaleRefError, SnapshotHydrationError, NavigationRaceError } from './errors.js';
+import {
+  AmbiguousTargetError,
+  BrowserTabNotFoundError,
+  StaleRefError,
+  SnapshotHydrationError,
+  NavigationRaceError,
+} from './errors.js';
 
 describe('structured errors', () => {
   it('BrowserTabNotFoundError carries a default message and name', () => {
@@ -15,8 +21,32 @@ describe('structured errors', () => {
     expect(err).toBeInstanceOf(Error);
     expect(err.name).toBe('StaleRefError');
     expect(err.ref).toBe('e7');
-    expect(err.message).toContain('Unknown ref "e7"');
-    expect(err.message).toContain('re-rendered');
+    expect(err.message).toBe('Unknown ref e7. Take a new snapshot and use a ref from it.');
+  });
+
+  it('StaleRefError defaults reason to unknown', () => {
+    expect(new StaleRefError('e7').reason).toBe('unknown');
+    const removed = new StaleRefError('e7', undefined, 'removed');
+    expect(removed.reason).toBe('removed');
+    expect(removed.message).toBe('Stale ref e7: the element is no longer on the page. Take a new snapshot.');
+  });
+
+  it('AmbiguousTargetError exposes target, count, candidates', () => {
+    const candidates = [
+      { index: 0, tag: 'button', role: 'button', name: 'Save', disabled: false },
+      { index: 1, tag: 'span', name: 'Save draft', disabled: true },
+    ];
+    const err = new AmbiguousTargetError({ target: 'text "Save"', count: 3, candidates });
+    expect(err.name).toBe('AmbiguousTargetError');
+    expect(err.target).toBe('text "Save"');
+    expect(err.count).toBe(3);
+    expect(err.candidates).toBe(candidates);
+    expect(err.message).toContain('[0] button "Save"; [1] span "Save draft" (disabled); and 1 more.');
+  });
+
+  it('NavigationRaceError keeps cause', () => {
+    const cause = new Error('Execution context was destroyed');
+    expect(new NavigationRaceError({ fromUrl: 'a', toUrl: 'b', cause }).cause).toBe(cause);
   });
 
   it('StaleRefError accepts a custom message', () => {

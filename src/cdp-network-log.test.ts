@@ -3,7 +3,16 @@ import { EventEmitter } from 'node:events';
 import type { Page } from 'playwright-core';
 import { describe, expect, it } from 'vitest';
 
-import { clearNetworkRequests, createCdpNetworkLog } from './cdp-network-log.js';
+import {
+  clearNetworkRequests,
+  createCdpNetworkLog,
+  discardUnpairedPopupsSince,
+  hasUnpairedPopupSince,
+  networkActivityForState,
+  pendingRequestsForState,
+  popupMarkForState,
+  popupsForState,
+} from './cdp-network-log.js';
 import { ensurePageState } from './page-utils.js';
 
 function fixture() {
@@ -71,5 +80,166 @@ describe('network metadata from the existing CDP transport', () => {
     event('Network.responseReceived', 'main', 'c', { response: { status: 201 } });
     expect(evicted.status).toBeUndefined();
     expect(state.nextRequestId).toBe(553);
+  });
+});
+
+describe('in-flight requests and popups for actions', () => {
+  const inflight = (state: ReturnType<typeof fixture>['state']) => networkActivityForState(state)?.inflight;
+  const send = (
+    log: ReturnType<typeof fixture>['log'],
+    sessionId: string,
+    requestId: string,
+    detail: { frameId?: string; loaderId?: string },
+  ) => {
+    log.receive({
+      method: 'Network.requestWillBeSent',
+      sessionId,
+      params: {
+        requestId,
+        request: { method: 'GET', url: `https://x.test/${requestId}?token=1` },
+        type: 'Fetch',
+        ...detail,
+      },
+    });
+  };
+
+  it('drops requests of a replaced document and its frames, which Chrome never completes', () => {
+    const { log, state, attach } = fixture();
+    log.bind('tab', state);
+    log.receive({
+      method: 'Page.frameAttached',
+      sessionId: 'main',
+      params: { frameId: 'child', parentFrameId: 'top' },
+    });
+    send(log, 'main', 'old-top', { frameId: 'top', loaderId: 'L1' });
+    send(log, 'main', 'old-child', { frameId: 'child', loaderId: 'C1' });
+    attach('worker', 'worker', 'w1', 'main');
+    send(log, 'worker', 'worker-request', {});
+    expect(inflight(state)).toBe(3);
+    expect(pendingRequestsForState(state).map((request) => request.url)).toContain('https://x.test/old-top?token=1');
+    send(log, 'main', 'new-top', { frameId: 'top', loaderId: 'L2' });
+    log.receive({
+      method: 'Page.frameNavigated',
+      sessionId: 'main',
+      params: { frame: { id: 'top', loaderId: 'L2', url: 'https://x.test/' } },
+    });
+    expect(pendingRequestsForState(state).map((request) => request.url)).toEqual([
+      'https://x.test/worker-request?token=1',
+      'https://x.test/new-top?token=1',
+    ]);
+    log.receive({ method: 'Target.detachedFromTarget', params: { sessionId: 'worker' } });
+    expect(inflight(state)).toBe(1);
+  });
+
+  it('drops a detached frame and its descendants, and keeps clearNetworkRequests from faking idleness', () => {
+    const { log, state } = fixture();
+    log.bind('tab', state);
+    log.receive({ method: 'Page.frameAttached', sessionId: 'main', params: { frameId: 'a', parentFrameId: 'top' } });
+    log.receive({ method: 'Page.frameAttached', sessionId: 'main', params: { frameId: 'b', parentFrameId: 'a' } });
+    send(log, 'main', 'in-b', { frameId: 'b' });
+    send(log, 'main', 'in-top', { frameId: 'top' });
+    clearNetworkRequests(state);
+    expect(inflight(state)).toBe(2);
+    log.receive({ method: 'Page.frameDetached', sessionId: 'main', params: { frameId: 'a' } });
+    expect(pendingRequestsForState(state).map((request) => request.url)).toEqual(['https://x.test/in-top?token=1']);
+    log.receive({ method: 'Network.loadingFinished', sessionId: 'main', params: { requestId: 'in-top' } });
+    expect(inflight(state)).toBe(0);
+    expect(Date.now() - (networkActivityForState(state)?.lastActivityAt ?? 0)).toBeLessThan(50);
+  });
+
+  it('pairs popups with the window.open, the opener frame or the link disposition that opened them', () => {
+    const { log, state, attach } = fixture();
+    log.bind('tab', state);
+    const mark = popupMarkForState(state);
+    log.receive({ method: 'Page.windowOpen', sessionId: 'main', params: { url: 'https://x.test/opened' } });
+    expect(hasUnpairedPopupSince(state, mark)).toBe(true);
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'p1', targetInfo: { type: 'page', targetId: 'popup-1', openerId: 'tab', url: '' } },
+    });
+    expect(hasUnpairedPopupSince(state, mark)).toBe(false);
+    attach('frame', 'iframe', 'oopif', 'main');
+    log.receive({ method: 'Page.windowOpen', sessionId: 'frame', params: { url: 'https://x.test/from-frame' } });
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'p2', targetInfo: { type: 'page', targetId: 'popup-2', openerId: 'oopif' } },
+    });
+    log.receive({
+      method: 'Page.frameRequestedNavigation',
+      sessionId: 'main',
+      params: { frameId: 'top', url: 'https://x.test/middle-click', disposition: 'newTab' },
+    });
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: {
+        waitingForDebugger: true,
+        sessionId: 'external',
+        targetInfo: { type: 'page', targetId: 'other-client', url: 'about:blank' },
+      },
+    });
+    expect(hasUnpairedPopupSince(state, mark)).toBe(true);
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: { waitingForDebugger: true, sessionId: 'p3', targetInfo: { type: 'page', targetId: 'popup-3', url: '' } },
+    });
+    log.receive({
+      method: 'Page.frameNavigated',
+      sessionId: 'p3',
+      params: { frame: { id: 'popup-3', url: 'https://x.test/middle-click' } },
+    });
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'p1-again', targetInfo: { type: 'page', targetId: 'popup-1', openerId: 'tab' } },
+    });
+    expect(popupsForState(state, mark)).toEqual([
+      { targetId: 'popup-1', url: 'https://x.test/opened' },
+      { targetId: 'popup-2', url: 'https://x.test/from-frame' },
+      { targetId: 'popup-3', url: 'https://x.test/middle-click' },
+    ]);
+    log.receive({ method: 'Target.detachedFromTarget', params: { sessionId: 'p2' } });
+    expect(popupsForState(state, mark).map((popup) => popup.targetId)).toEqual(['popup-1', 'popup-3']);
+    expect(popupsForState(state, popupMarkForState(state))).toEqual([]);
+  });
+
+  it('does not pair a later popup with a window.open that never attached', () => {
+    const { log, state } = fixture();
+    log.bind('tab', state);
+    const blocked = popupMarkForState(state);
+    log.receive({ method: 'Page.windowOpen', sessionId: 'main', params: { url: 'https://x.test/blocked' } });
+    discardUnpairedPopupsSince(state, blocked);
+    expect(hasUnpairedPopupSince(state, blocked)).toBe(false);
+    const mark = popupMarkForState(state);
+    log.receive({ method: 'Page.windowOpen', sessionId: 'main', params: { url: 'https://x.test/b' } });
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'p1', targetInfo: { type: 'page', targetId: 'popup-1', openerId: 'tab' } },
+    });
+    expect(popupsForState(state, mark)).toEqual([{ targetId: 'popup-1', url: 'https://x.test/b' }]);
+  });
+
+  it('pairs a popup with the window.open whose URL it reports', () => {
+    const { log, state } = fixture();
+    log.bind('tab', state);
+    const mark = popupMarkForState(state);
+    log.receive({ method: 'Page.windowOpen', sessionId: 'main', params: { url: 'https://x.test/a' } });
+    log.receive({ method: 'Page.windowOpen', sessionId: 'main', params: { url: 'https://x.test/b' } });
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'p1',
+        targetInfo: { type: 'page', targetId: 'popup-b', openerId: 'tab', url: 'https://x.test/b' },
+      },
+    });
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: {
+        sessionId: 'p2',
+        targetInfo: { type: 'page', targetId: 'popup-a', openerId: 'tab', url: 'about:blank' },
+      },
+    });
+    expect(popupsForState(state, mark)).toEqual([
+      { targetId: 'popup-b', url: 'https://x.test/b' },
+      { targetId: 'popup-a', url: 'https://x.test/a' },
+    ]);
   });
 });

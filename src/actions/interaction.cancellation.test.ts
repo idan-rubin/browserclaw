@@ -2,15 +2,15 @@ import type { Locator, Page } from 'playwright-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as ConnectionModule from '../connection.js';
-import { ensurePageState } from '../page-utils.js';
 
-import { clickViaPlaywright, fillFormViaPlaywright, typeViaPlaywright } from './interaction.js';
+import { clickViaPlaywright, fillFormViaPlaywright, pressAndHoldViaCdp, typeViaPlaywright } from './interaction.js';
 import type * as NavigationModule from './navigation.js';
 
 const mocks = vi.hoisted(() => ({
   getPage: vi.fn(),
   disconnect: vi.fn(),
   locator: vi.fn(),
+  send: vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(),
 }));
 
 vi.mock('../connection.js', async (importOriginal) => {
@@ -18,7 +18,9 @@ vi.mock('../connection.js', async (importOriginal) => {
   return {
     ...actual,
     getRestoredPageForTarget: mocks.getPage,
-    refLocator: mocks.locator,
+    getPageForTargetId: mocks.getPage,
+    withPageScopedCdpClient: ({ fn }: Parameters<typeof actual.withPageScopedCdpClient>[0]) => fn(mocks.send),
+    resolveRefLocator: mocks.locator,
     forceDisconnectPlaywrightConnection: mocks.disconnect,
   };
 });
@@ -37,13 +39,22 @@ describe('native action cancellation', () => {
     vi.clearAllMocks();
   });
 
-  function setLocator(locator: Partial<Locator>) {
-    mocks.locator.mockReturnValue(locator);
+  function setLocator(locator: Partial<Locator>, info?: { role: string; name?: string }) {
+    mocks.locator.mockResolvedValue({ locator, ...(info ? { info } : {}) });
     mocks.getPage.mockResolvedValue({
       url: () => 'about:blank',
       locator: () => locator,
     } as unknown as Page);
   }
+
+  it('propagates a failed mouse release after a successful press', async () => {
+    mocks.getPage.mockResolvedValue({ url: () => 'about:blank', on: vi.fn(), isClosed: () => false });
+    const failure = new Error('release failed');
+    mocks.send.mockImplementation((_method, params) =>
+      params?.type === 'mouseReleased' ? Promise.reject(failure) : Promise.resolve(),
+    );
+    await expect(pressAndHoldViaCdp({ cdpUrl, x: 5, y: 6 })).rejects.toBe(failure);
+  });
 
   it('cancels the actual click signal without disconnecting the browser', async () => {
     const controller = new AbortController();
@@ -94,9 +105,8 @@ describe('native action cancellation', () => {
     });
     if (stage === 'after click') evaluate.mockResolvedValueOnce('false');
     const click = vi.fn<Locator['click']>().mockResolvedValue(undefined);
-    setLocator({ evaluate: evaluate as Locator['evaluate'], click });
+    setLocator({ evaluate: evaluate as Locator['evaluate'], click }, { role: 'checkbox', name: 'Check' });
     const page = { url: () => 'about:blank', on: vi.fn() } as unknown as Page;
-    ensurePageState(page).roleRefs = { e1: { role: 'checkbox', name: 'Check' } };
     mocks.getPage.mockResolvedValue(page);
     const controller = new AbortController();
     const reason = new Error('cancel checked read');

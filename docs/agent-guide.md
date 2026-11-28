@@ -45,7 +45,11 @@ try {
 const { snapshot, refs } = await page.snapshot({ interactive: true, compact: true });
 ```
 
-Use `{ interactive: true, compact: true }` when choosing an action: it lists only actionable elements. For reading page content, use a fuller snapshot or `page.text()`.
+Use `{ interactive: true, compact: true }` when choosing an action: it lists only actionable elements, including ones that only have a pointer cursor (custom dropdowns, sortable headers). For reading page content, use a fuller snapshot or `page.text()`.
+
+On long pages, act from `snapshot({ scope: 'viewport', interactive: true, compact: true })`: it lists what is on screen, and its last line tells you if there is more above or below. Read or extract with the default full page. Use `snapshot({ root: 'eN' })` to look inside one container or iframe.
+
+If you will reuse a target later (a script, a saved skill, a retry after reload), add `locators: true` and keep the `loc=…` value: it survives reloads. For one-off actions, refs are shorter.
 
 `snapshot` is a text tree:
 
@@ -68,12 +72,8 @@ An unnamed line with only `[id=…]`, `[type=…]` or `[data-*=…]` hints, such
 
 ```typescript
 await page.waitFor({ loadState: 'networkidle', timeoutMs: 15000 });
-// or poll until content appears:
-for (let i = 0; i < 5; i++) {
-  const { snapshot } = await page.snapshot({ interactive: true, compact: true });
-  if (snapshot.split('\n').filter((l) => l.trim()).length > 10) break;
-  await page.waitFor({ timeMs: 1500 });
-}
+// pages that keep polling never go idle: wait for the content instead
+await page.waitFor({ selector: 'main' });
 ```
 
 ## Core actions
@@ -103,7 +103,7 @@ await page.insertText('pasted text'); // inserts into the focused element withou
 
 **Password, one-time-code and card fields show `[redacted]` once they hold a value.** A password input has role `textbox`. That confirms the field is filled; the snapshot never prints the secret, so do not retype it to "fix" the masked value. A `<select>` of that kind masks every option. In text snapshots, `[selected]` marks a chosen option.
 
-`type()` uses Playwright `fill()` by default, as does the text-field branch of `page.fill([...])`, whose fields are `{ ref, type?, value? }`. Playwright `fill()` dispatches input events. Use `{ slowly: true }` when a site needs individual key events, such as key-driven autocomplete.
+Use `{ slowly: true }` when a site needs individual key events, such as key-driven autocomplete. Fields of `page.fill([...])` are `{ ref, type?, value? }`.
 
 ### Select (dropdowns)
 
@@ -124,7 +124,10 @@ await page.press('Escape');
 ```typescript
 await page.scrollIntoView('e15'); // preferred — scroll an element into view
 await page.evaluate('window.scrollBy(0, 500)'); // page-level scroll
+await page.mouseWheel(0, 600, { x: 400, y: 300 }); // real wheel: scrolls the panel, map or page under that point
 ```
+
+For sliders, canvases and custom drags, `mouseMove`, `mouseDown` and `mouseUp` give you the separate steps; `keyDown('Shift')` / `keyUp('Shift')` hold a modifier across them.
 
 ### Screenshot
 
@@ -137,7 +140,7 @@ const buf = await page.screenshot(); // Buffer
 ### Drag / Hover
 
 ```typescript
-await page.drag('e3', 'e8'); // drag e3 onto e8 (use iframe refs for elements inside iframes)
+await page.drag('e3', 'e8'); // drag e3 onto e8
 await page.hover('e2'); // trigger hover menus / tooltips
 ```
 
@@ -146,10 +149,30 @@ await page.hover('e2'); // trigger hover menus / tooltips
 ```typescript
 await page.clickByText('Submit'); // visible text
 await page.clickByText('Save', { exact: true });
-await page.clickByRole('button', 'Create', { index: 1 }); // second match
+await page.clickByRole('button', 'Create', { index: 1 }); // second visible match (0-based)
 await page.clickBySelector('#submit-btn');
 await page.mouseClick(400, 300); // coordinates
 ```
+
+`clickByText` and `clickByRole` search the main frame. An exact match wins; when several visible elements still match, they throw `AmbiguousTargetError` with numbered `candidates` (`[0] button "Remove"`, …). Retry with `{ index: N }`, or snapshot and click the ref. For an element inside an iframe, snapshot and use its ref.
+
+A selector, text or role that matches nothing fails within about a second with `TargetNotFoundError` once the page has gone quiet; it does not wait out the timeout. Re-snapshot and use what is there, or `waitFor` the element first if a timer or slow response adds it.
+
+### What an action reports
+
+Input actions (`click`, `type`, `press`, `select`, `mouseClick`, …) resolve to a receipt of what the browser showed while they ran. It is empty (`{}`) when nothing happened:
+
+```typescript
+const { popups, dialogs, fileChoosers } = await page.click('e5');
+if (popups?.[0]) {
+  const tab = browser.page(popups[0].targetId); // the tab the click opened
+  await tab.waitFor({ loadState: 'domcontentloaded' });
+}
+// dialogs: [{ type: 'confirm', message: 'Delete?', handled: 'dismissed', by: 'default' }]
+// fileChoosers: [{ multiple: false }] — nothing was uploaded; use page.upload(ref, paths) instead
+```
+
+A receipt reports what the browser did, not whether the site accepted it: re-snapshot to confirm. In `batch`, each step's result carries `receipt` only when it is non-empty, and `evaluate` steps carry `result`.
 
 ### `evaluate` — use it for _reading_, not _acting_
 
@@ -158,24 +181,17 @@ const title = await page.evaluate('document.title');
 const count = await page.evaluate('document.querySelectorAll(".item").length');
 ```
 
-Use `evaluate` to read DOM state (detection, extraction, queries) that native APIs don't expose. **Use native actions to click or type** — scripted DOM mutations can bypass keyboard, pointer, and input behavior the site expects. For actions, always use `page.click()`, `page.type()`, `page.press()`.
+`timeoutMs` (default 20000) is a hard limit: a script still running then, even a synchronous loop, is stopped and the call rejects with `EvaluateTimeoutError`.
+
+Use `evaluate` to read DOM state (detection, extraction, queries) that native APIs don't expose. **Use native actions to click or type** — scripted DOM mutations can bypass keyboard, pointer, and input behavior the site expects.
 
 ## Iframes
 
-Elements inside iframes get frame-prefixed refs like `f1e23` (frame 1, element 23). The same element may also have a main-page ref, and both appear on the same snapshot line:
-
-```
-- button "Submit Payment" [ref=e63] [ref=f1e82]
-```
-
-**For actions inside iframes — especially drag — use the iframe ref (`f1e82`), not the main-page ref (`e63`).** Using the main-page ref will timeout.
-
-**The frame number can change between page loads** (`f1` one time, `f2` the next). Match with regex `/f\d+e\d+/`, don't hardcode `f1`.
+Refs inside iframes are ordinary `eN` refs; use them like any other, drag included. They keep working when another frame on the page navigates.
 
 For JS that reads across frames:
 
 ```typescript
-// Runs the function in every frame; each result includes frameUrl and frameName.
 const results = await page.evaluateInAllFrames(
   `() => {
   const el = document.querySelector('input[name="cardnumber"]');
@@ -184,7 +200,6 @@ const results = await page.evaluateInAllFrames(
   { timeoutMs: 5000 },
 );
 // results: [{ frameUrl: '...', frameName: '...', result: 'cardnumber' }, ...]
-// Default: one 20-second evaluation budget across all frames; expiry rejects the call.
 ```
 
 Blocked frames and ordinary per-frame evaluation failures are skipped; only successful evaluations appear in the result. The configured SSRF policy also applies to cross-origin frames.
@@ -216,8 +231,6 @@ await page.waitFor({ loadState: 'networkidle' });
 const { snapshot } = await page.snapshot({ interactive: true, compact: true });
 ```
 
-(If the form needs individual key events, use `type(ref, value, { slowly: true })` for that field.)
-
 ### Handle a native dialog
 
 ```typescript
@@ -232,12 +245,14 @@ Use `page.onDialog(handler)` for a persistent handler that handles every dialog 
 ```typescript
 await page.waitFor({ text: 'Order confirmed' });
 await page.waitFor({ selector: '.results-list' });
+await page.waitFor({ selector: '.spinner', state: 'hidden' }); // or 'attached' / 'detached'
 await page.waitFor({ url: '**/checkout/success' }); // a string must match the whole URL
+await page.waitFor({ url: /checkout\/success/ });
 await page.waitFor({ loadState: 'networkidle' });
 await page.waitFor({ timeMs: 2000 }); // last resort
 ```
 
-`waitFor({ timeMs })` caps at 30 seconds. For longer waits, loop.
+`waitFor({ timeMs })` caps at 30 seconds. For longer waits, loop. A timed-out `loadState` wait rejects with `LoadStateTimeoutError`, which names the requests still in flight.
 
 ### Multi-tab
 
@@ -248,7 +263,7 @@ await browser.focus(page.id); // switch back
 await browser.close(page2.id); // close a single tab
 ```
 
-For a tab a click opens, `await browser.waitForTab({ urlContains: 'checkout' })` returns its page.
+A tab a click opened is in that click's receipt (`popups`, see [What an action reports](#what-an-action-reports)). For one a page timer opens later, `await browser.waitForTab({ urlContains: 'checkout' })` returns its page.
 
 ### Extract data from a listing
 
@@ -267,25 +282,22 @@ Stage local files inside `DEFAULT_UPLOAD_DIR` from `browserclaw` before uploadin
 
 ## Launch options
 
-```typescript
-const browser = await BrowserClaw.launch({
-  url: 'https://example.com',
-  headless: false, // default is false — pass true to run without a visible window
-  ignoreHTTPSErrors: true, // local dev servers with self-signed certs
-  chromeArgs: ['--start-maximized'], // extra Chrome flags
-  isolated: true, // fresh profile per run; or userDataDir: '/path/to/profile'
-  cdpPort: 9333, // omit to use the first free port of 9222-9226, 9229
-});
-```
+`npx browserclaw help BrowserClaw.launch` lists every option. The window is visible by default; pass `headless: true` to hide it. Without `isolated: true` or `userDataDir`, every launch reuses one persistent `browserclaw` profile.
 
-Without `isolated` or `userDataDir`, every launch reuses one persistent `browserclaw` profile. A `cdpPort` that is already in use makes `launch` throw `Port 9333 is already in use`; it never picks another port. `npx browserclaw help BrowserClaw.launch` lists every option.
-
-To attach to an already-running Chrome: `await BrowserClaw.connect('http://localhost:9222')`. Always call `stop()` when finished. A connected handle releases its lease; the shared Playwright adapter closes after the last handle stops, leaving externally launched Chrome running. A launching handle owns Chrome and terminates its process on stop, even if connected handles remain.
+To attach to an already-running Chrome: `await BrowserClaw.connect('http://localhost:9222')`. Always call `stop()` when finished: it closes a Chrome you launched, even if connected handles remain, and leaves one you only connected to running.
 Navigation to private or loopback addresses is blocked by default. When the user asks for local access, allow only that host: `launch({ ssrfPolicy: { allowedHostnames: ['localhost'] } })` (list the exact host you navigate to, for example `127.0.0.1`). Use `dangerouslyAllowPrivateNetwork: true` only when the user asks for the whole private network. `hostnameAllowlist` is a filter and grants no private-network access.
 
 ## Recovery
 
-**Click didn't work / ref not found** — re-snapshot (ref is stale), try a different ref, `scrollIntoView(ref)` then click, or fall back to `clickByText(...)` / `clickByRole(...)`.
+**`StaleRefError`** — the element is gone or the page navigated (`err.reason` says which: `removed`, `document-replaced`, `frame-detached`, `expired`). Re-snapshot and use a new ref. A ref for a zero-size or `pointer-events: none` control lasts only until the next snapshot.
+
+**Click didn't work** — try a different ref, `scrollIntoView(ref)` then click, or fall back to `clickByText(...)` / `clickByRole(...)`.
+
+**Snapshot threw `NavigationRaceError`** — the page kept navigating after one automatic retry. `waitFor({ loadState: 'domcontentloaded' })`, then snapshot again.
+
+**"is not interactable (covered)"** — the error names the covering element (for example `<div id="consent" role="dialog">`). Close or answer it, then retry.
+
+**`FieldValueRejectedError`** — the field did not keep the text (it stayed empty, kept its old value, appended, or hit `maxlength`). Try `type(ref, text, { slowly: true })`, click the field first, or shorten the text.
 
 **Repeated action isn't making progress** — you may be stuck in a loop. Check `page.url()` / `page.title()`, try a different element or navigate away and back.
 
@@ -298,7 +310,7 @@ For anti-bot challenges (press-and-hold, Cloudflare checkbox), cookie banners an
 ## Key rules
 
 1. **Never guess the API.** Run `npx browserclaw help <method>`; an unknown option throws `UnknownOptionError` with the expected call.
-2. **Refs are ephemeral.** After navigation or a DOM-changing action, re-snapshot.
+2. **Refs are stable while the element exists.** They expire when it is removed or renamed, or the page navigates; actions then fail at once with `StaleRefError`: re-snapshot.
 3. **Use compact interactive snapshots for action selection; use fuller snapshots or `page.text()` for content.**
 4. **Ground extracted values in page data you actually read.** Do not invent values.
 5. **After typing, check for autocomplete before pressing Enter.**

@@ -6,7 +6,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type * as Connection from '../connection.js';
-import { storeRoleRefsForTarget } from '../ref-resolver.js';
+import { publishRoleRef } from '../ref-registry.test-support.js';
 import { DEFAULT_UPLOAD_DIR } from '../security.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
@@ -43,8 +43,8 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     await page.setContent(
       '<input id="file" type="file" onchange="this.dataset.changed=\'yes\'"><button onclick="document.querySelector(\'#file\').click()">Upload</button>',
     );
-    storeRoleRefsForTarget({ page, cdpUrl: 'test', refs: { e1: { role: 'button', name: 'Upload' } }, mode: 'role' });
-    await uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: [path], browserFilesystemLocal: false });
+    const ref = await publishRoleRef(page, 'button', 'Upload');
+    await uploadViaPlaywright({ cdpUrl: 'test', ref, paths: [path], browserFilesystemLocal: false });
     const file = await page.locator('#file').evaluate(async (input: HTMLInputElement) => {
       const uploaded = input.files?.[0];
       return uploaded

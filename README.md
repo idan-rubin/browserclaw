@@ -16,7 +16,7 @@ The AI-native browser automation library — born from [OpenClaw](https://github
 
 Most other tools in this space ship a complete AI agent: they take your task, own the LLM loop, decide what to click, and click it. Great — until you already _have_ an agent. Then you've got two brains fighting over who's in charge.
 
-browserclaw is just the eyes and hands. Call `snapshot()` and get an AI-readable text tree where every interactive element carries a numbered ref (`e1`, `e2`, …). The model reads text — the thing it's best at — and hands back a ref ID. browserclaw resolves that ref to one exact element through a Playwright locator and acts. Same page state → same ref → same result: deterministic targeting, no coordinate guessing, no LLM re-interpreting which element it meant. The reasoning stays in _your_ code.
+browserclaw is just the eyes and hands. Call `snapshot()` and get an AI-readable text tree where every interactive element carries a numbered ref (`e1`, `e2`, …). The model reads text — the thing it's best at — and hands back a ref ID. browserclaw resolves that ref to one exact element through a Playwright locator and acts. Same page state → same ref → same result: deterministic targeting, no coordinate guessing, no LLM re-interpreting which element it meant. A ref stays with its element across snapshots, and once that element is gone the ref fails at once instead of clicking whatever took its place. The reasoning stays in _your_ code.
 
 ```typescript
 import { BrowserClaw } from 'browserclaw';
@@ -98,13 +98,13 @@ browserclaw provides browser primitives you can call from an agent loop you alre
 
 Choose by the integration surface your application needs. Competitor details checked against their official documentation on October 10, 2026 (ego lite on November 24, 2026):
 
-| Tool | Integration surface | Action selection |
-| ---- | ------------------- | ---------------- |
-| [browserclaw](https://github.com/idan-rubin/browserclaw) | JS/TS library; caller owns the loop | Snapshot refs → Playwright locators; no model calls inside the library |
-| [browser-use](https://github.com/browser-use/browser-use) | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers |
-| [Stagehand](https://github.com/browserbase/stagehand) | SDK with browser methods and AI primitives; local or Browserbase browsers | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached |
-| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation | Snapshot refs or selectors through Playwright tools |
-| [ego lite](https://github.com/citrolabs/ego-lite) | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
+| Tool                                                          | Integration surface                                                                                                                 | Action selection                                                                                                               |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| [browserclaw](https://github.com/idan-rubin/browserclaw)      | JS/TS library; caller owns the loop                                                                                                 | Snapshot refs → Playwright locators; no model calls inside the library                                                         |
+| [browser-use](https://github.com/browser-use/browser-use)     | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers                                                                      |
+| [Stagehand](https://github.com/browserbase/stagehand)         | SDK with browser methods and AI primitives; local or Browserbase browsers                                                           | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached                         |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation                                                                                    | Snapshot refs or selectors through Playwright tools                                                                            |
+| [ego lite](https://github.com/citrolabs/ego-lite)             | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile       | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
 
 browserclaw exposes snapshots and actions directly in application code. It ships no agent loop or hosted browser service. browser-use, Stagehand, and Playwright MCP also support composing browser operations into your application; their APIs, hosting options, and model involvement differ.
 
@@ -156,7 +156,7 @@ Requires a Chromium-based browser installed on the system (Chrome, Brave, Edge, 
 2. **AI reads** the snapshot text and picks a ref to act on
 3. **Actions target refs** → browserclaw resolves each ref to a Playwright locator and executes the action
 
-> **Note:** Refs belong to the snapshot that created them. Navigation or DOM changes can invalidate them; stale refs may fail with a lookup error or timeout. Always re-snapshot before acting on a changed page.
+> **Refs stay put while the element lives.** An element keeps its ref across snapshots, so a list that grows above it does not shift its number, and ids are never reused: an old ref can't land on a different element. When the element is gone, acting on its ref fails right away with a `StaleRefError` that says why (`removed`, `document-replaced`, `frame-detached`, `expired`), instead of waiting out a timeout. Refs inside iframes are plain `eN` too, and survive other frames navigating. The exception is a control Playwright cannot bind to an element (zero-size or `pointer-events: none`): its ref lasts only until the next snapshot.
 
 ## API
 
@@ -242,7 +242,7 @@ When a launch fails because Chrome reports the profile is in use by another proc
 
 CDP HTTP and WebSocket connections use direct sockets with the validated DNS lookup for the actual dial. They do not use `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`; remote CDP endpoints must be directly reachable. Chrome page-navigation proxy settings are separate. Chrome resolves page-navigation hostnames independently, so those navigation checks alone cannot eliminate DNS rebinding. Set `ssrfPolicy.requireAllowlistedHostnames: true` to reject unlisted DNS hostnames; names admitted through `allowedHostnames` or `hostnameAllowlist` must still be trusted. This gate does not apply when private-network access is enabled, and `hostnameAllowlist` alone never grants a private-network exemption.
 
-The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then; each call still validates the tab's current URL before reading it. Subresources and CORS preflights are left to the browser.
+The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. Tabs the page opens — `window.open`, `target="_blank"` links and forms, Ctrl/Cmd-, middle- and Shift-clicks — follow the same policy from their first request, redirects and iframes included: a tab that would open onto a blocked address is closed, and the action that opened it fails with `InvalidBrowserNavigationUrlError` (between actions, the tab is closed with a warning). If several pages request new tabs at the same time and Chromium omits their opener IDs, browserclaw closes tabs whose opener it cannot identify. To catch tabs opened by modifier clicks, browserclaw briefly holds every page load in the browser while it has a tab under the policy; in a browser you also use yourself through `connect()`, page loads wait while your Node process is paused (for example at a breakpoint) and continue when browserclaw disconnects. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then, and neither are the tabs it opens; tabs opened by another CDP client or by a person using a headed browser are not intercepted either, and neither is a page that reaches through `window.opener` into a tab browserclaw is not intercepting. Each read still validates the tab's current URL. Subresources and CORS preflights are left to the browser.
 
 To reach private or loopback hosts on purpose (local development, a dev tunnel, an internal dashboard), opt out explicitly:
 
@@ -314,22 +314,31 @@ BrowserClaw exports structured errors so workflow code can tell apart the common
 import {
   BrowserTabNotFoundError, // targetId no longer resolves to an open tab
   BlockedBrowserTargetError, // target unavailable after SSRF policy blocked its navigation
-  StaleRefError, // ref is not in the current snapshot
+  StaleRefError, // the ref's element is gone; err.reason says why
+  AmbiguousTargetError, // clickByText/clickByRole/loc= matched several elements; err.candidates lists them
   SnapshotHydrationError, // snapshot returned without interactive refs
-  NavigationRaceError, // the page navigated during an operation
+  NavigationRaceError, // the page kept navigating during an operation (snapshot() already retried once)
   UnresponsiveCdpTargetError, // a tab never answered while connecting; close it or restart the browser
   UnknownOptionError, // an option name the method does not know; nothing ran (err.options, err.expected)
+  TargetNotFoundError, // a selector, text or role matched nothing and the page went idle
+  FieldValueRejectedError, // a field did not keep the typed text (err.outcome: empty, unchanged, appended, truncated)
+  EvaluateTimeoutError, // evaluate ran past timeoutMs; err.executionStopped, err.pageResponsive
+  LoadStateTimeoutError, // waitFor({ loadState }) timed out; err.pendingRequests names what is still loading
+  NavigationTimeoutError, // open, goto, reload, goBack or goForward timed out; err.committed, err.stopped
 } from 'browserclaw';
 
 try {
   await page.click('e7');
 } catch (err) {
   if (err instanceof StaleRefError) {
+    // err.reason: 'removed' | 'document-replaced' | 'frame-detached' | 'expired' | 'unknown'
     await page.snapshot({ waitForHydration: true });
     // retry with a fresh ref
   } else throw err;
 }
 ```
+
+`StaleRefError.reason` tells you what happened: `removed` (the element left the page), `document-replaced` (the page or its frame navigated or reloaded), `frame-detached` (its iframe was removed), `expired` (a later snapshot no longer lists it), `unknown` (never issued, or forgotten).
 
 Every tab returns a `targetId` — this is the handle you use everywhere:
 
@@ -376,13 +385,16 @@ const { snapshot, refs, stats, untrusted } = await page.snapshot();
 
 // Options
 const result = await page.snapshot({
-  interactive: true, // Only interactive elements (buttons, links, inputs)
+  interactive: true, // Only interactive elements (buttons, links, inputs, and clickable elements with a pointer cursor)
   compact: true, // Remove structural containers without refs
   maxDepth: 6, // Limit tree depth
   maxChars: 80000, // Truncate if snapshot exceeds this size
   mode: 'aria', // 'aria' (default) or 'role'
   waitForHydration: 5000, // retry until refs appear (or ms budget); throws SnapshotHydrationError if empty
   minInteractiveRefs: 1, // minimum refs required when waitForHydration is set
+  scope: 'viewport', // only what is on screen, plus a line saying whether more is above or below
+  root: 'e12', // one container and its descendants (a ref from an earlier snapshot)
+  locators: true, // print a validated, durable loc=… locator next to each element (larger output)
 });
 
 // Raw ARIA accessibility tree (structured data, not text)
@@ -392,7 +404,13 @@ const { nodes } = await page.ariaSnapshot({ limit: 500 });
 **Snapshot modes:**
 
 - `'aria'` (default) — Uses Playwright's AI-mode snapshot. Refs are resolved via `aria-ref` locators. Best for most use cases. The supported dependency is `playwright-core` >= 1.63 (installed with browserclaw).
-- `'role'` — Captures the native accessibility tree and binds refs to DOM identities. Supports `selector` and `frameSelector` for scoped snapshots; navigation or frame replacement invalidates the capture.
+- `'role'` — Captures the native accessibility tree and binds refs to DOM identities. Supports `selector`, `frameSelector` and `root` for scoped snapshots; navigation or frame replacement invalidates the capture. It lists no pointer-cursor elements and has no `scope: 'viewport'` and no `locators`.
+
+**Smaller snapshots on long pages:** `scope: 'viewport'` lists only what is on screen and ends with a line like `[more content below the viewport: scrollY=0, viewport 600 / page 6332 px; …]`. On a 300-row list that is about 2.5k characters instead of 40k. Refs from a full snapshot keep working after a viewport snapshot, so you can mix the two, except refs for controls Playwright cannot bind, which last only until the next snapshot. `root: 'eN'` lists one container (a dialog, a list, an iframe) and nothing else; a ref from a role-mode snapshot needs `mode: 'role'`.
+
+**Locators that outlive the page:** `snapshot({ locators: true })` prints `[loc=role:button[name="Save"]]` or `[loc=css:[data-testid="save"]]` next to elements whose locator matched exactly that element, and sets `refs[id].loc`. Pass it wherever a ref goes, `click('loc=role:button[name="Save"]')`; unlike refs it still works after a reload or in a new session, which makes it the thing to save in a script. If the page later has two matches, the action fails with `AmbiguousTargetError` rather than guess. Off by default, because hints make snapshots noticeably larger.
+
+A snapshot taken while a click's navigation commits retries once on the new document instead of failing.
 
 > **Security:** All snapshot results include `untrusted: true` to signal that the content originates from an external web page. AI agents consuming snapshots should treat this content as potentially adversarial (e.g. prompt injection via page text).
 
@@ -400,13 +418,22 @@ const { nodes } = await page.ariaSnapshot({ limit: 500 });
 
 ### Actions
 
-All actions target elements by ref ID from the most recent snapshot.
+All actions target elements by ref ID from a snapshot. Any ref parameter also accepts a `loc=` locator hint.
 
 Options are checked: an unknown key throws `UnknownOptionError` with the expected call, instead of being ignored. `npx browserclaw help page.click` prints any method's signature and options.
 
 Actions that accept an abort `signal` stop waiting during page selection and before input dispatch. Policy checks already in progress continue in the background so a late denial still quarantines an unsafe document. Once input starts, navigation guards retain ownership until browser work and its policy checks settle.
 
 > **Default timeouts:** 8000 ms for actions (click, type, fill, select, drag), 20000 ms for waits and navigation.
+
+Actions return as soon as the browser has handled the input: there is no fixed pause after a click, and a click that starts a navigation returns once the new page commits. A selector, text or role that matches nothing fails in about a second with `TargetNotFoundError` once the page is idle (no DOM changes, no requests in flight) instead of waiting out the timeout; `waitFor` an element a timer or a slow response adds later. When a click is covered, the error names the covering element by tag, `id`, `role`, `aria-label`, `aria-modal` and `title`, never its text or other attributes.
+
+Input actions resolve to an `ActionReceipt` of what the browser showed while they ran: tabs they opened (`popups`, including those an iframe opened), JavaScript `dialogs` and how they were answered, and file choosers opened with no upload armed (`fileChoosers`; nothing is uploaded and no system dialog appears). A receipt is `{}` when nothing happened:
+
+```typescript
+const { popups } = await page.click('e9'); // a target="_blank" link
+if (popups?.[0]) await browser.page(popups[0].targetId).waitFor({ loadState: 'domcontentloaded' });
+```
 
 ```typescript
 // Click
@@ -424,6 +451,7 @@ await page.type('e3', 'search', { submit: true }); // type + press Enter
 // Other interactions
 await page.hover('e2');
 await page.select('e5', 'Option A', 'Option B');
+await page.select('e5', ['Option A'], { timeoutMs: 3000 }); // with options
 await page.drag('e1', 'e4');
 await page.scrollIntoView('e7');
 
@@ -441,7 +469,9 @@ await page.fill([
 ]);
 ```
 
-`fill()` field types: `'text'` (default) calls Playwright `fill()` with the string value. `'checkbox'` and `'radio'` call `setChecked()` with `force: true` (works on hidden inputs behind custom styling). Truthy values are `true`, `1`, `'1'`, `'true'`. Type can be omitted and defaults to `'text'`. Fields with an empty or whitespace-only ref are silently skipped. `fill()` resolves without a result value. Each field is `{ ref, type?, value? }`; `{ ref, text }` throws `UnknownOptionError`.
+`type()` and the text fields of `fill()` read the field back after filling. When the page rejects the text (the field stays empty, keeps its old value or appends), browserclaw retries once with a real click and key presses, then throws `FieldValueRejectedError`; a `maxlength` cut is reported at once. Messages give lengths, never the text.
+
+`fill()` field types: `'text'` (default) calls Playwright `fill()` with the string value. `'checkbox'` and `'radio'` call `setChecked()` with `force: true` (works on hidden inputs behind custom styling). Truthy values are `true`, `1`, `'1'`, `'true'`. Type can be omitted and defaults to `'text'`. Fields with an empty or whitespace-only ref are silently skipped. `fill()` resolves to an `ActionReceipt`. Each field is `{ ref, type?, value? }`; `{ ref, text }` throws `UnknownOptionError`.
 
 `fill()` is the ergonomic form-filling case of the lower-level `batch()`, which runs a heterogeneous sequence of actions (click, mouseClick, type, insertText, press, hover, drag, select, fill, wait, …) in a single call:
 
@@ -451,14 +481,16 @@ const { results } = await page.batch([
   { kind: 'click', ref: 'e5' },
   { kind: 'wait', text: 'Welcome' },
 ]); // stops on first failure by default; pass { stopOnError: false } to continue after ordinary failures
-// results: [{ ok: true }, { ok: true }, { ok: true } | { ok: false, error }]
+// results: [{ ok: true }, { ok: true, receipt?: { popups, dialogs, fileChoosers } }, { ok: true } | { ok: false, error }]
 ```
+
+A step carries `receipt` only when it is non-empty; an `evaluate` step carries its `result`, and a nested `batch` carries `result: { results }`.
 
 Batches always stop when an action navigates or closes its page, even with `stopOnError: false`. Only dispatched actions appear in `results`; take a fresh snapshot before acting on the new document. Navigation-policy denials are thrown rather than returned as ordinary action failures.
 
 #### No-snapshot actions
 
-These methods find and click elements without needing a snapshot first — useful when you know the text or role but don't want the snapshot+ref round-trip.
+These methods find and click elements without needing a snapshot first — useful when you know the text or role but don't want the snapshot+ref round-trip. They search the main frame and never guess: an exact match wins over a partial one, and when several visible elements still match, the call throws `AmbiguousTargetError` listing them (`[0] button "Remove"`, `[1] link "Remove"`, …) so you can pass `{ index: N }` or click a ref instead.
 
 ```typescript
 // Click by visible text or title attribute
@@ -468,7 +500,8 @@ await page.clickByText('Save Changes', { exact: true });
 // Click by ARIA role and accessible name
 await page.clickByRole('button', 'Save');
 await page.clickByRole('link', 'Settings');
-await page.clickByRole('button', 'Create', { index: 1 }); // second match
+await page.clickByRole('button', 'Create', { index: 1 }); // second visible match (0-based)
+await page.clickByText('Remove', { index: 0 }); // first of several
 
 // Click by CSS selector
 await page.clickBySelector('#submit-btn');
@@ -477,7 +510,16 @@ await page.clickBySelector('#submit-btn');
 await page.mouseClick(400, 300);
 
 // Press and hold at coordinates (raw CDP events, bypasses automation detection)
-await page.pressAndHold(400, 300, { holdMs: 5000, delay: 150 });
+await page.pressAndHold(400, 300, { holdMs: 5000, delay: 150 }); // delay ≤ 5000, holdMs ≤ 30000; a signal releases the button
+
+// Low-level pointer and keys, for sliders, canvases and custom drags
+await page.mouseMove(100, 200);
+await page.mouseDown();
+await page.mouseMove(300, 200, { steps: 10 });
+await page.mouseUp();
+await page.mouseWheel(0, 600, { x: 400, y: 300 }); // real wheel event at a point; resolves after the scroll applies
+await page.keyDown('Shift');
+await page.keyUp('Shift');
 ```
 
 #### Highlight
@@ -553,8 +595,11 @@ await page.goForward(); // navigate forward in history
 await page.waitFor({ loadState: 'networkidle' });
 await page.waitFor({ text: 'Welcome' });
 await page.waitFor({ textGone: 'Loading...' });
-await page.waitFor({ url: '**/dashboard' });
+await page.waitFor({ url: '**/dashboard' }); // a string matches the whole URL; use ** wildcards
+await page.waitFor({ url: /\/dashboard/ }); // or a RegExp
+await page.waitFor({ url: (url) => url.searchParams.has('session') }); // or a predicate, run in Node
 await page.waitFor({ selector: '.loaded' }); // wait for CSS selector
+await page.waitFor({ selector: '.spinner', state: 'hidden' }); // 'attached' | 'detached' | 'visible' (default) | 'hidden'
 await page.waitFor({ fn: '() => document.readyState === "complete"' }); // custom JS (string)
 await page.waitFor({ fn: () => document.title === 'Done' }); // custom JS (function)
 await page.waitFor({ fn: (name) => document.querySelector('button')?.textContent === name, arg: 'Save' }); // with arg
@@ -562,6 +607,8 @@ await page.waitFor({ timeMs: 1000 }); // sleep
 await page.waitFor({ text: 'Ready', timeoutMs: 5000 }); // custom timeout
 await page.waitFor({ text: 'Ready', signal: AbortSignal.timeout(5000) });
 ```
+
+A `loadState` wait that times out throws `LoadStateTimeoutError` naming the requests still in flight (query strings left out). Navigation that times out throws `NavigationTimeoutError`, which says whether the new page committed; an uncommitted `goto`, `reload`, `goBack` or `goForward` is stopped, so the tab stays on the page it was on.
 
 ### Capture
 
@@ -720,15 +767,20 @@ const count = await page.evaluate('() => document.querySelectorAll("img").length
 const slow = await page.evaluate('() => document.readyState', { timeoutMs: 5000 }); // bounded (default 20s); pass an AbortSignal to cancel
 ```
 
+`timeoutMs` is a hard limit, even for a synchronous loop: browserclaw stops the script and rejects with `EvaluateTimeoutError`, whose `executionStopped` and `pageResponsive` say what state the tab is in. Timers or promises the script started earlier can still run. Stopping a script also stops a long task of the page's own. While another `evaluate` on the tab, or on a tab sharing its process, still holds the page, the timed-out script is left queued (`executionStopped: false`) and stopped later if it still holds the page.
+
 #### `evaluateInAllFrames(fn, opts?)`
 
 Run JavaScript across the page's frames, including cross-origin iframes, subject to the configured SSRF policy. Results include successful evaluations; blocked frames and ordinary per-frame evaluation failures are skipped. `timeoutMs` sets one total evaluation budget across all frames (default 20 seconds). Exhausting it rejects the call rather than returning partial results.
 
 ```typescript
-const results = await page.evaluateInAllFrames(`() => {
+const results = await page.evaluateInAllFrames(
+  `() => {
   const el = document.querySelector('input[name="cardnumber"]');
   return el ? 'found' : null;
-}`, { timeoutMs: 5000 });
+}`,
+  { timeoutMs: 5000 },
+);
 // Returns: [{ frameUrl: '...', frameName: '...', result: 'found' }, ...]
 ```
 

@@ -14,7 +14,8 @@ vi.mock('../connection.js', async (original) => ({
   ...(await original<typeof Connection>()),
   getPageForTargetId: mocks.page,
   ensurePageState: mocks.state,
-  refLocator: mocks.locator,
+  resolveRefLocator: (page: unknown, ref: string) =>
+    Promise.resolve().then(() => ({ locator: mocks.locator(page, ref) as unknown })),
 }));
 
 import { downloadViaPlaywright } from './download.js';

@@ -26,7 +26,7 @@ import {
   setDialogHandlerOnPage,
   type ObserveOptions,
 } from './page-utils.js';
-import { clearRoleRefsForCdpUrl, normalizeCdpUrl } from './ref-resolver.js';
+import { normalizeCdpUrl } from './ref-resolver.js';
 import {
   BrowserCdpEndpointBlockedError,
   InvalidBrowserNavigationUrlError,
@@ -60,26 +60,34 @@ export {
 } from './page-utils.js';
 
 export {
-  rememberRoleRefsForTarget,
-  storeRoleRefsForTarget,
-  clearRoleRefsForCdpUrl,
+  refRegistryFor,
   parseRoleRef,
   requireRef,
   requireRefOrSelector,
   resolveInteractionTimeoutMs,
   resolveBoundedDelayMs,
-  refLocator,
+  resolveRefLocator,
+  createActionDeadline,
+  interactionDeadline,
+  raceDeadline,
 } from './ref-resolver.js';
+export type { ActionDeadline } from './ref-resolver.js';
 
 // ── Errors ──
 
 export {
+  AmbiguousTargetError,
   BrowserTabNotFoundError,
   StaleRefError,
   SnapshotHydrationError,
   NavigationRaceError,
   UnresponsiveCdpTargetError,
   UnknownOptionError,
+  TargetNotFoundError,
+  EvaluateTimeoutError,
+  FieldValueRejectedError,
+  LoadStateTimeoutError,
+  NavigationTimeoutError,
 } from './errors.js';
 
 /**
@@ -91,21 +99,31 @@ export {
  */
 export type PageWithAI = Page & {
   _snapshotForAI?: (opts: { timeout: number }) => Promise<{ full?: string }>;
-  ariaSnapshot?: (opts: { timeout?: number; mode?: string }) => Promise<string>;
+  ariaSnapshot?: (opts: { timeout?: number; mode?: string; boxes?: boolean; signal?: AbortSignal }) => Promise<string>;
 };
 
 /**
  * Take an AI-mode snapshot using whichever API the installed playwright-core exposes.
- * Returns the raw snapshot text (the `e1`/`e2` ref-style aria tree).
+ * Returns the raw snapshot text (the `e1`/`e2` ref-style aria tree). `boxes` adds
+ * `[box=x,y,w,h]` to each element line; the legacy API ignores `boxes` and `signal`.
  */
-export async function takeAiSnapshotText(page: Page, timeoutMs: number): Promise<string> {
+export async function takeAiSnapshotText(
+  page: Page,
+  timeoutMs: number,
+  opts: { boxes?: boolean; signal?: AbortSignal } = {},
+): Promise<string> {
   const pageWithAI = page as PageWithAI;
   if (typeof pageWithAI._snapshotForAI === 'function') {
     const result = await pageWithAI._snapshotForAI({ timeout: timeoutMs });
     return result.full ?? '';
   }
   if (typeof pageWithAI.ariaSnapshot === 'function') {
-    return await pageWithAI.ariaSnapshot({ timeout: timeoutMs, mode: 'ai' });
+    return await pageWithAI.ariaSnapshot({
+      timeout: timeoutMs,
+      mode: 'ai',
+      ...(opts.boxes === true ? { boxes: true } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
   }
   throw new Error(
     'AI snapshot API not available. Install playwright-core >=1.50 (uses _snapshotForAI) or >=1.59 (uses ariaSnapshot with mode: "ai").',
@@ -636,7 +654,6 @@ function takeCachedConnection(normalized: string, expectedBrowser?: Browser): Ca
   const pending = connectingByCdpUrl.get(normalized);
   if (pending) pending.attempt.cancelled = true;
   connectingByCdpUrl.delete(normalized);
-  clearRoleRefsForCdpUrl(normalized);
   if (connection?.onDisconnected) connection.browser.off('disconnected', connection.onDisconnected);
   return connection;
 }
@@ -827,7 +844,6 @@ export async function connectBrowser(
           if (cachedByCdpUrl.get(normalized)?.browser === browser) {
             markBrowserForLeaseTransfer(normalized, browser);
             cachedByCdpUrl.delete(normalized);
-            clearRoleRefsForCdpUrl(normalized);
           }
         };
         const connected: CachedConnection = { browser, cdpUrl: normalized, onDisconnected };
@@ -1149,6 +1165,33 @@ interface PageSelectionOptions {
   signal?: AbortSignal;
 }
 
+const ATTACHING_PAGE_WAIT_MS = 10_000;
+const ATTACHING_PAGE_POLL_MS = 50;
+
+// Playwright surfaces a new tab, such as a popup, only once its first document commits.
+async function waitForAttachingPage(
+  browser: Browser,
+  known: Page[],
+  targetId: string,
+  signal: AbortSignal | undefined,
+): Promise<Page | 'loading' | undefined> {
+  const log = cdpNetworkLogs.get(browser);
+  if (log?.hasPage(targetId) !== true) return undefined;
+  const seen = new Set(known);
+  const deadline = Date.now() + ATTACHING_PAGE_WAIT_MS;
+  while (log.hasPage(targetId) && browser.isConnected()) {
+    signal?.throwIfAborted();
+    for (const page of getAllPages(browser)) {
+      if (seen.has(page)) continue;
+      seen.add(page);
+      if ((await pageTargetId(page).catch(() => null)) === targetId) return page;
+    }
+    if (Date.now() >= deadline) return 'loading';
+    await new Promise((resolve) => setTimeout(resolve, ATTACHING_PAGE_POLL_MS));
+  }
+  return undefined;
+}
+
 async function getPageForTargetIdOnce(opts: PageSelectionOptions) {
   opts.signal?.throwIfAborted();
   if (
@@ -1179,7 +1222,24 @@ async function getPageForTargetIdOnce(opts: PageSelectionOptions) {
   const identities = await Promise.all(
     accessible.map(async (page) => ({ page, targetId: await pageTargetId(page).catch(() => null) })),
   );
-  const found = identities.find((entry) => entry.targetId === opts.targetId)?.page;
+  let found = identities.find((entry) => entry.targetId === opts.targetId)?.page;
+  if (!found) {
+    const attaching = await waitForAttachingPage(browser, pages, opts.targetId, opts.signal);
+    if (attaching === 'loading')
+      throw new BrowserTabNotFoundError(
+        `Tab ${opts.targetId} has not loaded its first page after ${String(ATTACHING_PAGE_WAIT_MS)}ms. The site may be slow: retry, or call browser.tabs() to list open tabs.`,
+      );
+    if (attaching !== undefined) {
+      const admitted = await partitionAccessiblePages({
+        browser,
+        cdpUrl: opts.cdpUrl,
+        pages: [attaching],
+        ssrfPolicy: opts.ssrfPolicy,
+      });
+      if (admitted.accessible.length === 0) throw new BlockedBrowserTargetError();
+      found = attaching;
+    }
+  }
   if (!found) {
     throw new BrowserTabNotFoundError(
       `Tab not found (targetId: ${opts.targetId}). Call browser.tabs() to list open tabs.`,

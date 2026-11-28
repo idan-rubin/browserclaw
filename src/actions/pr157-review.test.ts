@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Page } from 'playwright-core';
+import type { Locator, Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as connection from '../connection.js';
@@ -40,9 +40,9 @@ function fixture() {
   });
   vi.spyOn(connection, 'getPageForTargetId').mockResolvedValue(page as unknown as Page);
   vi.spyOn(connection, 'getRestoredPageForTarget').mockResolvedValue(page as unknown as Page);
-  vi.spyOn(connection, 'refLocator').mockReturnValue({ click, evaluate } as unknown as ReturnType<
-    typeof connection.refLocator
-  >);
+  vi.spyOn(connection, 'resolveRefLocator').mockResolvedValue({
+    locator: { click, evaluate } as unknown as Locator,
+  });
   return {
     page,
     fence,
@@ -104,12 +104,13 @@ describe('PR157 evaluator cancellation ownership', () => {
       native.resolve(42);
       await native.promise;
       await Promise.resolve();
-      // Native completion precedes the guard's 250ms delayed-navigation window.
+      // Native completion precedes the guard's settle and release.
       expect(f.fence.releases()).toBe(0);
       controller.abort(reason);
       await rejected;
       expect(terminate).not.toHaveBeenCalled();
       expect(disconnect).not.toHaveBeenCalled();
+      expect(f.fence.session.send).not.toHaveBeenCalledWith('Runtime.terminateExecution', undefined);
       await vi.waitFor(() => {
         expect(f.fence.releases()).toBe(1);
       });
@@ -150,7 +151,7 @@ describe('PR157 evaluator cancellation ownership', () => {
     }
   });
 
-  it('control: terminates the owned evaluation after native dispatch', async () => {
+  it('control: terminates a busy evaluation on the fence session after native dispatch', async () => {
     const f = fixture();
     const entered = deferred<undefined>();
     const native = deferred<undefined>();
@@ -158,7 +159,9 @@ describe('PR157 evaluator cancellation ownership', () => {
       entered.resolve(undefined);
       return native.promise;
     });
-    const terminate = vi.spyOn(connection, 'tryTerminateExecutionForPage').mockResolvedValue(undefined);
+    const disconnect = vi.spyOn(connection, 'forceDisconnectPlaywrightConnection').mockResolvedValue(undefined);
+    const terminate = (): number =>
+      f.fence.session.send.mock.calls.filter(([method]) => method === 'Runtime.terminateExecution').length;
     const controller = new AbortController();
     const reason = new Error('cancel dispatched script');
     const pending = evaluateViaPlaywright({
@@ -170,9 +173,13 @@ describe('PR157 evaluator cancellation ownership', () => {
     const rejected = expect(pending).rejects.toBe(reason);
     try {
       await entered.promise;
+      f.fence.hold(['Runtime.evaluate'], { until: 'Runtime.terminateExecution' });
       controller.abort(reason);
       await rejected;
-      expect(terminate).toHaveBeenCalledOnce();
+      await vi.waitFor(() => {
+        expect(terminate()).toBe(1);
+      });
+      expect(disconnect).not.toHaveBeenCalled();
     } finally {
       native.resolve(undefined);
       await pending.catch(() => undefined);

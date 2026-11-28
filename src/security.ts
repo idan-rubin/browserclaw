@@ -106,6 +106,21 @@ export function stripUrlCredentials(url: string): string {
   }
 }
 
+/** A URL for an error message: no credentials, query string or fragment. Non-URL input becomes `<invalid url>`. */
+export function describeUrlForError(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.username = '';
+    parsed.password = '';
+    const elided = parsed.search !== '' || parsed.hash !== '';
+    parsed.search = '';
+    parsed.hash = '';
+    return elided ? `${parsed.toString()}?…` : parsed.toString();
+  } catch {
+    return '<invalid url>';
+  }
+}
+
 function isCdpLoopbackHostname(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
 }

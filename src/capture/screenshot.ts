@@ -1,5 +1,5 @@
 import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
-import { getPageForTargetId, ensurePageState, refLocator } from '../connection.js';
+import { getPageForTargetId, ensurePageState, resolveRefLocator, interactionDeadline } from '../connection.js';
 import type { SsrfPolicy } from '../types.js';
 
 import { captureScreenshotWithEmulation, withScreenshotRendering } from './screenshot-capture.js';
@@ -37,7 +37,12 @@ export async function takeScreenshotViaPlaywright(opts: {
   const type = opts.type ?? 'png';
   const locator =
     opts.ref !== undefined && opts.ref !== ''
-      ? refLocator(page, opts.ref)
+      ? (
+          await resolveRefLocator(page, opts.ref, {
+            deadline: interactionDeadline(opts.timeoutMs),
+            signal: opts.signal,
+          })
+        ).locator
       : opts.element !== undefined && opts.element !== ''
         ? page.locator(opts.element).first()
         : undefined;
@@ -97,8 +102,9 @@ export async function screenshotWithLabelsViaPlaywright(opts: {
   for (let i = 0; i < refs.length; i++) {
     const ref = refs[i];
     try {
-      const locator = refLocator(page, ref);
-      const box = await locator.boundingBox({ timeout: 2000 });
+      const deadline = interactionDeadline(2000);
+      const { locator } = await resolveRefLocator(page, ref, { deadline });
+      const box = await locator.boundingBox({ timeout: deadline.remaining() });
       if (!box) {
         skipped.push(ref);
         continue;

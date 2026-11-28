@@ -106,7 +106,7 @@ describe('browserclaw CLI', () => {
     const result = run('help', 'page.click');
     expect(result.code).toBe(0);
     const lines = result.stdout.split('\n');
-    expect(lines[0]).toBe('page.click(ref: string, opts?: ClickOptions): Promise<void>');
+    expect(lines[0]).toBe('page.click(ref: string, opts?: ClickOptions): Promise<ActionReceipt>');
     expect(lines[2]).toBe('Click an element by ref.');
     expect(result.stdout).toContain('Options (ClickOptions):');
     expect(result.stdout).toMatch(/^ {2}timeoutMs\? +number +Timeout in milliseconds\. Default: `8000`$/m);
@@ -116,7 +116,7 @@ describe('browserclaw CLI', () => {
   it('help page.select prints both call forms', () => {
     const result = run('help', 'page.select');
     expect(result.code).toBe(0);
-    expect(result.stdout.split('\n')[0]).toBe('page.select(ref: string, ...values: string[]): Promise<void>');
+    expect(result.stdout.split('\n')[0]).toBe('page.select(ref: string, ...values: string[]): Promise<ActionReceipt>');
     expect(result.stdout).toContain("await page.select('e5', 'Option A', 'Option B');");
   });
 

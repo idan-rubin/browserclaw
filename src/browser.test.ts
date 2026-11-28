@@ -286,3 +286,33 @@ describe('CrawlPage.screenshot — timeoutMs forwarding', () => {
     expect(mockTakeScreenshotViaPlaywright.mock.calls[0]?.[0]).toMatchObject({ timeoutMs: undefined });
   });
 });
+
+describe('CrawlPage.snapshot scope validation', () => {
+  const page = () => new CrawlPage('http://localhost:9222', 'T1');
+
+  it.each([
+    [{ scope: 'page' as never }, 'Unknown snapshot scope "page": use "full_page", "viewport" or "subtree".'],
+    [
+      { root: 'e3', scope: 'viewport' as const },
+      'root lists one element\'s subtree; it cannot be combined with scope "viewport".',
+    ],
+    [{ scope: 'subtree' as const }, 'scope "subtree" needs a root ref, e.g. { root: "e12" }.'],
+    [{ root: 'f1e3' }, 'root must be a ref from an earlier snapshot, like "e12" (got "f1e3").'],
+    [
+      { root: 'e3', mode: 'role' as const, selector: 'main' },
+      'root cannot be combined with selector or frameSelector.',
+    ],
+    [
+      { scope: 'viewport' as const, mode: 'role' as const },
+      'scope "viewport" needs the default aria snapshot; role mode supports "full_page" and "subtree".',
+    ],
+    [
+      { locators: true, mode: 'role' as const },
+      'locators needs the default aria snapshot; role mode does not print locator hints.',
+    ],
+  ])('rejects %j before touching the browser', async (options, message) => {
+    mockGetPageForTargetId.mockClear();
+    await expect(page().snapshot(options)).rejects.toThrow(message);
+    expect(mockGetPageForTargetId).not.toHaveBeenCalled();
+  });
+});

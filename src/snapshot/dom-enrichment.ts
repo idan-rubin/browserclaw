@@ -23,8 +23,20 @@
  * untyped listeners (`span[onclick]` without a role). Contributions welcome.
  */
 
-import type { Page, Frame } from 'playwright-core';
+import { randomUUID } from 'node:crypto';
 
+import type { ElementHandle, Frame, Page } from 'playwright-core';
+
+import { allocateRefId, type RefCapture } from '../ref-registry.js';
+import {
+  AX_REF_MARKER_ATTRIBUTE,
+  BROWSER_REF_MARKER_ATTRIBUTE,
+  DOM_REF_STAMP_ATTRIBUTE,
+  raceDeadline,
+  refRegistryFor,
+  type ActionDeadline,
+  createActionDeadline,
+} from '../ref-resolver.js';
 import type { RoleRefs } from '../types.js';
 
 import { isSensitiveFieldDescriptor, ORDINARY_FIELD_SELECTOR, REDACTED_FIELD_VALUE } from './sensitive-field-values.js';
@@ -42,10 +54,17 @@ const MAX_ATTR_VALUE_LEN = 120;
 
 // ── Types ──
 
+export interface EnrichmentRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /**
  * An interactive DOM element found by the enrichment scan.
- * The `ref` is assigned (and written as `data-bc-ref`) inside the `page.evaluate`
- * call so that the attribute is set atomically with discovery.
+ * `ref` is the element's `data-bc-ref` stamp: a ref it keeps from an earlier snapshot, or a
+ * placeholder the scan wrote that is renamed to a fresh ref once the element gets one.
  */
 export interface DomEnrichedElement {
   ref: string;
@@ -61,23 +80,46 @@ export interface DomEnrichedElement {
   autocomplete?: string | null;
   /** Up to five `data-*` attributes, in source order */
   dataAttrs: { name: string; value: string }[];
+  /** `<select multiple>` */
+  multiple?: boolean;
+  /** `<select size>` */
+  size?: number;
+  /** An `<input list>` with a datalist */
+  hasList?: boolean;
+  /** Viewport-relative bounding box from the scan */
+  rect?: EnrichmentRect;
 }
 
 /** Scope options for the enrichment scan. */
 export interface EnrichmentScope {
   /** CSS selector scoping the scan to a subtree of the document. Empty = whole document. */
   rootSelector?: string;
+  /** Element whose subtree the scan covers (a snapshot `root`). */
+  rootHandle?: ElementHandle;
   /** CSS selector targeting an iframe whose document should be scanned. Empty = main frame. */
   frameSelector?: string;
   /** Already-resolved frame; prevents a selector from silently switching to a replacement iframe. */
   frame?: Frame;
   /** Native role capture has already bound these elements in the current snapshot. */
   skipNativeMarkedElements?: boolean;
+  /** Registry capture the found elements join; without one the scan commits its own partial capture. */
+  capture?: RefCapture;
+  /** Return true when the element is already described by an aria line (it then gets no line or ref). */
+  pair?: (element: DomEnrichedElement) => boolean;
+  deadline?: ActionDeadline;
+  signal?: AbortSignal;
+}
+
+export interface EnrichedLine {
+  ref: string;
+  line: string;
+  rect?: EnrichmentRect;
 }
 
 // ── Role mapping ──
 
-function resolveDisplayRole(el: DomEnrichedElement): string {
+/** The role Playwright's aria snapshot gives the element, so a scan result can be paired with its aria line. */
+export function enrichmentRole(el: DomEnrichedElement): string {
   if (el.explicitRole !== null && el.explicitRole !== '') return el.explicitRole;
 
   switch (el.tagName) {
@@ -86,12 +128,16 @@ function resolveDisplayRole(el: DomEnrichedElement): string {
     case 'textarea':
       return 'textbox';
     case 'select':
-      return 'combobox';
+      return el.multiple === true || (el.size ?? 0) > 1 ? 'listbox' : 'combobox';
     case 'input': {
       const t = (el.inputType ?? 'text').toLowerCase();
       if (t === 'checkbox') return 'checkbox';
       if (t === 'radio') return 'radio';
-      if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') return 'button';
+      if (['submit', 'button', 'reset', 'image', 'file'].includes(t)) return 'button';
+      if (t === 'range') return 'slider';
+      if (t === 'number') return 'spinbutton';
+      if (el.hasList === true && ['search', 'text', 'email', 'tel', 'url'].includes(t)) return 'combobox';
+      if (t === 'search') return 'searchbox';
       return 'textbox';
     }
     default:
@@ -138,30 +184,38 @@ function carriesValue({ name, value }: { name: string; value: string }): string 
  * Output line format:
  *   `- <role> [ref=eN] [id="..."] [type="..."] [data-*="..."]`
  */
+function attributeTokens(el: DomEnrichedElement, withType: boolean): string[] {
+  const attrs: string[] = [];
+  const safeId = sanitizeAttrValue(el.id);
+  if (safeId) attrs.push(`[id="${safeId}"]`);
+  if (withType && el.tagName === 'input' && el.inputType !== null && el.inputType !== '') {
+    attrs.push(`[type="${sanitizeAttrValue(el.inputType)}"]`);
+  }
+  const sensitive = isSensitiveFieldDescriptor({
+    tagName: el.tagName,
+    type: el.inputType,
+    autocomplete: el.autocomplete,
+  });
+  for (const { name, value } of el.dataAttrs) {
+    const safeName = name.replace(/[^a-z0-9-]/gi, '');
+    if (!safeName.startsWith('data-')) continue;
+    attrs.push(`[${safeName}="${sanitizeAttrValue(sensitive ? REDACTED_FIELD_VALUE : value)}"]`);
+  }
+  return attrs;
+}
+
+/** The id and data-* tokens printed on the aria line an element pairs with (masked like enrichment lines). */
+export function enrichmentAnnotations(el: DomEnrichedElement): string[] {
+  return attributeTokens(el, false);
+}
+
 export function buildDomEnrichedLines(elements: DomEnrichedElement[]): { lines: string[]; refs: RoleRefs } {
   const lines: string[] = [];
   const refs: RoleRefs = {};
 
   for (const el of elements) {
-    const role = resolveDisplayRole(el);
-
-    const attrs: string[] = [];
-    const safeId = sanitizeAttrValue(el.id);
-    if (safeId) attrs.push(`[id="${safeId}"]`);
-    if (el.tagName === 'input' && el.inputType !== null && el.inputType !== '') {
-      attrs.push(`[type="${sanitizeAttrValue(el.inputType)}"]`);
-    }
-    const sensitive = isSensitiveFieldDescriptor({
-      tagName: el.tagName,
-      type: el.inputType,
-      autocomplete: el.autocomplete,
-    });
-    for (const { name, value } of el.dataAttrs) {
-      const safeName = name.replace(/[^a-z0-9-]/gi, '');
-      if (!safeName.startsWith('data-')) continue;
-      attrs.push(`[${safeName}="${sanitizeAttrValue(sensitive ? REDACTED_FIELD_VALUE : value)}"]`);
-    }
-
+    const role = enrichmentRole(el);
+    const attrs = attributeTokens(el, true);
     const attrStr = attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
     lines.push(`- ${role} [ref=${el.ref}]${attrStr}`);
 
@@ -191,140 +245,207 @@ const INTERACTIVE_SELECTOR = [
   '[role="menuitem"]',
 ].join(',');
 
+interface ScanArgs {
+  selector: string;
+  rootSelector: string;
+  rootHandle: Node | null;
+  maxElements: number;
+  maxDataAttrs: number;
+  skipNativeMarkedElements: boolean;
+  reusable: string[];
+  nonce: string;
+  stamp: string;
+  marker: string;
+  axMarker: string;
+}
+
 /**
  * Scan the live DOM for interactive elements that the accessibility snapshot missed.
  *
- * **What it finds:** Elements matching standard interactive selectors that do *not*
- * already have an `aria-ref` attribute. Shadow roots are traversed recursively so
- * web-component-based UIs are discoverable too. Elements with no identifying
- * attributes (`id` or `data-*`) are skipped.
+ * **What it finds:** Elements matching standard interactive selectors. Shadow roots are
+ * traversed recursively so web-component-based UIs are discoverable too. Elements with no
+ * identifying attributes (`id` or `data-*`) are skipped.
  *
- * **What it does:** Stamps `data-bc-ref=eN` on each found element so that
- * `refLocator()` can later resolve the ref via `page.locator('[data-bc-ref="eN"]')`.
- * Any `data-bc-ref` attributes left over from a previous enrichment pass are
- * cleared at the start of the scan so stale stamps cannot collide with new refs.
+ * **What it does:** Each found element keeps its `data-bc-ref` stamp from an earlier snapshot
+ * when that stamp is still one of this document's enrichment refs, and gets a fresh ref
+ * otherwise. Stamps that are not enrichment refs are removed from the document. Elements the
+ * caller pairs with an aria line get no line and no ref; the line carries their id and data-*.
  *
- * @param page       Playwright page (must have completed its AI snapshot first)
- * @param startRef   Next unused ref counter (continue from the a11y snapshot's max)
- * @param scope      Optional rootSelector / frameSelector to scope the scan
+ * @param page   Playwright page (must have completed its AI snapshot first)
+ * @param scope  Optional root / frame scope, the registry capture to join and the aria pairing
  */
 export async function enrichSnapshotFromDom(
   page: Page,
-  startRef: number,
-  scope?: EnrichmentScope,
-): Promise<{ lines: string[]; refs: RoleRefs }> {
-  const rootSelector = scope?.rootSelector?.trim() ?? '';
-  const frameSelector = scope?.frameSelector?.trim() ?? '';
+  scope: EnrichmentScope = {},
+): Promise<{ lines: string[]; refs: RoleRefs; items: EnrichedLine[] }> {
+  const rootSelector = scope.rootSelector?.trim() ?? '';
+  const frameSelector = scope.frameSelector?.trim() ?? '';
+  const deadline = scope.deadline ?? createActionDeadline(5000);
+  const race = <T>(work: Promise<T>, onLate?: (value: T) => void): Promise<T> =>
+    raceDeadline(work, deadline, { signal: scope.signal, onLate });
 
-  let context: Page | Frame = scope?.frame ?? page;
-  if (!scope?.frame && frameSelector !== '') {
+  let context: Page | Frame = scope.frame ?? page;
+  if (!scope.frame && frameSelector !== '') {
     const handle = await page.$(frameSelector);
     const frame = handle ? await handle.contentFrame() : null;
     if (handle) await handle.dispose();
-    if (!frame) return { lines: [], refs: {} };
+    if (!frame) return { lines: [], refs: {}, items: [] };
     context = frame;
   }
+  const frame = scope.frame ?? (context === page ? page.mainFrame() : (context as Frame));
+  const registry = refRegistryFor(page);
+  const { epoch } = await registry.documentEpoch(frame, race);
+  const reusable = registry.domStamps(frame, epoch);
+  const nonce = randomUUID();
 
-  const scanned = await context.evaluate(
-    (args: {
-      selector: string;
-      rootSelector: string;
-      counter: number;
-      maxElements: number;
-      maxDataAttrs: number;
-      skipNativeMarkedElements: boolean;
-    }): DomEnrichedElement[] => {
-      const scanRoot: ParentNode | null =
-        args.rootSelector !== '' ? document.querySelector(args.rootSelector) : document;
-      if (!scanRoot) return [];
-
-      // Clear stale stamps document-wide so re-used ref numbers can't match
-      // elements left over outside the current scope.
-      document.querySelectorAll('[data-bc-ref]').forEach((prev) => {
-        prev.removeAttribute('data-bc-ref');
-      });
-
-      const results: DomEnrichedElement[] = [];
-      let counter = args.counter;
-
-      const processElement = (el: Element): void => {
-        if (results.length >= args.maxElements) return;
-        if (el.hasAttribute('aria-ref') || (args.skipNativeMarkedElements && el.hasAttribute('data-browserclaw-ref')))
-          return;
-
-        const id = (el as HTMLElement).id;
-
-        const dataAttrs: { name: string; value: string }[] = [];
-        for (let i = 0; i < el.attributes.length && dataAttrs.length < args.maxDataAttrs; i++) {
-          const attr = el.attributes.item(i);
-          if (
-            attr &&
-            attr.name.startsWith('data-') &&
-            attr.name !== 'data-bc-ref' &&
-            attr.name !== 'data-browserclaw-ref' &&
-            !attr.name.startsWith('data-browserclaw-capture-')
-          ) {
-            dataAttrs.push({ name: attr.name, value: attr.value });
-          }
+  const scanned = await race(
+    context.evaluate(
+      (args: ScanArgs): DomEnrichedElement[] => {
+        const reusable = new Set(args.reusable);
+        // Stamps that are not this document's enrichment refs go first, inside open shadow roots too.
+        const roots: ParentNode[] = [document];
+        for (const root of roots) {
+          root.querySelectorAll('*').forEach((el) => {
+            const stamp = el.getAttribute(args.stamp);
+            if (stamp !== null && !reusable.has(stamp)) el.removeAttribute(args.stamp);
+            if (el.shadowRoot) roots.push(el.shadowRoot);
+          });
         }
 
-        if (id === '' && dataAttrs.length === 0) return;
+        const scanRoot: ParentNode | null =
+          (args.rootHandle as ParentNode | null) ??
+          (args.rootSelector !== '' ? document.querySelector(args.rootSelector) : document);
+        if (!scanRoot) return [];
 
-        const ariaHidden = el.getAttribute('aria-hidden');
-        if (ariaHidden !== null && ariaHidden !== 'false') return;
-        const style = window.getComputedStyle(el as HTMLElement);
-        if (style.display === 'none' || style.visibility === 'hidden') return;
-        const rect = (el as HTMLElement).getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return;
+        const found: { el: Element; info: Omit<DomEnrichedElement, 'ref'> }[] = [];
 
-        const ref = `e${String(counter++)}`;
-        el.setAttribute('data-bc-ref', ref);
+        const processElement = (el: Element): void => {
+          if (found.length >= args.maxElements) return;
+          if (args.skipNativeMarkedElements && /^e\d+$/.test(el.getAttribute(args.marker) ?? '')) return;
 
-        results.push({
-          ref,
-          tagName: el.tagName.toLowerCase(),
-          explicitRole: el.getAttribute('role'),
-          id,
-          inputType: el.getAttribute('type'),
-          autocomplete: el.getAttribute('autocomplete'),
-          dataAttrs,
-        });
-      };
+          const id = (el as HTMLElement).id;
 
-      const walk = (root: ParentNode): void => {
-        if (results.length >= args.maxElements) return;
-        root.querySelectorAll('*').forEach((el) => {
-          if (results.length >= args.maxElements) return;
-          if (el.matches(args.selector)) processElement(el);
-          const sr = (el as HTMLElement).shadowRoot;
-          if (sr) walk(sr);
-        });
-      };
+          const dataAttrs: { name: string; value: string }[] = [];
+          for (let i = 0; i < el.attributes.length && dataAttrs.length < args.maxDataAttrs; i++) {
+            const attr = el.attributes.item(i);
+            if (
+              attr &&
+              attr.name.startsWith('data-') &&
+              attr.name !== args.stamp &&
+              attr.name !== args.marker &&
+              attr.name !== args.axMarker &&
+              !attr.name.startsWith('data-browserclaw-capture-')
+            ) {
+              dataAttrs.push({ name: attr.name, value: attr.value });
+            }
+          }
 
-      walk(scanRoot);
-      return results;
-    },
-    {
-      selector: INTERACTIVE_SELECTOR,
-      rootSelector,
-      counter: startRef,
-      maxElements: MAX_ENRICHED_ELEMENTS,
-      maxDataAttrs: MAX_DATA_ATTRS_PER_ELEMENT,
-      skipNativeMarkedElements: scope?.skipNativeMarkedElements === true,
-    },
+          if (id === '' && dataAttrs.length === 0) return;
+
+          const ariaHidden = el.getAttribute('aria-hidden');
+          if (ariaHidden !== null && ariaHidden !== 'false') return;
+          const style = window.getComputedStyle(el as HTMLElement);
+          if (style.display === 'none' || style.visibility === 'hidden') return;
+          const rect = (el as HTMLElement).getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) return;
+
+          const size = Number(el.getAttribute('size') ?? '0');
+          found.push({
+            el,
+            info: {
+              tagName: el.tagName.toLowerCase(),
+              explicitRole: el.getAttribute('role'),
+              id,
+              inputType: el.getAttribute('type'),
+              autocomplete: el.getAttribute('autocomplete'),
+              dataAttrs,
+              ...(el.hasAttribute('multiple') ? { multiple: true } : {}),
+              ...(Number.isFinite(size) && size > 0 ? { size } : {}),
+              ...(el.hasAttribute('list') ? { hasList: true } : {}),
+              rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+            },
+          });
+        };
+
+        const walk = (root: ParentNode): void => {
+          if (found.length >= args.maxElements) return;
+          root.querySelectorAll('*').forEach((el) => {
+            if (found.length >= args.maxElements) return;
+            if (el.matches(args.selector)) processElement(el);
+            const sr = (el as HTMLElement).shadowRoot;
+            if (sr) walk(sr);
+          });
+        };
+
+        walk(scanRoot);
+        // A stamp keeps its ref only on the one element carrying it; copies of a stamp all get fresh refs.
+        const carriers = new Map<string, number>();
+        for (const { el } of found) {
+          const stamp = el.getAttribute(args.stamp) ?? '';
+          if (reusable.has(stamp)) carriers.set(stamp, (carriers.get(stamp) ?? 0) + 1);
+        }
+        let fresh = 0;
+        const results: DomEnrichedElement[] = [];
+        for (const { el, info } of found) {
+          const stamp = el.getAttribute(args.stamp) ?? '';
+          if (reusable.has(stamp) && carriers.get(stamp) === 1) {
+            results.push({ ...info, ref: stamp });
+            continue;
+          }
+          const ref = `${args.nonce}:${String(fresh++)}`;
+          el.setAttribute(args.stamp, ref);
+          results.push({ ...info, ref });
+        }
+        return results;
+      },
+      {
+        selector: INTERACTIVE_SELECTOR,
+        rootSelector,
+        rootHandle: scope.rootHandle ?? null,
+        maxElements: MAX_ENRICHED_ELEMENTS,
+        maxDataAttrs: MAX_DATA_ATTRS_PER_ELEMENT,
+        skipNativeMarkedElements: scope.skipNativeMarkedElements === true,
+        reusable,
+        nonce,
+        stamp: DOM_REF_STAMP_ATTRIBUTE,
+        marker: BROWSER_REF_MARKER_ATTRIBUTE,
+        axMarker: AX_REF_MARKER_ATTRIBUTE,
+      },
+    ),
   );
 
   // The scan ran in the page's JavaScript world. A ref it returns goes into selectors and the snapshot's ref map, so
-  // it must be the one issued for that position; a data value is kept only when a selector, matched outside that
-  // world, finds an ordinary element that carries this stamp and that value. A stamp alone can be stale or shared.
-  const elements = scanned.filter((el, index) => el.ref === `e${String(startRef + index)}`);
+  // it must be a stamp this document may keep, carried once, or a later placeholder the scan was told to write; a
+  // data value is kept only when a selector, matched outside that world, finds an ordinary element that carries this
+  // stamp and that value. A stamp alone can be stale or shared.
+  const reusableSet = new Set(reusable);
+  const kept = new Set<string>();
+  let nextPlaceholder = 0;
+  const elements = scanned.filter((el) => {
+    const placeholder = el.ref.startsWith(`${nonce}:`) ? Number(el.ref.slice(nonce.length + 1)) : NaN;
+    if (
+      Number.isInteger(placeholder) &&
+      placeholder >= nextPlaceholder &&
+      el.ref === `${nonce}:${String(placeholder)}`
+    ) {
+      nextPlaceholder = placeholder + 1;
+      return true;
+    }
+    if (!reusableSet.has(el.ref) || kept.has(el.ref)) return false;
+    kept.add(el.ref);
+    return true;
+  });
+  if (elements.length !== scanned.length)
+    console.warn(
+      `[browserclaw] dropped ${String(scanned.length - elements.length)} enrichment result(s) whose stamp did not match`,
+    );
   let warned = false;
   const carried = async (ref: string, attrs: DomEnrichedElement['dataAttrs']): Promise<boolean> => {
     const selector = `[data-bc-ref="${ref}"]${attrs.map(carriesValue).join('')}${ORDINARY_FIELD_SELECTOR}`;
     // A query that enters shadow roots walks the whole document, so it runs only when the plain one finds nothing.
     for (const engine of ['css:light', 'css']) {
       const found = await Promise.resolve()
-        .then(() => context.locator(`${engine}=${selector}`).count())
+        .then(() => race(context.locator(`${engine}=${selector}`).count()))
         .catch((error: unknown) => {
           // The message can quote the selector, which carries the data values.
           if (!warned)
@@ -350,24 +471,64 @@ export async function enrichSnapshotFromDom(
         );
       }),
   );
-  return buildDomEnrichedLines(elements);
-}
 
-// ── Counter helper ──
-
-/**
- * Return the next available ref counter given an existing ref map.
- * Enriched refs continue the sequence seamlessly (e.g. if the a11y snapshot
- * used e1–e12, enriched refs start at e13).
- */
-export function nextRefCounter(refs: RoleRefs): number {
-  let max = 0;
-  for (const key of Object.keys(refs)) {
-    if (!/^e\d+$/.test(key)) continue;
-    const n = Number.parseInt(key.slice(1), 10);
-    if (!Number.isNaN(n) && n > max) max = n;
+  const capture = scope.capture ?? registry.beginCapture({ complete: false, namespace: 'e' });
+  const rename: Record<string, string> = {};
+  const remove: string[] = [];
+  const listed: DomEnrichedElement[] = [];
+  for (const el of elements) {
+    const placeholder = el.ref.startsWith(`${nonce}:`);
+    if (scope.pair?.(el) === true) {
+      if (!placeholder) {
+        remove.push(el.ref);
+        capture.retire(el.ref);
+      }
+      continue;
+    }
+    const id = placeholder ? allocateRefId() : el.ref;
+    capture.register({
+      kind: 'dom',
+      frame,
+      epoch,
+      identity: id,
+      id,
+      info: { role: enrichmentRole(el), selector: `[${DOM_REF_STAMP_ATTRIBUTE}="${id}"]` },
+    });
+    if (placeholder) rename[el.ref] = id;
+    listed.push({ ...el, ref: id });
   }
-  return max + 1;
+  if (Object.keys(rename).length > 0 || remove.length > 0 || nextPlaceholder > 0) {
+    await race(
+      context.evaluate(
+        (args: { stamp: string; nonce: string; rename: Record<string, string>; remove: string[] }) => {
+          const remove = new Set(args.remove);
+          const roots: ParentNode[] = [document];
+          for (const root of roots) {
+            root.querySelectorAll('*').forEach((el) => {
+              const stamp = el.getAttribute(args.stamp);
+              if (stamp !== null) {
+                const renamed = Object.hasOwn(args.rename, stamp) ? args.rename[stamp] : undefined;
+                if (renamed !== undefined) el.setAttribute(args.stamp, renamed);
+                else if (remove.has(stamp) || stamp.startsWith(`${args.nonce}:`)) el.removeAttribute(args.stamp);
+              }
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+            });
+          }
+        },
+        { stamp: DOM_REF_STAMP_ATTRIBUTE, nonce, rename, remove },
+      ),
+    );
+  }
+  if (!scope.capture) capture.commit();
+  const built = buildDomEnrichedLines(listed);
+  return {
+    ...built,
+    items: listed.map((el, index) => ({
+      ref: el.ref,
+      line: built.lines[index],
+      ...(el.rect ? { rect: el.rect } : {}),
+    })),
+  };
 }
 
 // ── Merge helper ──

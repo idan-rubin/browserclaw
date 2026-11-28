@@ -89,6 +89,7 @@ export function buildNativeRoleSnapshot(
   nodes: AXNode[],
   rootBackendNodeId: number,
   options: Pick<SnapshotOptions, 'interactive' | 'compact' | 'maxDepth'> = {},
+  assignRef: (backendNodeId: number, info: RoleRefInfo) => string,
 ): NativeRoleSnapshot {
   const root = nodes.find((node) => node.backendDOMNodeId === rootBackendNodeId);
   if (!root) throw new Error('Snapshot root is no longer present in the accessibility tree; retry.');
@@ -120,9 +121,7 @@ export function buildNativeRoleSnapshot(
   }
 
   const counts = new Map<string, number>();
-  const refs: RoleRefs = {};
-  let nextRef = 1;
-  const backendRefs: NativeRoleSnapshot['backendRefs'] = [];
+  const eligible: { node: RoleNode; role: string }[] = [];
   for (const node of tree) {
     const role = node.role.toLowerCase();
     if (
@@ -134,21 +133,31 @@ export function buildNativeRoleSnapshot(
     const key = `${role}:${node.name}`;
     node.nth = counts.get(key) ?? 0;
     counts.set(key, node.nth + 1);
-    node.ref = `e${String(nextRef++)}`;
+    eligible.push({ node, role });
+  }
+  const refs: RoleRefs = {};
+  const backendRefs: NativeRoleSnapshot['backendRefs'] = [];
+  for (const { node, role } of eligible) {
+    // Only printed lines get an id, so a node the options leave out does not take a number.
+    if (options.maxDepth !== undefined && node.depth > options.maxDepth) continue;
+    if (options.interactive === true && !INTERACTIVE_ROLES.has(role) && role !== 'iframe') continue;
+    const backendNodeId = node.raw.backendDOMNodeId;
+    if (backendNodeId === undefined || backendNodeId <= 0)
+      throw new Error('Snapshot control has no DOM identity; retry.');
     const properties = new Map(node.raw.properties?.map(({ name, value }) => [name, value.value]));
     const info: RoleRefInfo = { role, ...(node.name ? { name: node.name } : {}), nth: node.nth, domMarker: true };
     if (properties.get('disabled') === true) info.disabled = true;
     const checked = properties.get('checked');
     if (checked === true || checked === 'true') info.checked = true;
     else if (checked === 'mixed') info.checked = 'mixed';
+    if (counts.get(`${role}:${node.name}`) === 1) delete info.nth;
+    node.ref = assignRef(backendNodeId, info);
     refs[node.ref] = info;
-    if (node.raw.backendDOMNodeId !== undefined && node.raw.backendDOMNodeId > 0)
-      backendRefs.push({ ref: node.ref, backendDOMNodeId: node.raw.backendDOMNodeId });
+    backendRefs.push({ ref: node.ref, backendDOMNodeId: backendNodeId });
   }
   const lines: string[] = [];
   for (const node of tree) {
     const role = node.role.toLowerCase();
-    if (node.ref !== undefined && counts.get(`${role}:${node.name}`) === 1) delete refs[node.ref].nth;
     if (node.transparent || (options.maxDepth !== undefined && node.depth > options.maxDepth)) continue;
     if (options.interactive === true && !INTERACTIVE_ROLES.has(role) && role !== 'iframe') continue;
     if (options.compact === true && STRUCTURAL_ROLES.has(role) && !node.name && node.ref === undefined) continue;

@@ -21,6 +21,7 @@ import {
   pageTargetId,
 } from './connection.js';
 import { ensurePageState } from './page-utils.js';
+import { RefRegistry } from './ref-registry.js';
 import { InvalidBrowserNavigationUrlError } from './security.js';
 
 function makePage(targetId: string | null) {
@@ -320,14 +321,14 @@ describe('exact target identity for lookup and tab mutations', () => {
       const fixture = makePage('T1');
       exposePages(connected.browser, [fixture.page]);
       const state = ensurePageState(fixture.page);
-      const refs = { e1: { role: 'button', name: 'Keep' } };
-      state.roleRefs = refs;
+      const refs = new RefRegistry();
+      state.refs = refs;
       await expect(getPageForTargetId({ cdpUrl: cdp.httpUrl, targetId: 'missing' })).rejects.toBeInstanceOf(
         BrowserTabNotFoundError,
       );
       expect(connected.browser.isConnected()).toBe(true);
       expect((await connectBrowser(cdp.httpUrl)).browser).toBe(connected.browser);
-      expect(ensurePageState(fixture.page).roleRefs).toBe(refs);
+      expect(ensurePageState(fixture.page).refs).toBe(refs);
       expect(cdp.connections).toBe(1);
     } finally {
       await disconnectBrowser();

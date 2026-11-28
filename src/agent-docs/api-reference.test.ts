@@ -58,7 +58,7 @@ describe('generateApiReference', () => {
     for (const e of ref.entries)
       for (const signature of e.signatures) expect(signature, e.name).not.toContain('| undefined');
     expect(entry('page.hover').signatures).toEqual([
-      'page.hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void>',
+      'page.hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ActionReceipt>',
     ]);
   });
 

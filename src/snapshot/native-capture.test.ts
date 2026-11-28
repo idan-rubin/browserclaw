@@ -53,7 +53,15 @@ function captureFixture(attach?: Promise<CDPSession>, documentRead?: Promise<unk
   const page = { context: () => ({ newCDPSession: () => attach ?? Promise.resolve(session) }) } as unknown as Page;
   const locator = { elementHandle: () => Promise.resolve({ evaluate, dispose }) } as unknown as Locator;
   const capture = () =>
-    captureNativeRoleSnapshot({ page, locator, remaining: () => 20, assertCurrent: () => undefined });
+    captureNativeRoleSnapshot({
+      page,
+      locator,
+      remaining: () => 20,
+      assertCurrent: () => undefined,
+      assignRef: (backendNodeId) => `e${String(backendNodeId)}`,
+      keep: () => [],
+      onLost: () => undefined,
+    });
   return { capture, attributes, dispose, evaluate, detach, session };
 }
 

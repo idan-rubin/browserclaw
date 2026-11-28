@@ -12,7 +12,11 @@ import type {
   GeolocationOptions,
   HttpCredentials,
   LaunchOptions,
+  MouseButtonOptions,
+  MouseMoveOptions,
+  MouseWheelOptions,
   ScreenshotOptions,
+  SelectOptions,
   SnapshotOptions,
   SsrfPolicy,
   TraceStartOptions,
@@ -48,7 +52,8 @@ const each = (check: OptionCheck): OptionCheck => ({ each: check });
 const BATCH: OptionCheck = { batch: true };
 
 type BatchKind = BatchAction['kind'];
-type BatchVariant<K extends BatchKind> = Extract<BatchAction, { kind: K }>;
+type VariantOf<A, K> = A extends { kind: infer Kind } ? (K extends Kind ? A : never) : never;
+type BatchVariant<K extends BatchKind> = VariantOf<BatchAction, K>;
 type BatchFillField = BatchVariant<'fill'>['fields'][number];
 
 const SSRF_POLICY_KEYS: OptionKeys<SsrfPolicy> = {
@@ -76,6 +81,10 @@ const CLICK_KEYS: OptionKeys<ClickOptions> = {
 
 const UPLOAD_KEYS: OptionKeys<UploadOptions> = { timeoutMs: '?', signal: '?', browserFilesystemLocal: '?' };
 
+const MOUSE_BUTTON_KEYS: OptionKeys<MouseButtonOptions> = { button: '?', clickCount: '?', signal: '?' };
+
+const KEY_TRANSITION_KEYS: OptionKeys<PageOpts<'keyDown', 1>> & OptionKeys<PageOpts<'keyUp', 1>> = { signal: '?' };
+
 const HISTORY_KEYS: OptionKeys<PageOpts<'reload', 0>> &
   OptionKeys<PageOpts<'goBack', 0>> &
   OptionKeys<PageOpts<'goForward', 0>> = { timeoutMs: '?' };
@@ -91,6 +100,12 @@ export const BATCH_ACTION_KEYS: { readonly [K in BatchKind]: OptionKeys<BatchVar
     targetId: '?',
     signal: '?',
   },
+  mouseMove: { kind: '', x: '', y: '', steps: '?', targetId: '?', signal: '?' },
+  mouseDown: { kind: '', button: '?', clickCount: '?', targetId: '?', signal: '?' },
+  mouseUp: { kind: '', button: '?', clickCount: '?', targetId: '?', signal: '?' },
+  mouseWheel: { kind: '', deltaX: '', deltaY: '', x: '?', y: '?', targetId: '?', signal: '?' },
+  keyDown: { kind: '', key: '', targetId: '?', signal: '?' },
+  keyUp: { kind: '', key: '', targetId: '?', signal: '?' },
   click: {
     kind: '',
     ref: '?',
@@ -134,6 +149,7 @@ export const BATCH_ACTION_KEYS: { readonly [K in BatchKind]: OptionKeys<BatchVar
     text: '?',
     textGone: '?',
     selector: '?',
+    state: '?',
     url: '?',
     loadState: '?',
     fn: '?',
@@ -173,6 +189,9 @@ export const OPTION_SPECS = {
         refsMode: '?',
         waitForHydration: '?',
         minInteractiveRefs: '?',
+        scope: '?',
+        root: '?',
+        locators: '?',
       }),
     ],
   },
@@ -186,13 +205,26 @@ export const OPTION_SPECS = {
     call: 'page.mouseClick(x, y, options?)',
     args: [null, null, keys<PageOpts<'mouseClick', 2>>({ button: '?', clickCount: '?', delayMs: '?', signal: '?' })],
   },
+  'page.mouseMove': {
+    call: 'page.mouseMove(x, y, options?)',
+    args: [null, null, keys<MouseMoveOptions>({ steps: '?', signal: '?' })],
+  },
+  'page.mouseDown': { call: 'page.mouseDown(options?)', args: [{ keys: MOUSE_BUTTON_KEYS }] },
+  'page.mouseUp': { call: 'page.mouseUp(options?)', args: [{ keys: MOUSE_BUTTON_KEYS }] },
+  'page.mouseWheel': {
+    call: 'page.mouseWheel(deltaX, deltaY, options?)',
+    args: [null, null, keys<MouseWheelOptions>({ x: '?', y: '?', signal: '?' })],
+  },
   'page.pressAndHold': {
     call: 'page.pressAndHold(x, y, options?)',
-    args: [null, null, keys<PageOpts<'pressAndHold', 2>>({ delay: '?', holdMs: '?' })],
+    args: [null, null, keys<PageOpts<'pressAndHold', 2>>({ delay: '?', holdMs: '?', signal: '?' })],
   },
   'page.clickByText': {
     call: 'page.clickByText(text, options?)',
-    args: [null, keys<PageOpts<'clickByText', 1>>({ exact: '?', button: '?', modifiers: '?', timeoutMs: '?' })],
+    args: [
+      null,
+      keys<PageOpts<'clickByText', 1>>({ exact: '?', index: '?', button: '?', modifiers: '?', timeoutMs: '?' }),
+    ],
   },
   'page.clickByRole': {
     call: 'page.clickByRole(role, name?, options?)',
@@ -205,6 +237,10 @@ export const OPTION_SPECS = {
   'page.hover': {
     call: 'page.hover(ref, options?)',
     args: [null, keys<PageOpts<'hover', 1>>({ timeoutMs: '?', signal: '?' })],
+  },
+  'page.select': {
+    call: 'page.select(ref, values, options?)',
+    args: [null, null, keys<SelectOptions>({ timeoutMs: '?', signal: '?' })],
   },
   'page.drag': {
     call: 'page.drag(startRef, endRef, options?)',
@@ -233,6 +269,8 @@ export const OPTION_SPECS = {
     call: 'page.press(key, options?)',
     args: [null, keys<PageOpts<'press', 1>>({ delayMs: '?', signal: '?' })],
   },
+  'page.keyDown': { call: 'page.keyDown(key, options?)', args: [null, { keys: KEY_TRANSITION_KEYS }] },
+  'page.keyUp': { call: 'page.keyUp(key, options?)', args: [null, { keys: KEY_TRANSITION_KEYS }] },
   'page.insertText': {
     call: 'page.insertText(text, options?)',
     args: [null, keys<PageOpts<'insertText', 1>>({ signal: '?' })],
@@ -253,6 +291,7 @@ export const OPTION_SPECS = {
         text: '?',
         textGone: '?',
         selector: '?',
+        state: '?',
         url: '?',
         loadState: '?',
         fn: '?',

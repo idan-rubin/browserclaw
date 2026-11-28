@@ -316,7 +316,14 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
       const started = Date.now();
       await expect(
         navigateViaPlaywright({ cdpUrl, url: `${allowed}/hang`, ssrfPolicy: strict, timeoutMs: 1000 }),
-      ).rejects.toThrow(/Timeout 1000ms exceeded/);
+      ).rejects.toMatchObject({
+        name: 'NavigationTimeoutError',
+        action: 'goto',
+        committed: false,
+        stopped: true,
+        currentUrl: `${allowed}/`,
+        timeoutMs: 1000,
+      });
       expect(Date.now() - started).toBeLessThan(8000);
       const answered = await Promise.race([
         page.evaluate(() => document.querySelector('p')?.textContent),

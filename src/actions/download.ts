@@ -8,7 +8,8 @@ import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import {
   getPageForTargetId,
   ensurePageState,
-  refLocator,
+  resolveRefLocator,
+  createActionDeadline,
   toAIFriendlyError,
   normalizeTimeoutMs,
   bumpDownloadArmId,
@@ -305,13 +306,14 @@ export async function downloadViaPlaywright(opts: {
 
   let admission: { armId: number; waiter: ReturnType<typeof createPageDownloadWaiter> } | undefined;
   try {
-    const locator = refLocator(page, opts.ref);
+    const deadline = createActionDeadline(timeout);
     await assertInteractionNavigationCompletedSafely({
       ...opts,
       page,
       previousUrl: page.url(),
-      action: () => {
+      action: async () => {
         opts.signal?.throwIfAborted();
+        const { locator } = await resolveRefLocator(page, opts.ref, { deadline, signal: opts.signal });
         const armId = bumpDownloadArmId(state);
         state.armIdDownload = armId;
         const waiter = createPageDownloadWaiter(page, state, timeout, {
@@ -319,7 +321,7 @@ export async function downloadViaPlaywright(opts: {
           cancelOnError: () => state.armIdDownload === armId,
         });
         admission = { armId, waiter };
-        return locator.click({ timeout, signal: waiter.signal });
+        await locator.click({ timeout: deadline.remaining(), signal: waiter.signal });
       },
     });
   } catch (err) {

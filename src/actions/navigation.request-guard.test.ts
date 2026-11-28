@@ -304,24 +304,20 @@ describe('interaction request policy enforcement', () => {
     expect(isBlockedPageRef('http://localhost:39991', page)).toBe(true);
   });
 
-  it('keeps the request guard through delayed navigation after the action settles', async () => {
+  it('hands a timer-delayed navigation to the standing fence after the action settles', async () => {
     const { page, dispatch } = fixture();
-    let delayed: Promise<unknown> | undefined;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await expect(
       assertInteractionNavigationCompletedSafely({
         cdpUrl: 'http://localhost:39992',
         page,
         previousUrl: page.url(),
-        action: () => {
-          setTimeout(() => {
-            delayed = dispatch('http://127.0.0.1/private');
-          }, 10);
-          return Promise.resolve();
-        },
+        action: () => Promise.resolve(),
       }),
-    ).rejects.toBeInstanceOf(InvalidBrowserNavigationUrlError);
-    await delayed;
+    ).resolves.toBeUndefined();
+    expect(await dispatch('http://127.0.0.1/private')).toEqual({ continued: false, errorReason: 'BlockedByClient' });
     expect(page.url()).toBe('about:blank');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('stopped a document the page requested between'));
   });
 
   it('keeps the tab navigable under its policy after a cleanup failure', async () => {

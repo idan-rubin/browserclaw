@@ -9,11 +9,17 @@ describe('formatter-owned snapshot refs and quoted names', () => {
       for (const source of ['', '- generic', '- text "No controls"']) {
         expect(buildSnapshot(source, { compact: true })).toEqual({ snapshot: '(empty)', refs: {} });
       }
-      const control = buildSnapshot('- button "Save"', { compact: true });
-      expect(control.snapshot).toBe('- button "Save" [ref=e1]');
-      expect(control.refs.e1).toMatchObject({ role: 'button', name: 'Save' });
     },
   );
+
+  it('keeps a control after compact filtering', () => {
+    const role = buildRoleSnapshotFromAriaSnapshot('- button "Save"', { compact: true });
+    expect(role.snapshot).toBe('- button "Save" [ref=e1]');
+    expect(role.refs.e1).toMatchObject({ role: 'button', name: 'Save' });
+    const aria = buildRoleSnapshotFromAiSnapshot('- button "Save" [ref=e7]', { compact: true });
+    expect(aria.snapshot).toBe('- button "Save" [ref=e7]');
+    expect(aria.refs.e7).toMatchObject({ role: 'button', name: 'Save' });
+  });
 
   it.each([false, true])('preserves escaped and YAML-quoted names (interactive=%s)', (interactive) => {
     const source = [
@@ -34,8 +40,7 @@ describe('formatter-owned snapshot refs and quoted names', () => {
     expect(result.refs.e999).toBeUndefined();
     expect(result.refs.e888).toBeUndefined();
     expect(result.refs.e4.name).toBe('Real');
-    expect(result.refs.e5.name).toBe('[ref=e888]');
-    expect(Object.keys(result.refs)).toEqual(['e5', 'e4']);
+    expect(Object.keys(result.refs)).toEqual(['e4']);
   });
 
   it('preserves native frame-prefixed and numeric refs instead of generating replacements', () => {
@@ -172,10 +177,10 @@ describe('buildRoleSnapshotFromAiSnapshot', () => {
       expect(refs.e3).toEqual({ role: 'textbox', name: 'Expiration date' });
     });
 
-    it('keeps the value when the ref is generated', () => {
+    it('keeps the value of a field the capture gave no ref', () => {
       const source = ['- textbox "Amount":', '  - /placeholder: 0.00', '  - text: 147.50'].join('\n');
       const { snapshot } = buildRoleSnapshotFromAiSnapshot(source, { interactive: true });
-      expect(snapshot).toBe('- textbox "Amount" [ref=e1]: 147.50');
+      expect(snapshot).toBe('- textbox "Amount": 147.50');
     });
 
     it('leaves an empty field with only a placeholder untouched', () => {
@@ -210,20 +215,15 @@ describe('buildRoleSnapshotFromAiSnapshot', () => {
       expect(snapshot).not.toContain('"undefined"');
     });
 
-    it('does not store name:"undefined" in refs for nameless generated-ref elements', () => {
-      const input = '- button';
-      const { refs } = buildRoleSnapshotFromAiSnapshot(input);
-      const ref = Object.values(refs)[0];
-      expect(ref).toBeDefined();
-      expect(ref.name).toBeUndefined();
-      expect(ref.name).not.toBe('undefined');
+    it('does not invent a ref for a nameless line without one', () => {
+      const { refs } = buildRoleSnapshotFromAiSnapshot('- button');
+      expect(refs).toEqual({});
     });
 
-    it('correctly includes name when present in generated-ref path', () => {
-      const input = '- button "Submit"';
-      const { snapshot, refs } = buildRoleSnapshotFromAiSnapshot(input);
-      expect(snapshot).toContain('"Submit"');
-      expect(Object.values(refs)[0].name).toBe('Submit');
+    it('keeps the name of a line without a ref', () => {
+      const { snapshot, refs } = buildRoleSnapshotFromAiSnapshot('- button "Submit"');
+      expect(snapshot).toBe('- button "Submit"');
+      expect(refs).toEqual({});
     });
 
     it('preserves existing aria refs and does not emit "undefined" for nameless elements with ref', () => {
@@ -253,13 +253,14 @@ describe('buildRoleSnapshotFromAiSnapshot', () => {
       expect(refs.e42.name).toBe('Go');
     });
 
-    it('generates refs for interactive elements that lack one', () => {
+    it('does not generate refs when every interactive line has an id', () => {
       const input = ['- button "A" [ref=e10]', '- button "B"'].join('\n');
-      const { refs } = buildRoleSnapshotFromAiSnapshot(input);
-      expect(refs.e10).toBeDefined();
-      // Generated ref should be e11 (max existing + 1)
-      expect(refs.e11).toBeDefined();
-      expect(refs.e11.name).toBe('B');
+      for (const options of [{}, { interactive: true }, { compact: true }]) {
+        const { snapshot, refs } = buildRoleSnapshotFromAiSnapshot(input, options);
+        expect(Object.keys(refs)).toEqual(['e10']);
+        expect(snapshot).toContain('- button "B"');
+        expect(snapshot).not.toContain('e11');
+      }
     });
 
     it('does not store an undefined name for a ref line with no accessible name', () => {
@@ -280,5 +281,35 @@ describe('unnamed content/landmark roles do not get refs', () => {
   it('assigns a ref to a named landmark role', () => {
     const { refs } = buildRoleSnapshotFromAriaSnapshot('- navigation "Primary"');
     expect(Object.values(refs).some((r) => r.role === 'navigation' && r.name === 'Primary')).toBe(true);
+  });
+});
+
+describe('pointer targets under interactive and compact', () => {
+  const source = [
+    '- generic [ref=e1] [cursor=pointer]: Open menu',
+    '- generic [ref=e2] [cursor=pointer]',
+    '- columnheader "Price" [ref=e3] [cursor=pointer]',
+    '- generic [cursor=pointer]: No ref',
+    '- generic [ref=e4]: page says [cursor=pointer]',
+    '- generic [ref=e5] [cursor=pointer]:',
+    '  - text: Nested label',
+  ].join('\n');
+
+  it('keeps a pointer line with a ref and a name or text under interactive', () => {
+    const { snapshot, refs } = buildRoleSnapshotFromAiSnapshot(source, { interactive: true });
+    expect(snapshot.split('\n')).toEqual([
+      '- generic [ref=e1] [cursor=pointer]: Open menu',
+      '- columnheader "Price" [ref=e3] [cursor=pointer]',
+      '- generic [ref=e5] [cursor=pointer]: Nested label',
+    ]);
+    expect(Object.keys(refs)).toEqual(['e1', 'e3', 'e5']);
+  });
+
+  it('keeps an unnamed structural pointer line with a ref under compact', () => {
+    const { snapshot } = buildRoleSnapshotFromAiSnapshot(
+      ['- group [ref=e7] [cursor=pointer]:', '  - img "Logo" [ref=e8]', '- group:', '  - text: plain'].join('\n'),
+      { compact: true },
+    );
+    expect(snapshot).toContain('- group [ref=e7] [cursor=pointer]:');
   });
 });

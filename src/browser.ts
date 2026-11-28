@@ -17,6 +17,9 @@ import { evaluateViaPlaywright, evaluateInAllFramesViaPlaywright, type FrameEval
 import {
   clickViaPlaywright,
   mouseClickViaPlaywright,
+  mouseMoveViaPlaywright,
+  mouseButtonViaPlaywright,
+  mouseWheelViaPlaywright,
   pressAndHoldViaCdp,
   clickByTextViaPlaywright,
   clickByRoleViaPlaywright,
@@ -32,7 +35,7 @@ import {
   armFileUploadViaPlaywright,
   uploadViaPlaywright,
 } from './actions/interaction.js';
-import { pressKeyViaPlaywright, insertTextViaPlaywright } from './actions/keyboard.js';
+import { pressKeyViaPlaywright, insertTextViaPlaywright, keyTransitionViaPlaywright } from './actions/keyboard.js';
 import {
   navigateViaPlaywright,
   traverseHistoryViaPlaywright,
@@ -93,11 +96,17 @@ import type {
   ConnectOptions,
   SnapshotResult,
   SnapshotOptions,
+  SnapshotScope,
   AriaSnapshotResult,
   BrowserTab,
   FormField,
   ClickOptions,
   TypeOptions,
+  SelectOptions,
+  MouseButtonOptions,
+  MouseMoveOptions,
+  MouseWheelOptions,
+  ActionReceipt,
   WaitOptions,
   ScreenshotOptions,
   ConsoleMessage,
@@ -124,6 +133,30 @@ import type {
   ExitReason,
   RunTelemetry,
 } from './types.js';
+
+// Adapted from ego lite (MIT): src/page-model.ts
+function validateSnapshotScope(opts: SnapshotOptions = {}): SnapshotScope {
+  const { root, scope } = opts;
+  if (scope !== undefined && !['full_page', 'viewport', 'subtree'].includes(scope))
+    throw new Error(`Unknown snapshot scope ${JSON.stringify(scope)}: use "full_page", "viewport" or "subtree".`);
+  if (root !== undefined && (scope === 'full_page' || scope === 'viewport'))
+    throw new Error(`root lists one element's subtree; it cannot be combined with scope "${scope}".`);
+  if (scope === 'subtree' && root === undefined)
+    throw new Error('scope "subtree" needs a root ref, e.g. { root: "e12" }.');
+  if (root !== undefined && !/^e\d+$/.test(root))
+    throw new Error(`root must be a ref from an earlier snapshot, like "e12" (got ${JSON.stringify(root)}).`);
+  if (
+    root !== undefined &&
+    ((opts.selector !== undefined && opts.selector !== '') ||
+      (opts.frameSelector !== undefined && opts.frameSelector !== ''))
+  )
+    throw new Error('root cannot be combined with selector or frameSelector.');
+  if (scope === 'viewport' && opts.mode === 'role' && opts.refsMode !== 'aria')
+    throw new Error('scope "viewport" needs the default aria snapshot; role mode supports "full_page" and "subtree".');
+  if (opts.locators === true && opts.mode === 'role' && opts.refsMode !== 'aria')
+    throw new Error('locators needs the default aria snapshot; role mode does not print locator hints.');
+  return root !== undefined ? 'subtree' : (scope ?? 'full_page');
+}
 
 /**
  * Represents a single browser page/tab with ref-based automation.
@@ -255,10 +288,17 @@ export class CrawlPage {
    *
    * // Role-based mode (uses native DOM identity resolution)
    * const result = await page.snapshot({ mode: 'role' });
+   *
+   * // Only what is on screen, ending with a line that says whether more is above or below
+   * const onScreen = await page.snapshot({ scope: 'viewport', interactive: true });
+   *
+   * // One container and its descendants (a ref from an earlier snapshot)
+   * const dialog = await page.snapshot({ root: 'e12' });
    * ```
    */
   async snapshot(opts?: SnapshotOptions): Promise<SnapshotResult> {
     assertKnownOptions('page.snapshot', opts);
+    const scope = validateSnapshotScope(opts);
     if (opts?.mode === 'role') {
       return snapshotRole({
         cdpUrl: this.cdpUrl,
@@ -266,6 +306,9 @@ export class CrawlPage {
         selector: opts.selector,
         frameSelector: opts.frameSelector,
         refsMode: opts.refsMode,
+        scope,
+        root: opts.root,
+        locators: opts.locators,
         signal: opts.signal,
         timeoutMs: opts.timeoutMs,
         maxChars: opts.maxChars,
@@ -297,6 +340,9 @@ export class CrawlPage {
         maxDepth: opts?.maxDepth,
         waitForHydration: opts?.waitForHydration,
         minInteractiveRefs: opts?.minInteractiveRefs,
+        scope,
+        root: opts?.root,
+        locators: opts?.locators,
       },
       ssrfPolicy: this.ssrfPolicy,
     });
@@ -328,7 +374,7 @@ export class CrawlPage {
   /**
    * Click an element by ref.
    *
-   * @param ref - Ref ID from a snapshot (e.g. `'e1'`)
+   * @param ref - A ref from `snapshot()` (`'e1'`), or a locator hint from `snapshot({ locators: true })` (`'loc=…'`)
    * @param opts - Click options (double-click, button, modifiers)
    *
    * @example
@@ -339,7 +385,7 @@ export class CrawlPage {
    * await page.click('e4', { modifiers: ['Control'] });
    * ```
    */
-  async click(ref: string, opts?: ClickOptions): Promise<void> {
+  async click(ref: string, opts?: ClickOptions): Promise<ActionReceipt> {
     assertKnownOptions('page.click', ref, opts);
     return clickViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -370,7 +416,7 @@ export class CrawlPage {
    * await page.clickBySelector('.modal .close', { button: 'right' });
    * ```
    */
-  async clickBySelector(selector: string, opts?: ClickOptions): Promise<void> {
+  async clickBySelector(selector: string, opts?: ClickOptions): Promise<ActionReceipt> {
     assertKnownOptions('page.clickBySelector', selector, opts);
     return clickViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -407,7 +453,7 @@ export class CrawlPage {
     x: number,
     y: number,
     opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number; delayMs?: number; signal?: AbortSignal },
-  ): Promise<void> {
+  ): Promise<ActionReceipt> {
     assertKnownOptions('page.mouseClick', x, y, opts);
     return mouseClickViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -423,6 +469,92 @@ export class CrawlPage {
   }
 
   /**
+   * Move the pointer to viewport coordinates, dispatching real mouse events.
+   *
+   * @param x - X coordinate in CSS pixels
+   * @param y - Y coordinate in CSS pixels
+   * @param opts - Options (steps: intermediate move events, 1–100)
+   */
+  async mouseMove(x: number, y: number, opts?: MouseMoveOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseMove', x, y, opts);
+    return mouseMoveViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      x,
+      y,
+      steps: opts?.steps,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /**
+   * Press a mouse button at the pointer position and keep it down until `mouseUp()`.
+   * Combine with `mouseMove()` for sliders, canvases and custom drags.
+   *
+   * @example
+   * ```ts
+   * await page.mouseMove(100, 200);
+   * await page.mouseDown();
+   * await page.mouseMove(300, 200, { steps: 10 });
+   * await page.mouseUp();
+   * ```
+   */
+  async mouseDown(opts?: MouseButtonOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseDown', opts);
+    return mouseButtonViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      direction: 'down',
+      button: opts?.button,
+      clickCount: opts?.clickCount,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /** Release a mouse button pressed with `mouseDown()`. */
+  async mouseUp(opts?: MouseButtonOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseUp', opts);
+    return mouseButtonViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      direction: 'up',
+      button: opts?.button,
+      clickCount: opts?.clickCount,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /**
+   * Scroll with a real wheel event, at the pointer position or at `opts.x`/`opts.y`.
+   * It scrolls whatever is under the pointer: a scrollable panel, a map or the page.
+   * Resolves after the scroll has applied.
+   *
+   * @param deltaX - Horizontal scroll in CSS pixels (positive scrolls right)
+   * @param deltaY - Vertical scroll in CSS pixels (positive scrolls down)
+   *
+   * @example
+   * ```ts
+   * await page.mouseWheel(0, 600, { x: 400, y: 300 });
+   * ```
+   */
+  async mouseWheel(deltaX: number, deltaY: number, opts?: MouseWheelOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseWheel', deltaX, deltaY, opts);
+    return mouseWheelViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      deltaX,
+      deltaY,
+      x: opts?.x,
+      y: opts?.y,
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /**
    * Press and hold at page coordinates using raw CDP events.
    *
    * Bypasses Playwright's automation layer by dispatching CDP
@@ -431,14 +563,19 @@ export class CrawlPage {
    *
    * @param x - X coordinate in CSS pixels
    * @param y - Y coordinate in CSS pixels
-   * @param opts - Options (delay: ms before press, holdMs: hold duration)
+   * @param opts - Options (delay: ms before press, at most 5000; holdMs: hold duration, at most 30000;
+   *   signal: aborting releases the button)
    *
    * @example
    * ```ts
    * await page.pressAndHold(400, 300, { delay: 150, holdMs: 5000 });
    * ```
    */
-  async pressAndHold(x: number, y: number, opts?: { delay?: number; holdMs?: number }): Promise<void> {
+  async pressAndHold(
+    x: number,
+    y: number,
+    opts?: { delay?: number; holdMs?: number; signal?: AbortSignal },
+  ): Promise<ActionReceipt> {
     assertKnownOptions('page.pressAndHold', x, y, opts);
     return pressAndHoldViaCdp({
       cdpUrl: this.cdpUrl,
@@ -447,6 +584,7 @@ export class CrawlPage {
       y,
       delay: opts?.delay,
       holdMs: opts?.holdMs,
+      signal: opts?.signal,
       ssrfPolicy: this.ssrfPolicy,
     });
   }
@@ -454,32 +592,38 @@ export class CrawlPage {
   /**
    * Click an element by its visible text content (no snapshot/ref needed).
    *
-   * Finds and clicks atomically — no stale ref problem.
+   * An exact text match wins, then an exact `title`, then substring matches. Only visible
+   * elements in the main document count. Several matches in the deciding tier throw
+   * `AmbiguousTargetError` listing the candidates; pass `index` to pick one.
    *
    * @param text - Text content to match
-   * @param opts - Options (exact: require full match, button, modifiers)
+   * @param opts - Options (exact: only exact matches, index: 0-based among the visible matches, button, modifiers)
    *
    * @example
    * ```ts
    * await page.clickByText('Submit');
    * await page.clickByText('Save Changes', { exact: true });
+   * await page.clickByText('Remove', { index: 1 });
    * ```
    */
   async clickByText(
     text: string,
     opts?: {
       exact?: boolean;
+      /** 0-based index among the visible matches; skips the ambiguity error. */
+      index?: number;
       button?: 'left' | 'right' | 'middle';
       modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
       timeoutMs?: number;
     },
-  ): Promise<void> {
+  ): Promise<ActionReceipt> {
     assertKnownOptions('page.clickByText', text, opts);
     return clickByTextViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       text,
       exact: opts?.exact,
+      index: opts?.index,
       button: opts?.button,
       modifiers: opts?.modifiers,
       timeoutMs: opts?.timeoutMs,
@@ -490,29 +634,32 @@ export class CrawlPage {
   /**
    * Click an element by its ARIA role and accessible name (no snapshot/ref needed).
    *
-   * Finds and clicks atomically — no stale ref problem.
+   * An exact name match wins over substring matches. Only visible elements in the main
+   * document count. Several matches in the deciding tier throw `AmbiguousTargetError`
+   * listing the candidates; pass `index` to pick one.
    *
    * @param role - ARIA role (e.g. `'button'`, `'link'`, `'menuitem'`)
    * @param name - Accessible name to match (optional)
-   * @param opts - Click options
+   * @param opts - Click options (index: 0-based among the visible matches)
    *
    * @example
    * ```ts
    * await page.clickByRole('button', 'Save');
    * await page.clickByRole('link', 'Settings');
-   * await page.clickByRole('menuitem', 'Delete');
+   * await page.clickByRole('menuitem', 'Delete', { index: 1 });
    * ```
    */
   async clickByRole(
     role: string,
     name?: string,
     opts?: {
+      /** 0-based index among the visible matches; skips the ambiguity error. */
       index?: number;
       button?: 'left' | 'right' | 'middle';
       modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
       timeoutMs?: number;
     },
-  ): Promise<void> {
+  ): Promise<ActionReceipt> {
     assertKnownOptions('page.clickByRole', role, name, opts);
     return clickByRoleViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -533,7 +680,7 @@ export class CrawlPage {
    * By default, uses Playwright's `fill()` for instant input. Use `slowly: true`
    * to simulate real keystroke typing with a 75ms delay per character.
    *
-   * @param ref - Ref ID of the input element (e.g. `'e3'`)
+   * @param ref - Ref ID of the input element (e.g. `'e3'`, or a `loc=…` locator hint)
    * @param text - Text to type
    * @param opts - Type options (submit, slowly)
    *
@@ -544,7 +691,7 @@ export class CrawlPage {
    * await page.type('e3', 'search query', { submit: true }); // press Enter after
    * ```
    */
-  async type(ref: string, text: string, opts?: TypeOptions): Promise<void> {
+  async type(ref: string, text: string, opts?: TypeOptions): Promise<ActionReceipt> {
     assertKnownOptions('page.type', ref, text, opts);
     return typeViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -562,10 +709,10 @@ export class CrawlPage {
   /**
    * Hover over an element by ref.
    *
-   * @param ref - Ref ID from a snapshot
+   * @param ref - Ref ID from a snapshot (or a `loc=…` locator hint)
    * @param opts - Timeout options
    */
-  async hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+  async hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ActionReceipt> {
     assertKnownOptions('page.hover', ref, opts);
     return hoverViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -580,21 +727,35 @@ export class CrawlPage {
   /**
    * Select option(s) in a `<select>` dropdown by ref.
    *
-   * @param ref - Ref ID of the select element
+   * @param ref - Ref ID of the select element (or a `loc=…` locator hint)
    * @param values - One or more option labels/values to select
    *
    * @example
    * ```ts
    * await page.select('e5', 'Option A');
    * await page.select('e5', 'Option A', 'Option B'); // multi-select
+   * await page.select('e5', ['Option A'], { timeoutMs: 3000 });
    * ```
    */
-  async select(ref: string, ...values: string[]): Promise<void> {
+  async select(ref: string, ...values: string[]): Promise<ActionReceipt>;
+  async select(ref: string, values: string[], opts?: SelectOptions): Promise<ActionReceipt>;
+  async select(ref: string, ...args: (string | string[] | SelectOptions | undefined)[]): Promise<ActionReceipt> {
+    assertKnownOptions('page.select', ref, ...args);
+    const [first, opts] = args;
+    const values = Array.isArray(first)
+      ? first
+      : args.map((value) => {
+          if (typeof value !== 'string') throw new Error('select values must be strings');
+          return value;
+        });
+    const options = Array.isArray(first) && typeof opts === 'object' && !Array.isArray(opts) ? opts : undefined;
     return selectOptionViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       ref,
       values,
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
       ssrfPolicy: this.ssrfPolicy,
     });
   }
@@ -602,11 +763,15 @@ export class CrawlPage {
   /**
    * Drag one element to another.
    *
-   * @param startRef - Ref ID of the element to drag
-   * @param endRef - Ref ID of the drop target
+   * @param startRef - Ref ID of the element to drag (or a `loc=…` locator hint)
+   * @param endRef - Ref ID of the drop target (or a `loc=…` locator hint)
    * @param opts - Timeout options
    */
-  async drag(startRef: string, endRef: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+  async drag(
+    startRef: string,
+    endRef: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<ActionReceipt> {
     assertKnownOptions('page.drag', startRef, endRef, opts);
     return dragViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -635,7 +800,7 @@ export class CrawlPage {
    * ]);
    * ```
    */
-  async fill(fields: FormField[], opts?: { signal?: AbortSignal }): Promise<void> {
+  async fill(fields: FormField[], opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
     assertKnownOptions('page.fill', fields, opts);
     return fillFormViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -649,7 +814,7 @@ export class CrawlPage {
   /**
    * Scroll an element into the visible viewport.
    *
-   * @param ref - Ref ID of the element to scroll to
+   * @param ref - Ref ID of the element to scroll to (or a `loc=…` locator hint)
    * @param opts - Timeout options
    */
   async scrollIntoView(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
@@ -667,7 +832,7 @@ export class CrawlPage {
   /**
    * Highlight an element in the browser (Playwright built-in highlight).
    *
-   * @param ref - Ref ID of the element to highlight
+   * @param ref - Ref ID of the element to highlight (or a `loc=…` locator hint)
    */
   async highlight(ref: string): Promise<void> {
     return highlightViaPlaywright({
@@ -681,7 +846,7 @@ export class CrawlPage {
   /**
    * Set files on an `<input type="file">` element.
    *
-   * @param ref - Ref ID of the file input element
+   * @param ref - Ref ID of the file input element (or a `loc=…` locator hint)
    * @param paths - Array of file paths to upload
    */
   async uploadFile(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
@@ -855,7 +1020,7 @@ export class CrawlPage {
    * await page.press('Meta+Shift+p');
    * ```
    */
-  async press(key: string, opts?: { delayMs?: number; signal?: AbortSignal }): Promise<void> {
+  async press(key: string, opts?: { delayMs?: number; signal?: AbortSignal }): Promise<ActionReceipt> {
     assertKnownOptions('page.press', key, opts);
     return pressKeyViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -867,8 +1032,44 @@ export class CrawlPage {
     });
   }
 
+  /**
+   * Hold a key down until `keyUp(key)`, for shortcuts and games that read held keys.
+   * Modifiers held this way apply to later `press()`, `mouseClick()` and `mouseDown()` calls.
+   *
+   * @example
+   * ```ts
+   * await page.keyDown('Shift');
+   * await page.mouseClick(100, 200);
+   * await page.keyUp('Shift');
+   * ```
+   */
+  async keyDown(key: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.keyDown', key, opts);
+    return keyTransitionViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      key,
+      direction: 'down',
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
+  /** Release a key held with `keyDown()`. */
+  async keyUp(key: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.keyUp', key, opts);
+    return keyTransitionViaPlaywright({
+      cdpUrl: this.cdpUrl,
+      targetId: this._targetId,
+      key,
+      direction: 'up',
+      signal: opts?.signal,
+      ssrfPolicy: this.ssrfPolicy,
+    });
+  }
+
   /** Paste text into the focused editable control without simulating individual keystrokes. */
-  async insertText(text: string, opts?: { signal?: AbortSignal }): Promise<void> {
+  async insertText(text: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
     assertKnownOptions('page.insertText', text, opts);
     return insertTextViaPlaywright({
       cdpUrl: this.cdpUrl,
@@ -1441,7 +1642,7 @@ export class CrawlPage {
   /**
    * Click a ref and save the resulting file download.
    *
-   * @param ref - Ref ID of the element that triggers the download
+   * @param ref - Ref ID of the element that triggers the download (or a `loc=…` locator hint)
    * @param path - Local file path to save the download to
    * @param opts - Timeout options
    * @returns Download result with URL, suggested filename, and saved path

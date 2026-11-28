@@ -1,7 +1,10 @@
+import { inspect } from 'node:util';
+
 import type { Browser, Page } from 'playwright-core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 import type * as ConnectionModule from '../connection.js';
+import { NavigationTimeoutError } from '../errors.js';
 import type * as SecurityModule from '../security.js';
 
 const {
@@ -176,12 +179,17 @@ describe('navigateViaPlaywright stop-loading scope', () => {
     mockGetPageForTargetId.mockResolvedValue(page as unknown as Page);
     await expect(
       navigateViaPlaywright({ cdpUrl: 'http://localhost:9222', targetId: 'T1', url: 'https://example.test/next' }),
-    ).rejects.toThrow(error.message);
+    ).rejects.toSatisfy((thrown: unknown) =>
+      thrown instanceof NavigationTimeoutError
+        ? thrown.cause === undefined
+        : (thrown as Error).message === error.message,
+    );
     return fence.stops();
   };
 
-  it('stops loading when its own navigation timed out', async () => {
+  it('stops loading when its own navigation timed out and reports it as uncommitted', async () => {
     const timeout = Object.assign(new Error('page.goto: Timeout 1000ms exceeded.'), { name: 'TimeoutError' });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     expect(await stopsAfterFailedNavigation(timeout)).toBe(1);
   });
 
@@ -266,6 +274,52 @@ describe('createPageViaPlaywright leak prevention', () => {
     expect(context.newPage).toHaveBeenCalledTimes(1);
     // Tab must be closed so we don't leak a chrome-error://chromewebdata/ page.
     expect(page.close).toHaveBeenCalled();
+  });
+
+  it('reports an open timeout against the tab it closed', async () => {
+    const timeout = Object.assign(new Error('page.goto: Timeout 30000ms exceeded.'), { name: 'TimeoutError' });
+    const page = buildFakePage({ goto: vi.fn().mockRejectedValue(timeout), url: () => 'about:blank' });
+    const { browser } = buildFakeBrowser(page);
+    mockConnectBrowser.mockResolvedValue({ browser: browser as unknown as Browser, cdpUrl: 'http://localhost:9222' });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const error: unknown = await createPageViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      url: 'https://slow.example/',
+    }).catch((caught: unknown) => caught);
+
+    expect(page.close).toHaveBeenCalled();
+    expect(error).toBeInstanceOf(NavigationTimeoutError);
+    expect(error).toMatchObject({ action: 'open', committed: false, currentUrl: '', readyState: 'unknown' });
+    expect((error as Error).message).toContain('the new tab was closed');
+    expect((error as Error).message).not.toContain('still on');
+    expect((error as Error).message).not.toContain('timeoutMs');
+    expect((error as NavigationTimeoutError).cause).toBeUndefined();
+  });
+
+  it('keeps URL secrets out of a navigation timeout error', async () => {
+    const secretUrl = 'https://agent:hunter2@slow.example/inbox?token=s3cr3t#fragment-k3y';
+    const timeout = Object.assign(new Error(`page.goto: Timeout 30000ms exceeded. navigating to "${secretUrl}"`), {
+      name: 'TimeoutError',
+    });
+    const fence = createFakeNavigationFence({ url: () => secretUrl });
+    const page = buildFakePage({
+      goto: vi.fn().mockRejectedValue(timeout),
+      url: () => secretUrl,
+      context: () => ({ newCDPSession: fence.newCDPSession }),
+    });
+    mockGetPageForTargetId.mockReset();
+    mockGetPageForTargetId.mockResolvedValue(page as unknown as Page);
+
+    const error: unknown = await navigateViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      targetId: 'T1',
+      url: secretUrl,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(NavigationTimeoutError);
+    const shown = inspect(error, { depth: 10 });
+    for (const secret of ['hunter2', 's3cr3t', 'fragment-k3y']) expect(shown).not.toContain(secret);
   });
 
   it('returns the tab on successful navigation without closing it', async () => {

@@ -45,16 +45,28 @@ export {
   BrowserTabNotFoundError,
   BlockedBrowserTargetError,
   StaleRefError,
+  AmbiguousTargetError,
   SnapshotHydrationError,
   NavigationRaceError,
   UnresponsiveCdpTargetError,
   UnknownOptionError,
+  TargetNotFoundError,
+  EvaluateTimeoutError,
+  FieldValueRejectedError,
+  LoadStateTimeoutError,
+  NavigationTimeoutError,
+  createActionDeadline,
 } from './connection.js';
+export type { ActionDeadline } from './connection.js';
+export type { ActionTarget, FieldValueOutcome, PendingRequestInfo } from './errors.js';
+export { pollTargetPresence } from './actions/target-presence.js';
+export type { TargetPresenceOptions } from './actions/target-presence.js';
 export { pressAndHoldViaCdp, uploadViaPlaywright } from './actions/interaction.js';
 export type { UploadOptions } from './actions/upload-files.js';
+export type { StaleRefReason, AmbiguousTargetCandidate } from './errors.js';
 export type { FrameEvalResult } from './actions/evaluate.js';
 export { batchViaPlaywright, executeSingleAction } from './actions/batch.js';
-export type { BatchAction, BatchActionResult } from './actions/batch.js';
+export type { BatchAction, BatchActionOk, BatchActionResult } from './actions/batch.js';
 export { STEALTH_SCRIPT } from './stealth.js';
 export { detectChallengeViaPlaywright, waitForChallengeViaPlaywright } from './anti-bot.js';
 export type {
@@ -63,6 +75,7 @@ export type {
   ConnectOptions,
   SnapshotResult,
   SnapshotOptions,
+  SnapshotScope,
   SnapshotStats,
   UntrustedContentMeta,
   AriaSnapshotResult,
@@ -73,6 +86,14 @@ export type {
   FormField,
   ClickOptions,
   TypeOptions,
+  SelectOptions,
+  MouseButtonOptions,
+  MouseMoveOptions,
+  MouseWheelOptions,
+  ActionReceipt,
+  ActionPopup,
+  ActionDialog,
+  ActionFileChooser,
   WaitOptions,
   ScreenshotOptions,
   ConsoleMessage,

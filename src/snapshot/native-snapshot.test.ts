@@ -3,9 +3,9 @@ import { EventEmitter } from 'node:events';
 import type { CDPSession, Frame, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
-import { NavigationRaceError, StaleRefError } from '../errors.js';
+import { NavigationRaceError } from '../errors.js';
 import { ensurePageState } from '../page-utils.js';
-import { refLocator, storeRoleRefsForTarget } from '../ref-resolver.js';
+import { createActionDeadline, refRegistryFor, resolveRefLocator } from '../ref-resolver.js';
 
 import { withSnapshotFrameGuard } from './capture-guard.js';
 import { finalizeSnapshot } from './finalize.js';
@@ -24,9 +24,14 @@ const tree: AXNode[] = [
   },
 ];
 
+function counter(): (backendNodeId: number) => string {
+  let next = 0;
+  return () => `e${String((next += 1))}`;
+}
+
 describe('native snapshot formatting and finalization', () => {
   it('keeps duplicate controls bound to distinct backend identities and preserves state', () => {
-    const result = buildNativeRoleSnapshot(tree, 1);
+    const result = buildNativeRoleSnapshot(tree, 1, {}, counter());
     expect(result.backendRefs).toEqual([
       { ref: 'e1', backendDOMNodeId: 2 },
       { ref: 'e2', backendDOMNodeId: 3 },
@@ -49,9 +54,9 @@ describe('native snapshot formatting and finalization', () => {
 
   it('filters max-depth refs and protects against malformed cyclic AX trees', () => {
     const cyclic = tree.map((node) => (node.nodeId === 'first' ? { ...node, childIds: ['root'] } : node));
-    expect(buildNativeRoleSnapshot(cyclic, 1).backendRefs).toHaveLength(2);
+    expect(buildNativeRoleSnapshot(cyclic, 1, {}, counter()).backendRefs).toHaveLength(2);
     const nested = [{ ...tree[0], role: { value: 'region' }, name: { value: 'Root' } }, ...tree.slice(1)];
-    const result = buildNativeRoleSnapshot(nested, 1, { maxDepth: 0 });
+    const result = buildNativeRoleSnapshot(nested, 1, { maxDepth: 0 }, counter());
     expect(Object.values(result.refs).map((ref) => ref.name)).toEqual(['Root']);
   });
 
@@ -66,15 +71,16 @@ describe('native snapshot formatting and finalization', () => {
     deep[0].childIds?.push('sibling');
     deep.push({ nodeId: 'sibling', backendDOMNodeId: 104, role: { value: 'button' }, name: { value: 'Sibling' } });
     for (const maxDepth of [2, 100]) {
-      const result = buildNativeRoleSnapshot(deep, 1, { maxDepth });
+      const result = buildNativeRoleSnapshot(deep, 1, { maxDepth }, counter());
       expect(result.truncated).toBeUndefined();
       expect(result.snapshot).not.toContain('TRUNCATED');
-      expect(result.refs.e102).toMatchObject({ role: 'button', name: 'Sibling' });
-      expect(result.backendRefs).toContainEqual({ ref: 'e102', backendDOMNodeId: 104 });
+      const sibling = `e${String(maxDepth + 2)}`;
+      expect(result.refs[sibling]).toMatchObject({ role: 'button', name: 'Sibling' });
+      expect(result.backendRefs).toContainEqual({ ref: sibling, backendDOMNodeId: 104 });
       expect(Object.keys(result.refs)).toHaveLength(maxDepth + 2);
     }
     for (const maxDepth of [undefined, 101]) {
-      const result = buildNativeRoleSnapshot(deep, 1, { maxDepth });
+      const result = buildNativeRoleSnapshot(deep, 1, { maxDepth }, counter());
       expect(result.truncated).toBe(true);
       expect(result.snapshot).toContain('[...TRUNCATED - accessibility tree too deep]');
       expect(Object.keys(result.refs)).toHaveLength(102);
@@ -188,19 +194,22 @@ describe('native markers and document ownership', () => {
     },
   );
 
-  it('invalidates captures and stored refs on same-URL navigation and iframe replacement', async () => {
+  it("invalidates captures and expires a removed frame's refs", async () => {
     const main = { isDetached: () => false } as Frame;
     const frame = { isDetached: () => false } as Frame;
     const emitter = Object.assign(new EventEmitter(), { url: () => 'https://same.test/', mainFrame: () => main });
     const page = emitter as unknown as Page;
-    storeRoleRefsForTarget({
-      page,
-      cdpUrl: 'test',
+    ensurePageState(page);
+    const capture = refRegistryFor(page).beginCapture({ complete: false, namespace: 'e' });
+    const ref = capture.register({
+      kind: 'native',
       frame,
-      frameSelector: '#frame',
-      refs: { e1: { role: 'button', domMarker: true } },
-      mode: 'role',
+      epoch: 1,
+      identity: '2',
+      backendNodeId: 2,
+      info: { role: 'button', domMarker: true },
     });
+    capture.commit();
     await expect(
       withSnapshotFrameGuard({
         page,
@@ -212,8 +221,10 @@ describe('native markers and document ownership', () => {
         },
       }),
     ).rejects.toBeInstanceOf(NavigationRaceError);
-    expect(() => refLocator(page, 'e1')).toThrow(StaleRefError);
-    storeRoleRefsForTarget({ page, cdpUrl: 'test', refs: { e2: { role: 'button' } }, mode: 'aria' });
+    await expect(resolveRefLocator(page, ref, { deadline: createActionDeadline(100) })).rejects.toMatchObject({
+      name: 'StaleRefError',
+      reason: 'frame-detached',
+    });
     await expect(
       withSnapshotFrameGuard({
         page,
@@ -224,6 +235,5 @@ describe('native markers and document ownership', () => {
         },
       }),
     ).rejects.toBeInstanceOf(NavigationRaceError);
-    expect(ensurePageState(page).roleRefs).toBeUndefined();
   });
 });
