@@ -23,6 +23,7 @@ const REQUIRED_EXPORTS = [
   'STEALTH_SCRIPT',
   'uploadViaPlaywright',
   'UploadOptions',
+  'UnknownOptionError',
   'TargetNotFoundError',
   'EvaluateTimeoutError',
   'FieldValueRejectedError',

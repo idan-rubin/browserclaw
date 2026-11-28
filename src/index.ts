@@ -49,6 +49,7 @@ export {
   SnapshotHydrationError,
   NavigationRaceError,
   UnresponsiveCdpTargetError,
+  UnknownOptionError,
   TargetNotFoundError,
   EvaluateTimeoutError,
   FieldValueRejectedError,

@@ -1,0 +1,71 @@
+name: Bug report
+description: Report a bug in browserclaw
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: browserclaw version
+      description: Output of `npm ls browserclaw`.
+      placeholder: browserclaw@0.21.0
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js version
+      description: Output of `node --version`.
+      placeholder: v22.12.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.2, Ubuntu 24.04, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      placeholder: Chrome 143.0.7499.40
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How browserclaw reaches the browser
+      options:
+        - BrowserClaw.launch()
+        - BrowserClaw.connect()
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: The smallest script that shows the problem.
+      render: typescript
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened, including the full error message.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed cookies, tokens and personal data from logs and snapshots
+          required: true

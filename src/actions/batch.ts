@@ -23,7 +23,7 @@ import { pressKeyViaPlaywright, insertTextViaPlaywright, keyTransitionViaPlaywri
 import { resizeViewportViaPlaywright, closePageViaPlaywright } from './navigation.js';
 import { waitForViaPlaywright } from './wait.js';
 
-const MAX_BATCH_DEPTH = 5;
+export const MAX_BATCH_DEPTH = 5;
 const MAX_BATCH_TIMEOUT_MS = 300_000;
 const MAX_BATCH_ACTIONS = 100;
 

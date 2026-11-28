@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "browserclaw",
+  "version": "0.20.10",
+  "description": "Drive a Chromium browser from Node.js with snapshot refs: the browserclaw skill for coding agents",
+  "author": {
+    "name": "Idan Rubin"
+  },
+  "homepage": "https://github.com/idan-rubin/browserclaw",
+  "repository": "https://github.com/idan-rubin/browserclaw",
+  "license": "MIT",
+  "keywords": ["browser", "automation", "playwright", "snapshot", "skill"]
+}

@@ -1,7 +1,7 @@
 import type { Locator, Page } from 'playwright-core';
 
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
-import type { ActionDeadline } from '../ref-resolver.js';
+import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
 
 const VERIFY_READS = 5;
 const VERIFY_INTERVAL_MS = 50;
@@ -152,19 +152,27 @@ function rejectionMessage(
   }
 }
 
-async function fieldHasFocus(locator: Locator, deadline: ActionDeadline): Promise<boolean> {
-  const outcome = await deadline.race(
-    locator.evaluate(
-      (el: Element) => {
-        let active = el.ownerDocument.activeElement;
-        while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
-        return active === el && el.ownerDocument.hasFocus();
-      },
-      undefined,
-      { timeout: deadline.remaining() },
-    ),
-  );
-  return !outcome.timedOut && outcome.value;
+async function fieldHasFocus(locator: Locator, deadline: ActionDeadline, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const focused = await raceDeadline(
+      locator.evaluate(
+        (el: Element) => {
+          let active = el.ownerDocument.activeElement;
+          while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+          return active === el && el.ownerDocument.hasFocus();
+        },
+        undefined,
+        { timeout: deadline.remaining(), signal },
+      ),
+      deadline,
+      { signal },
+    );
+    signal?.throwIfAborted();
+    return focused;
+  } catch (error) {
+    if (isDeadlineExceededError(error)) return false;
+    throw error;
+  }
 }
 
 export async function fillAndVerify(opts: {
@@ -196,18 +204,23 @@ export async function fillAndVerify(opts: {
   const focusLost = 'after fill (the retry with key presses stopped because focus left the field)';
   const outOfTime = 'after fill (the retry with key presses ran out of time)';
   const withinBudget = async (input: Promise<void>): Promise<void> => {
-    if ((await deadline.race(input)).timedOut) throw rejected(first, 1, outOfTime);
+    try {
+      await raceDeadline(input, deadline, { signal });
+    } catch (error) {
+      throw isDeadlineExceededError(error) ? rejected(first, 1, outOfTime) : error;
+    }
   };
   signal?.throwIfAborted();
   await locator.click({ timeout: deadline.remaining(), signal });
   signal?.throwIfAborted();
-  if (!(await fieldHasFocus(locator, deadline))) throw rejected(first, 1, deadline.expired() ? outOfTime : focusLost);
+  if (!(await fieldHasFocus(locator, deadline, signal)))
+    throw rejected(first, 1, deadline.expired() ? outOfTime : focusLost);
   await withinBudget(page.keyboard.press('ControlOrMeta+a'));
   if (text === '') await withinBudget(page.keyboard.press('Backspace'));
   else
     for (const char of text) {
       signal?.throwIfAborted();
-      if (!(await fieldHasFocus(locator, deadline)))
+      if (!(await fieldHasFocus(locator, deadline, signal)))
         throw rejected(first, 1, deadline.expired() ? outOfTime : focusLost);
       await withinBudget(page.keyboard.type(char));
     }

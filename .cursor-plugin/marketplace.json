@@ -1,0 +1,14 @@
+{
+  "name": "browserclaw",
+  "owner": {
+    "name": "Idan Rubin"
+  },
+  "plugins": [
+    {
+      "name": "browserclaw",
+      "source": "plugins/browserclaw",
+      "version": "0.20.10",
+      "description": "Drive a Chromium browser from Node.js with snapshot refs: the browserclaw skill for coding agents"
+    }
+  ]
+}

@@ -78,6 +78,7 @@ import {
   BrowserTabNotFoundError,
   resolveActiveTargetId,
 } from './connection.js';
+import { assertKnownOptions } from './option-keys.js';
 import { assertCdpEndpointAllowed } from './security.js';
 import { snapshotAi } from './snapshot/ai-snapshot.js';
 import { snapshotRole, snapshotAria } from './snapshot/aria-snapshot.js';
@@ -204,6 +205,7 @@ export class CrawlPage {
    * real focused-tab state.
    */
   async refreshTargetId(opts?: { fallback?: 'active' }): Promise<string> {
+    assertKnownOptions('page.refreshTargetId', opts);
     try {
       const page = await getPageForTargetId({
         cdpUrl: this.cdpUrl,
@@ -295,6 +297,7 @@ export class CrawlPage {
    * ```
    */
   async snapshot(opts?: SnapshotOptions): Promise<SnapshotResult> {
+    assertKnownOptions('page.snapshot', opts);
     const scope = validateSnapshotScope(opts);
     if (opts?.mode === 'role') {
       return snapshotRole({
@@ -355,6 +358,7 @@ export class CrawlPage {
    * @returns Array of accessibility tree nodes
    */
   async ariaSnapshot(opts?: { limit?: number; timeoutMs?: number; signal?: AbortSignal }): Promise<AriaSnapshotResult> {
+    assertKnownOptions('page.ariaSnapshot', opts);
     return snapshotAria({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -382,6 +386,7 @@ export class CrawlPage {
    * ```
    */
   async click(ref: string, opts?: ClickOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.click', ref, opts);
     return clickViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -412,6 +417,7 @@ export class CrawlPage {
    * ```
    */
   async clickBySelector(selector: string, opts?: ClickOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.clickBySelector', selector, opts);
     return clickViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -448,6 +454,7 @@ export class CrawlPage {
     y: number,
     opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number; delayMs?: number; signal?: AbortSignal },
   ): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseClick', x, y, opts);
     return mouseClickViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -469,6 +476,7 @@ export class CrawlPage {
    * @param opts - Options (steps: intermediate move events, 1–100)
    */
   async mouseMove(x: number, y: number, opts?: MouseMoveOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseMove', x, y, opts);
     return mouseMoveViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -493,6 +501,7 @@ export class CrawlPage {
    * ```
    */
   async mouseDown(opts?: MouseButtonOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseDown', opts);
     return mouseButtonViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -506,6 +515,7 @@ export class CrawlPage {
 
   /** Release a mouse button pressed with `mouseDown()`. */
   async mouseUp(opts?: MouseButtonOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseUp', opts);
     return mouseButtonViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -531,6 +541,7 @@ export class CrawlPage {
    * ```
    */
   async mouseWheel(deltaX: number, deltaY: number, opts?: MouseWheelOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.mouseWheel', deltaX, deltaY, opts);
     return mouseWheelViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -565,6 +576,7 @@ export class CrawlPage {
     y: number,
     opts?: { delay?: number; holdMs?: number; signal?: AbortSignal },
   ): Promise<ActionReceipt> {
+    assertKnownOptions('page.pressAndHold', x, y, opts);
     return pressAndHoldViaCdp({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -605,6 +617,7 @@ export class CrawlPage {
       timeoutMs?: number;
     },
   ): Promise<ActionReceipt> {
+    assertKnownOptions('page.clickByText', text, opts);
     return clickByTextViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -647,6 +660,7 @@ export class CrawlPage {
       timeoutMs?: number;
     },
   ): Promise<ActionReceipt> {
+    assertKnownOptions('page.clickByRole', role, name, opts);
     return clickByRoleViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -678,6 +692,7 @@ export class CrawlPage {
    * ```
    */
   async type(ref: string, text: string, opts?: TypeOptions): Promise<ActionReceipt> {
+    assertKnownOptions('page.type', ref, text, opts);
     return typeViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -698,6 +713,7 @@ export class CrawlPage {
    * @param opts - Timeout options
    */
   async hover(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.hover', ref, opts);
     return hoverViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -724,6 +740,7 @@ export class CrawlPage {
   async select(ref: string, ...values: string[]): Promise<ActionReceipt>;
   async select(ref: string, values: string[], opts?: SelectOptions): Promise<ActionReceipt>;
   async select(ref: string, ...args: (string | string[] | SelectOptions | undefined)[]): Promise<ActionReceipt> {
+    assertKnownOptions('page.select', ref, ...args);
     const [first, opts] = args;
     const values = Array.isArray(first)
       ? first
@@ -755,6 +772,7 @@ export class CrawlPage {
     endRef: string,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<ActionReceipt> {
+    assertKnownOptions('page.drag', startRef, endRef, opts);
     return dragViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -783,6 +801,7 @@ export class CrawlPage {
    * ```
    */
   async fill(fields: FormField[], opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.fill', fields, opts);
     return fillFormViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -799,6 +818,7 @@ export class CrawlPage {
    * @param opts - Timeout options
    */
   async scrollIntoView(ref: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+    assertKnownOptions('page.scrollIntoView', ref, opts);
     return scrollIntoViewViaPlaywright({
       signal: opts?.signal,
       cdpUrl: this.cdpUrl,
@@ -830,6 +850,7 @@ export class CrawlPage {
    * @param paths - Array of file paths to upload
    */
   async uploadFile(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
+    assertKnownOptions('page.uploadFile', ref, paths, opts);
     return setInputFilesViaPlaywright({
       ...opts,
       cdpUrl: this.cdpUrl,
@@ -842,6 +863,7 @@ export class CrawlPage {
 
   /** Click a ref and complete its file chooser as one operation. */
   async upload(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
+    assertKnownOptions('page.upload', ref, paths, opts);
     return uploadViaPlaywright({
       ...opts,
       cdpUrl: this.cdpUrl,
@@ -868,6 +890,7 @@ export class CrawlPage {
    * ```
    */
   async armDialog(opts: DialogOptions): Promise<void> {
+    assertKnownOptions('page.armDialog', opts);
     return armDialogViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -945,6 +968,7 @@ export class CrawlPage {
    * ```
    */
   async armFileUpload(paths?: string[], opts?: UploadOptions): Promise<{ done: Promise<void> }> {
+    assertKnownOptions('page.armFileUpload', paths, opts);
     return armFileUploadViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -967,6 +991,7 @@ export class CrawlPage {
     actions: BatchAction[],
     opts?: { stopOnError?: boolean; evaluateEnabled?: boolean; signal?: AbortSignal },
   ): Promise<{ results: BatchActionResult[] }> {
+    assertKnownOptions('page.batch', actions, opts);
     return batchViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -996,6 +1021,7 @@ export class CrawlPage {
    * ```
    */
   async press(key: string, opts?: { delayMs?: number; signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.press', key, opts);
     return pressKeyViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1018,6 +1044,7 @@ export class CrawlPage {
    * ```
    */
   async keyDown(key: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.keyDown', key, opts);
     return keyTransitionViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1030,6 +1057,7 @@ export class CrawlPage {
 
   /** Release a key held with `keyDown()`. */
   async keyUp(key: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.keyUp', key, opts);
     return keyTransitionViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1042,6 +1070,7 @@ export class CrawlPage {
 
   /** Paste text into the focused editable control without simulating individual keystrokes. */
   async insertText(text: string, opts?: { signal?: AbortSignal }): Promise<ActionReceipt> {
+    assertKnownOptions('page.insertText', text, opts);
     return insertTextViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1057,6 +1086,7 @@ export class CrawlPage {
     maxChars?: number;
     signal?: AbortSignal;
   }): Promise<{ text: string; truncated: boolean }> {
+    assertKnownOptions('page.text', opts);
     return getPageTextViaPlaywright({
       ...opts,
       cdpUrl: this.cdpUrl,
@@ -1099,6 +1129,7 @@ export class CrawlPage {
    * @returns The final URL after navigation (may differ due to redirects)
    */
   async goto(url: string, opts?: { timeoutMs?: number }): Promise<{ url: string; download?: DownloadResult }> {
+    assertKnownOptions('page.goto', url, opts);
     return navigateViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1114,6 +1145,7 @@ export class CrawlPage {
    * @param opts - Timeout options
    */
   async reload(opts?: { timeoutMs?: number }): Promise<void> {
+    assertKnownOptions('page.reload', opts);
     await this.traverseHistory('reload', opts);
   }
 
@@ -1123,6 +1155,7 @@ export class CrawlPage {
    * @param opts - Timeout options
    */
   async goBack(opts?: { timeoutMs?: number }): Promise<void> {
+    assertKnownOptions('page.goBack', opts);
     await this.traverseHistory('goBack', opts);
   }
 
@@ -1132,6 +1165,7 @@ export class CrawlPage {
    * @param opts - Timeout options
    */
   async goForward(opts?: { timeoutMs?: number }): Promise<void> {
+    assertKnownOptions('page.goForward', opts);
     await this.traverseHistory('goForward', opts);
   }
 
@@ -1163,6 +1197,7 @@ export class CrawlPage {
    * ```
    */
   async waitFor(opts: WaitOptions): Promise<void> {
+    assertKnownOptions('page.waitFor', opts);
     return waitForViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1191,6 +1226,7 @@ export class CrawlPage {
    * ```
    */
   async evaluate(fn: string, opts?: { ref?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<unknown> {
+    assertKnownOptions('page.evaluate', fn, opts);
     return evaluateViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1221,6 +1257,7 @@ export class CrawlPage {
    * ```
    */
   async evaluateInAllFrames(fn: string, opts?: { timeoutMs?: number }): Promise<FrameEvalResult[]> {
+    assertKnownOptions('page.evaluateInAllFrames', fn, opts);
     return evaluateInAllFramesViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1246,6 +1283,7 @@ export class CrawlPage {
    * ```
    */
   async screenshot(opts?: ScreenshotOptions): Promise<Buffer> {
+    assertKnownOptions('page.screenshot', opts);
     const result = await takeScreenshotViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1299,6 +1337,7 @@ export class CrawlPage {
     labels: { ref: string; index: number; box: { x: number; y: number; width: number; height: number } }[];
     skipped: string[];
   }> {
+    assertKnownOptions('page.screenshotWithLabels', refs, opts);
     return screenshotWithLabelsViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1319,6 +1358,7 @@ export class CrawlPage {
    * @param opts - Trace options (screenshots, snapshots, sources)
    */
   async traceStart(opts?: TraceStartOptions): Promise<void> {
+    assertKnownOptions('page.traceStart', opts);
     return traceStartViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1336,6 +1376,7 @@ export class CrawlPage {
    * @param opts - Options (allowedOutputRoots: constrain output to specific directories)
    */
   async traceStop(path: string, opts?: { allowedOutputRoots?: string[] }): Promise<void> {
+    assertKnownOptions('page.traceStop', path, opts);
     return traceStopViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1362,6 +1403,7 @@ export class CrawlPage {
     url: string,
     opts?: { timeoutMs?: number; maxChars?: number; signal?: AbortSignal },
   ): Promise<ResponseBodyResult> {
+    assertKnownOptions('page.responseBody', url, opts);
     return responseBodyViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1396,6 +1438,7 @@ export class CrawlPage {
     url: string,
     opts?: { method?: string; timeoutMs?: number; maxChars?: number },
   ): Promise<RequestResult> {
+    assertKnownOptions('page.waitForRequest', url, opts);
     return waitForRequestViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1416,6 +1459,7 @@ export class CrawlPage {
    * @returns Array of captured console messages
    */
   async consoleLogs(opts?: { level?: string; clear?: boolean }): Promise<ConsoleMessage[]> {
+    assertKnownOptions('page.consoleLogs', opts);
     return getConsoleMessagesViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1432,6 +1476,7 @@ export class CrawlPage {
    * @returns Array of captured page errors
    */
   async pageErrors(opts?: { clear?: boolean }): Promise<PageError[]> {
+    assertKnownOptions('page.pageErrors', opts);
     const result = await getPageErrorsViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1455,6 +1500,7 @@ export class CrawlPage {
    * ```
    */
   async networkRequests(opts?: { filter?: string; clear?: boolean }): Promise<NetworkRequest[]> {
+    assertKnownOptions('page.networkRequests', opts);
     const result = await getNetworkRequestsViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1474,6 +1520,7 @@ export class CrawlPage {
    * @param height - Viewport height in pixels
    */
   async resize(width: number, height: number, opts?: { signal?: AbortSignal }): Promise<void> {
+    assertKnownOptions('page.resize', width, height, opts);
     return resizeViewportViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1525,6 +1572,7 @@ export class CrawlPage {
 
   /** Import cookies in bounded batches and report how many were accepted. */
   async setCookies(cookies: CookieData[], opts?: { signal?: AbortSignal }): Promise<{ added: number }> {
+    assertKnownOptions('page.setCookies', cookies, opts);
     return cookiesSetManyViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1610,6 +1658,7 @@ export class CrawlPage {
     path: string,
     opts?: { timeoutMs?: number; allowedOutputRoots?: string[]; signal?: AbortSignal },
   ): Promise<DownloadResult> {
+    assertKnownOptions('page.download', ref, path, opts);
     return downloadViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1636,6 +1685,7 @@ export class CrawlPage {
     allowedOutputRoots?: string[];
     signal?: AbortSignal;
   }): Promise<DownloadResult> {
+    assertKnownOptions('page.waitForDownload', opts);
     return waitForDownloadViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1688,6 +1738,7 @@ export class CrawlPage {
    * @param opts - Credentials (username, password) or `{ clear: true }` to remove
    */
   async setHttpCredentials(opts: HttpCredentials): Promise<void> {
+    assertKnownOptions('page.setHttpCredentials', opts);
     return setHttpCredentialsViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1710,6 +1761,7 @@ export class CrawlPage {
    * ```
    */
   async setGeolocation(opts: GeolocationOptions): Promise<void> {
+    assertKnownOptions('page.setGeolocation', opts);
     return setGeolocationViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1733,6 +1785,7 @@ export class CrawlPage {
    * ```
    */
   async emulateMedia(opts: { colorScheme: ColorScheme }): Promise<void> {
+    assertKnownOptions('page.emulateMedia', opts);
     return emulateMediaViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1780,6 +1833,7 @@ export class CrawlPage {
    * ```
    */
   async setDevice(name: string, opts?: { signal?: AbortSignal }): Promise<void> {
+    assertKnownOptions('page.setDevice', name, opts);
     return setDeviceViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -1831,6 +1885,7 @@ export class CrawlPage {
    * ```
    */
   async waitForChallenge(opts?: { timeoutMs?: number; pollMs?: number }): Promise<ChallengeWaitResult> {
+    assertKnownOptions('page.waitForChallenge', opts);
     return waitForChallengeViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
@@ -2129,6 +2184,7 @@ export class BrowserClaw {
    * ```
    */
   static async launch(opts: LaunchOptions = {}): Promise<BrowserClaw> {
+    assertKnownOptions('BrowserClaw.launch', opts);
     const startedAt = new Date().toISOString();
     const stealth = opts.stealth === true;
     const chrome = await launchChrome(opts);
@@ -2207,6 +2263,7 @@ export class BrowserClaw {
    * ```
    */
   static async connect(cdpUrl?: string, opts?: ConnectOptions): Promise<BrowserClaw> {
+    assertKnownOptions('BrowserClaw.connect', cdpUrl, opts);
     const startedAt = new Date().toISOString();
     const stealth = opts?.stealth === true;
     const connectT0 = Date.now();
@@ -2317,6 +2374,7 @@ export class BrowserClaw {
    * ```
    */
   async waitForTab(opts: { urlContains?: string; titleContains?: string; timeoutMs?: number }): Promise<CrawlPage> {
+    assertKnownOptions('browser.waitForTab', opts);
     const tab = await waitForTabViaPlaywright({
       cdpUrl: this.cdpUrl,
       urlContains: opts.urlContains,

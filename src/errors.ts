@@ -173,6 +173,27 @@ export class UnresponsiveCdpTargetError extends Error {
   }
 }
 
+/** Thrown before anything runs when a browserclaw method receives option names it does not know. */
+export class UnknownOptionError extends TypeError {
+  /** The method, for example 'page.click' or 'BrowserClaw.launch'. */
+  readonly api: string;
+  /** Every unknown key, with its path for nested options, for example 'ssrfPolicy.hostnameAllowList' or 'fields[0].text'. */
+  readonly options: readonly string[];
+  /** The accepted shape at each location of an unknown key, for example 'page.click(ref, { doubleClick?, button?, … })'. */
+  readonly expected: string;
+  constructor(opts: { api: string; options: readonly string[]; expected: string }) {
+    const quoted = opts.options.map((key) => `"${key}"`).join(', ');
+    const lead = opts.expected.startsWith(`${opts.api}(`) ? ':' : '';
+    super(
+      `${opts.api}() got unknown option${opts.options.length === 1 ? '' : 's'} ${quoted}. Expected${lead} ${opts.expected}. Details: npx browserclaw help ${opts.api}`,
+    );
+    this.name = 'UnknownOptionError';
+    this.api = opts.api;
+    this.options = opts.options;
+    this.expected = opts.expected;
+  }
+}
+
 /** How an action addressed its element, rendered the same way in every targeting error. */
 export type ActionTarget =
   | { kind: 'ref'; ref: string }

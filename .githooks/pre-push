@@ -1,0 +1,2 @@
+#!/bin/sh
+npm run --silent format:check && npm run --silent lint
