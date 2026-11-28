@@ -31,6 +31,17 @@ describe('filterToViewport', () => {
     expect(omitted).toBe(1);
   });
 
+  it('omits the content of an iframe that is entirely off screen', () => {
+    const lines: ScopeLine[] = [
+      { indent: 0, box: box(0) },
+      { indent: 0, box: { x: 0, y: -500, width: 400, height: 100 }, iframe: true },
+      { indent: 1, box: box(450, 100) },
+    ];
+    const { keep, omitted } = filterToViewport(lines, viewport);
+    expect([...keep]).toEqual([0]);
+    expect(omitted).toBe(2);
+  });
+
   it('keeps boxless root lines and zero-size boxes on the edge', () => {
     const lines: ScopeLine[] = [{ indent: 0 }, { indent: 0, box: { x: 0, y: 600, width: 0, height: 0 } }];
     expect(filterToViewport(lines, viewport).keep.has(0)).toBe(true);

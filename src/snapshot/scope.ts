@@ -28,6 +28,8 @@ export interface ViewportMetrics {
 
 function intersects(box: Rect, clip: Rect): boolean {
   return (
+    clip.width > 0 &&
+    clip.height > 0 &&
     box.x < clip.x + clip.width &&
     box.x + box.width > clip.x - (box.width === 0 ? 1 : 0) &&
     box.y < clip.y + clip.height &&
