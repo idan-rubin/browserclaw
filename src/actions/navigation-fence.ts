@@ -648,15 +648,18 @@ function createTabFence(page: Page, session: CDPSession) {
     const targets = [...states.keys()];
     // Chrome holds a target's renderer commands while its document is pending, so stop that document first.
     const pending = targets.filter((target) => states.get(target)?.documentPending() === true);
-    if (pending.length > 0 && !mayStopLoading())
-      return { executionStopped: false, navigationStopped: false, pageResponsive: false };
+    const keepPending = pending.length > 0 && !mayStopLoading();
     const stops = await Promise.all(
-      pending.map((target) => bounded(target.send('Page.stopLoading'), RECOVERY_COMMAND_MS, 'stop loading')),
+      (keepPending ? [] : pending).map((target) =>
+        bounded(target.send('Page.stopLoading'), RECOVERY_COMMAND_MS, 'stop loading'),
+      ),
     );
     const navigationStopped = pending.some((target, index) => !target.parent && stops[index]);
-    const responsive = await Promise.all(targets.map(answers));
-    const busy = targets.filter((_, index) => !responsive[index]);
-    if (busy.length === 0) return { executionStopped: false, navigationStopped, pageResponsive: true };
+    // A kept document holds its own target, so only the others can be probed or stopped.
+    const reachable = keepPending ? targets.filter((target) => !pending.includes(target)) : targets;
+    const responsive = await Promise.all(reachable.map(answers));
+    const busy = reachable.filter((_, index) => !responsive[index]);
+    if (busy.length === 0) return { executionStopped: false, navigationStopped, pageResponsive: !keepPending };
     if (!(await mayTerminate())) return { executionStopped: false, navigationStopped, pageResponsive: false };
     const terminated = await Promise.all(
       busy.map((target) =>
@@ -667,7 +670,7 @@ function createTabFence(page: Page, session: CDPSession) {
     return {
       executionStopped: terminated.some(Boolean),
       navigationStopped,
-      pageResponsive: recovered.every(Boolean),
+      pageResponsive: !keepPending && recovered.every(Boolean),
     };
   };
   const onSessionClose = (): void => {

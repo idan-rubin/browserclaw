@@ -41,17 +41,21 @@ async function prepareRecovery(page: Page, cdpUrl: string, ssrfPolicy: SsrfPolic
 interface RunningEvaluation {
   page: Page;
   done: Promise<void>;
+  /** The script sent to the page has not settled, even if its call already timed out or was aborted. */
+  scriptPending: boolean;
 }
 
 const runningEvaluations = new Set<RunningEvaluation>();
 const TERMINATION_SETTLE_MS = 250;
+const PENDING_DOCUMENT_GRACE_MS = 5000;
+const PENDING_DOCUMENT_RECHECK_MS = 250;
 
 function startEvaluation(page: Page): { entry: RunningEvaluation; end: () => void } {
   let resolve: () => void = () => undefined;
   const done = new Promise<void>((settle) => {
     resolve = settle;
   });
-  const entry = { page, done };
+  const entry: RunningEvaluation = { page, done, scriptPending: false };
   runningEvaluations.add(entry);
   return {
     entry,
@@ -60,6 +64,14 @@ function startEvaluation(page: Page): { entry: RunningEvaluation; end: () => voi
       resolve();
     },
   };
+}
+
+function trackScript(entry: RunningEvaluation, script: Promise<unknown>): void {
+  entry.scriptPending = true;
+  const settled = (): void => {
+    entry.scriptPending = false;
+  };
+  void script.then(settled, settled);
 }
 
 function describeError(error: unknown): string {
@@ -80,13 +92,12 @@ function othersOnTab(page: Page, self: RunningEvaluation): RunningEvaluation[] {
 async function stopOverrunningScript(
   page: Page,
   self: RunningEvaluation,
-  afterHolders = false,
+  keepPendingDocuments = false,
 ): Promise<TabExecutionRecovery & { deferred: boolean }> {
   let holders: RunningEvaluation[] = [];
   const recovery = await recoverTabExecution(page, {
-    // Once the holders end, a document still pending may be one they started.
     mayStopLoading: () => {
-      if (afterHolders) return false;
+      if (keepPendingDocuments) return false;
       holders = othersOnTab(page, self);
       return holders.length === 0;
     },
@@ -102,8 +113,14 @@ async function stopOverrunningScript(
 function stopOnceReleased(page: Page, holders: RunningEvaluation[], self: RunningEvaluation): void {
   void Promise.all(holders.map((entry) => entry.done))
     .then(async () => {
-      if (page.isClosed() || othersOnTab(page, self).length > 0) return;
-      await stopOverrunningScript(page, self, true);
+      // A document still pending may be one a holder started, so it gets a grace period before it is stopped.
+      const graceEnds = Date.now() + PENDING_DOCUMENT_GRACE_MS;
+      while (self.scriptPending && !page.isClosed() && othersOnTab(page, self).length === 0) {
+        const keepPendingDocuments = Date.now() < graceEnds;
+        const { deferred, pageResponsive } = await stopOverrunningScript(page, self, keepPendingDocuments);
+        if (deferred || pageResponsive || !keepPendingDocuments) return;
+        await new Promise((resolve) => setTimeout(resolve, PENDING_DOCUMENT_RECHECK_MS));
+      }
     })
     .catch((error: unknown) => {
       console.warn(`[browserclaw] could not stop the timed-out script: ${describeError(error)}`);
@@ -231,6 +248,7 @@ export async function evaluateInAllFramesViaPlaywright(opts: {
           timeoutMs: remaining,
         });
         evaluation = pending;
+        trackScript(running.entry, pending);
         result = await withFrameBudget(
           () => pending,
           deadline,
@@ -406,6 +424,7 @@ export async function evaluateViaPlaywright(opts: {
     running = started.entry;
     try {
       const evaluation = evaluate();
+      trackScript(started.entry, evaluation);
       // The script keeps running after a timeout; its later rejection is already reported as the timeout.
       evaluation.catch(() => undefined);
       const outcome = await deadline.race(evaluation);

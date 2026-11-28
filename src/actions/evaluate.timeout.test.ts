@@ -35,6 +35,33 @@ function fixture(evaluate: () => Promise<unknown>) {
 
 const permissive = { dangerouslyAllowPrivateNetwork: true };
 
+type Fence = ReturnType<typeof createFakeNavigationFence>;
+
+function childEvent(fence: Fence, method: string, params: unknown): void {
+  fence.emit('Target.receivedMessageFromTarget', { sessionId: 'CHILD', message: JSON.stringify({ method, params }) });
+}
+
+function childCommands(fence: Fence): string[] {
+  return fence.session.send.mock.calls.flatMap(([method, params]) =>
+    method === 'Target.sendMessageToTarget' ? [(JSON.parse(String(params?.message)) as { method: string }).method] : [],
+  );
+}
+
+/** Answers every command sent to the child frame's session, as a responsive child renderer would. */
+function childFrameAnswers(fence: Fence) {
+  const answer = fence.session.send.getMockImplementation();
+  return async (method: string, params?: Record<string, unknown>): Promise<unknown> => {
+    if (method !== 'Target.sendMessageToTarget') return await answer?.(method, params);
+    const { id, method: command } = JSON.parse(String(params?.message)) as { id: number; method: string };
+    const result =
+      command === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'CHILD-FRAME', url: 'about:blank' } } } : {};
+    queueMicrotask(() => {
+      fence.emit('Target.receivedMessageFromTarget', { sessionId: 'CHILD', message: JSON.stringify({ id, result }) });
+    });
+    return {};
+  };
+}
+
 describe('evaluate hard timeout', () => {
   it('stops a synchronous loop on the fence session and reports the page responsive again', async () => {
     const { fence, sent } = fixture(() => new Promise(() => undefined));
@@ -203,6 +230,83 @@ describe('evaluate hard timeout', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(sent('Page.stopLoading')).toBe(0);
   }, 10_000);
+
+  it('stops a deferred script after a grace period when a kept document never commits', async () => {
+    let finishOther: (value: unknown) => void = () => undefined;
+    const scripts: Promise<unknown>[] = [
+      new Promise((resolve) => {
+        finishOther = resolve;
+      }),
+    ];
+    const { fence, sent, run } = fixture(() => scripts.shift() ?? new Promise(() => undefined));
+    const call = (timeoutMs: number): Promise<unknown> =>
+      evaluateViaPlaywright({ cdpUrl: 'http://localhost:9222', fn: '() => 1', timeoutMs, ssrfPolicy: permissive });
+    const other = call(15_000);
+    await vi.waitFor(() => {
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+    await fence.pauseDocument('http://93.184.216.34/next');
+    const open = fence.hold(['Runtime.evaluate'], { until: 'Runtime.terminateExecution' });
+    await expect(call(500)).rejects.toMatchObject({ name: 'EvaluateTimeoutError', executionStopped: false });
+    finishOther('other done');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(sent('Page.stopLoading')).toBe(0);
+    await vi.waitFor(
+      () => {
+        expect(sent('Page.stopLoading')).toBe(1);
+        expect(sent('Runtime.terminateExecution')).toBe(1);
+      },
+      { timeout: 8000 },
+    );
+    open();
+    await expect(other).resolves.toBe('other done');
+  }, 20_000);
+
+  it('stops a deferred script in the main frame while an out-of-process iframe is loading', async () => {
+    let finishOther: (value: unknown) => void = () => undefined;
+    const scripts: Promise<unknown>[] = [
+      new Promise((resolve) => {
+        finishOther = resolve;
+      }),
+    ];
+    const { fence, sent, run } = fixture(() => scripts.shift() ?? new Promise(() => undefined));
+    const call = (timeoutMs: number): Promise<unknown> =>
+      evaluateViaPlaywright({ cdpUrl: 'http://localhost:9222', fn: '() => 1', timeoutMs, ssrfPolicy: permissive });
+    const other = call(15_000);
+    await vi.waitFor(() => {
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+    fence.session.send.mockImplementation(childFrameAnswers(fence));
+    fence.emit('Target.attachedToTarget', {
+      sessionId: 'CHILD',
+      targetInfo: { targetId: 'CHILD-FRAME', type: 'iframe', url: 'http://93.184.216.34/ad' },
+      waitingForDebugger: true,
+    });
+    await vi.waitFor(() => {
+      expect(childCommands(fence)).toContain('Runtime.runIfWaitingForDebugger');
+    });
+    childEvent(fence, 'Fetch.requestPaused', {
+      requestId: 'child-document',
+      request: { url: 'http://93.184.216.34/slow-ad', headers: {} },
+      frameId: 'CHILD-FRAME',
+      resourceType: 'Document',
+    });
+    await vi.waitFor(() => {
+      expect(childCommands(fence)).toContain('Fetch.continueRequest');
+    });
+    const open = fence.hold(['Runtime.evaluate'], { until: 'Runtime.terminateExecution' });
+    await expect(call(500)).rejects.toMatchObject({ name: 'EvaluateTimeoutError', executionStopped: false });
+    finishOther('other done');
+    await vi.waitFor(
+      () => {
+        expect(sent('Runtime.terminateExecution')).toBe(1);
+      },
+      { timeout: 3000 },
+    );
+    expect(childCommands(fence)).not.toContain('Page.stopLoading');
+    open();
+    await expect(other).resolves.toBe('other done');
+  }, 20_000);
 
   it('does not terminate a pending asynchronous script on a responsive page', async () => {
     const { sent } = fixture(() => new Promise(() => undefined));
