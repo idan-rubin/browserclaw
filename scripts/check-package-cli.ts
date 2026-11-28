@@ -37,9 +37,9 @@ for (const module of ['playwright-core', 'typescript'])
 
 const guide = execFileSync(process.execPath, [cli, 'skill'], { encoding: 'utf8' });
 const lines = guide.trimEnd().split('\n');
-const end = new RegExp(
-  `^${GUIDE_END_PREFIX.replace(/[[\]]/g, '\\$&')}${pkg.version.replaceAll('.', '\\.')} \\((\\d+) lines\\)$`,
-).exec(lines.at(-1) ?? '');
+const lastLine = lines.at(-1) ?? '';
+const endStart = `${GUIDE_END_PREFIX}${pkg.version} (`;
+const end = lastLine.startsWith(endStart) ? /^(\d+) lines\)$/.exec(lastLine.slice(endStart.length)) : null;
 check(end !== null, `the guide's last line is not the end line for v${pkg.version}: ${lines.at(-1) ?? ''}`);
 check(
   Number(end?.[1]) === lines.length,
