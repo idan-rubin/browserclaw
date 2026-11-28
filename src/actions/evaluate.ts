@@ -2,7 +2,8 @@ import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import {
   getPageForTargetId,
   ensurePageState,
-  refLocator,
+  resolveRefLocator,
+  createActionDeadline,
   normalizeTimeoutMs,
   forceDisconnectPlaywrightConnection,
   tryTerminateExecutionForPage,
@@ -303,15 +304,18 @@ export async function evaluateViaPlaywright(opts: {
   const previousUrl = page.url();
   try {
     if (opts.ref !== undefined && opts.ref !== '') {
-      const locator = refLocator(page, opts.ref);
+      const ref = opts.ref;
+      const deadline = createActionDeadline(evaluateTimeout);
       return await assertInteractionNavigationCompletedSafely({
-        action: () =>
-          runEvaluation(() =>
+        action: async () => {
+          const { locator } = await resolveRefLocator(page, ref, { deadline, signal });
+          return await runEvaluation(() =>
             locator.evaluate(ELEMENT_EVALUATOR as (...args: unknown[]) => unknown, {
               fnBody: fnText,
               timeoutMs: evaluateTimeout,
             }),
-          ),
+          );
+        },
         abortPromise,
         cdpUrl: opts.cdpUrl,
         page,

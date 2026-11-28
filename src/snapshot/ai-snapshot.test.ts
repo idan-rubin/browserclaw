@@ -9,32 +9,65 @@ vi.mock('../actions/navigation.js', () => ({
   assertPageNavigationCompletedSafely: () => Promise.resolve(),
 }));
 
-vi.mock('./dom-enrichment.js', () => ({
-  enrichSnapshotFromDom: () => Promise.resolve({ refs: {}, additions: [] }),
-  mergeSnapshotWithEnrichment: (built: unknown) => built,
-  nextRefCounter: () => 1,
-}));
-
-const { mockGetPageForTargetId, mockTakeAiSnapshotText, mockStoreRoleRefsForTarget } = vi.hoisted(() => ({
+const { mockGetPageForTargetId, mockTakeAiSnapshotText, captures } = vi.hoisted(() => ({
   mockGetPageForTargetId: vi.fn<(opts: unknown) => Promise<Page>>(),
   mockTakeAiSnapshotText: vi.fn<(page: Page, timeoutMs: number) => Promise<string>>(),
-  mockStoreRoleRefsForTarget: vi.fn(),
+  captures: [] as { commit: () => void; abandon: () => void; committed: boolean }[],
+}));
+
+vi.mock('./aria-capture.js', () => ({
+  captureAriaSnapshot: async (opts: { page: Page; signal?: AbortSignal }) => {
+    const text = await mockTakeAiSnapshotText(opts.page, 1000);
+    opts.signal?.throwIfAborted();
+    const refs = Object.fromEntries(
+      [...text.matchAll(/- (\w+) "([^"]*)" \[ref=(e\d+)\]/g)].map((match) => [
+        match[3],
+        { role: match[1], name: match[2] },
+      ]),
+    );
+    const count = Object.keys(refs).length;
+    return {
+      result: {
+        snapshot: text || '(empty)',
+        refs,
+        stats: { lines: 1, chars: text.length, refs: count, interactive: count },
+      },
+      interactive: count,
+    };
+  },
 }));
 
 vi.mock('../connection.js', () => ({
   getPageForTargetId: mockGetPageForTargetId,
   ensurePageState: () => ({}),
-  storeRoleRefsForTarget: mockStoreRoleRefsForTarget,
   normalizeTimeoutMs: (timeoutMs: number | undefined, fallback: number) => timeoutMs ?? fallback,
-  takeAiSnapshotText: mockTakeAiSnapshotText,
+  createActionDeadline: (timeoutMs: number) => ({ timeoutMs, at: Date.now() + timeoutMs, remaining: () => timeoutMs }),
+  refRegistryFor: () => ({
+    lock: () => Promise.resolve(() => undefined),
+    beginCapture: () => {
+      const capture = {
+        committed: false,
+        commit: () => {
+          capture.committed = true;
+        },
+        abandon: () => undefined,
+      };
+      captures.push(capture);
+      return capture;
+    },
+  }),
 }));
 
 const { snapshotAi } = await import('./ai-snapshot.js');
 
+const commits = () => captures.filter((capture) => capture.committed).length;
+
 function makeMockPage(urls: string[]): Page {
   let i = 0;
+  const main = {};
   return Object.assign(new EventEmitter(), {
     url: () => urls[Math.min(i++, urls.length - 1)] ?? '',
+    mainFrame: () => main,
   }) as unknown as Page;
 }
 
@@ -42,7 +75,7 @@ describe('snapshotAi hydration retry', () => {
   beforeEach(() => {
     mockGetPageForTargetId.mockReset();
     mockTakeAiSnapshotText.mockReset();
-    mockStoreRoleRefsForTarget.mockReset();
+    captures.length = 0;
   });
 
   it('returns immediately when waitForHydration is disabled, even with empty snapshot', async () => {
@@ -55,15 +88,27 @@ describe('snapshotAi hydration retry', () => {
     expect(result.refs).toEqual({});
   });
 
-  it('rejects same-URL navigation during a capture even without hydration', async () => {
+  it('captures once more after a same-URL navigation and gives up when the second capture races too', async () => {
     const page = makeMockPage(['https://example.test/']);
     mockGetPageForTargetId.mockResolvedValue(page);
+    mockTakeAiSnapshotText.mockImplementationOnce(() => {
+      (page as unknown as EventEmitter).emit('framenavigated', {});
+      return Promise.resolve('- button "Old" [ref=e1]');
+    });
+    mockTakeAiSnapshotText.mockResolvedValueOnce('- button "New" [ref=e2]');
+    const result = await snapshotAi({ cdpUrl: 'http://localhost:9222' });
+    expect(result.snapshot).toContain('New');
+    expect(commits()).toBe(1);
+
+    captures.length = 0;
+    mockTakeAiSnapshotText.mockClear();
     mockTakeAiSnapshotText.mockImplementation(() => {
       (page as unknown as EventEmitter).emit('framenavigated', {});
       return Promise.resolve('- button "Old" [ref=e1]');
     });
     await expect(snapshotAi({ cdpUrl: 'http://localhost:9222' })).rejects.toBeInstanceOf(NavigationRaceError);
-    expect(mockStoreRoleRefsForTarget).not.toHaveBeenCalled();
+    expect(mockTakeAiSnapshotText).toHaveBeenCalledTimes(2);
+    expect(commits()).toBe(0);
   });
 
   it('does not publish refs after cancellation during capture, with a successful control', async () => {
@@ -75,12 +120,11 @@ describe('snapshotAi hydration retry', () => {
       return Promise.resolve('- button "Discard" [ref=e1]');
     });
     await expect(snapshotAi({ cdpUrl: 'test', signal: controller.signal })).rejects.toBe(reason);
-    expect(mockStoreRoleRefsForTarget).not.toHaveBeenCalled();
+    expect(commits()).toBe(0);
     mockTakeAiSnapshotText.mockResolvedValue('- button "Keep" [ref=e2]');
-    await snapshotAi({ cdpUrl: 'test' });
-    expect(mockStoreRoleRefsForTarget).toHaveBeenCalledWith(
-      expect.objectContaining({ refs: { e2: { role: 'button', name: 'Keep' } } }),
-    );
+    const kept = await snapshotAi({ cdpUrl: 'test' });
+    expect(kept.refs).toEqual({ e2: { role: 'button', name: 'Keep' } });
+    expect(commits()).toBe(1);
     mockTakeAiSnapshotText.mockClear();
     await expect(snapshotAi({ cdpUrl: 'test', signal: controller.signal })).rejects.toBe(reason);
     expect(mockTakeAiSnapshotText).not.toHaveBeenCalled();
@@ -116,58 +160,32 @@ describe('snapshotAi hydration retry', () => {
     ).rejects.toBeInstanceOf(SnapshotHydrationError);
   });
 
-  it('throws NavigationRaceError when URL changes between retries during hydration', async () => {
-    // page.url() is called at: entry (initial), post-snapshot (snapshotUrl),
-    // post-enrichment (postEnrichUrl), post-sleep (waitUrl). We keep the
-    // first three aligned so the check fires on the post-sleep waitUrl,
-    // exercising the between-retries race path.
-    mockGetPageForTargetId.mockResolvedValue(
-      makeMockPage(['https://a.test/', 'https://a.test/', 'https://a.test/', 'https://b.test/']),
-    );
-    mockTakeAiSnapshotText.mockResolvedValue('');
+  it('captures the new document when the URL changes between hydration retries', async () => {
+    mockGetPageForTargetId.mockResolvedValue(makeMockPage(['https://a.test/', 'https://a.test/', 'https://b.test/']));
+    mockTakeAiSnapshotText.mockResolvedValueOnce('').mockResolvedValue('- button "OK" [ref=e1]');
 
-    await expect(
-      snapshotAi({
-        cdpUrl: 'http://localhost:9222',
-        targetId: 't1',
-        options: { waitForHydration: 2000 },
-      }),
-    ).rejects.toBeInstanceOf(NavigationRaceError);
+    const result = await snapshotAi({
+      cdpUrl: 'http://localhost:9222',
+      targetId: 't1',
+      options: { waitForHydration: 2000 },
+    });
+    expect(result.contentMeta?.sourceUrl).toBe('https://b.test/');
+    expect(commits()).toBe(1);
   });
 
-  it('throws NavigationRaceError before returning when URL drifted during the snapshot itself', async () => {
-    // initialUrl=A, then snapshotUrl=B — the page navigated while takeAiSnapshotText ran.
-    // Even though the snapshot has interactive refs, we must not return stale sourceUrl.
+  it('captures once more when the URL drifted during a hydration capture', async () => {
+    // initialUrl=A, then snapshotUrl=B: the page navigated while the capture ran, so the retry captures B.
     mockGetPageForTargetId.mockResolvedValue(makeMockPage(['https://a.test/', 'https://b.test/']));
     mockTakeAiSnapshotText.mockResolvedValue('- button "OK" [ref=e1]');
 
-    await expect(
-      snapshotAi({
-        cdpUrl: 'http://localhost:9222',
-        targetId: 't1',
-        options: { waitForHydration: 2000 },
-      }),
-    ).rejects.toBeInstanceOf(NavigationRaceError);
-  });
-
-  it('throws NavigationRaceError when URL drifts during DOM enrichment', async () => {
-    // initialUrl=A, snapshotUrl=A (no drift during takeAiSnapshotText), then
-    // postEnrichUrl=B — the page navigated while enrichSnapshotFromDom ran.
-    // Without this check, we'd merge AI-snapshot refs (from A) with
-    // DOM-enrichment data (from B) and return/store the inconsistent result.
-    mockGetPageForTargetId.mockResolvedValue(makeMockPage(['https://a.test/', 'https://a.test/', 'https://b.test/']));
-    mockTakeAiSnapshotText.mockResolvedValue('- button "OK" [ref=e1]');
-
-    await expect(
-      snapshotAi({
-        cdpUrl: 'http://localhost:9222',
-        targetId: 't1',
-        options: { waitForHydration: 2000 },
-      }),
-    ).rejects.toBeInstanceOf(NavigationRaceError);
-
-    // And the ref cache must not have been stamped.
-    expect(mockStoreRoleRefsForTarget).not.toHaveBeenCalled();
+    const result = await snapshotAi({
+      cdpUrl: 'http://localhost:9222',
+      targetId: 't1',
+      options: { waitForHydration: 2000 },
+    });
+    expect(result.contentMeta?.sourceUrl).toBe('https://b.test/');
+    expect(mockTakeAiSnapshotText).toHaveBeenCalledTimes(2);
+    expect(commits()).toBe(1);
   });
 
   it('threads ssrfPolicy into getPageForTargetId', async () => {
@@ -195,11 +213,10 @@ describe('snapshotAi hydration retry', () => {
     expect(result.contentMeta?.sourceUrl).toBe('https://b.test/');
   });
 
-  it('does not poison the per-target ref cache when NavigationRaceError is thrown', async () => {
-    // If we threw a race error but still called storeRoleRefsForTarget, a caller
-    // that caught and retried without re-snapshotting could target refs bound
-    // to a discarded document. The store must only happen on success.
-    mockGetPageForTargetId.mockResolvedValue(makeMockPage(['https://a.test/', 'https://b.test/']));
+  it('does not publish refs when both captures race a navigation', async () => {
+    // A caller that caught the race error and acted without re-snapshotting must not find refs bound to a discarded document.
+    const urls = ['https://a.test/', 'https://b.test/', 'https://b.test/', 'https://c.test/'];
+    mockGetPageForTargetId.mockResolvedValue(makeMockPage(urls));
     mockTakeAiSnapshotText.mockResolvedValue('- button "OK" [ref=e1]');
 
     await expect(
@@ -210,12 +227,10 @@ describe('snapshotAi hydration retry', () => {
       }),
     ).rejects.toBeInstanceOf(NavigationRaceError);
 
-    expect(mockStoreRoleRefsForTarget).not.toHaveBeenCalled();
+    expect(commits()).toBe(0);
   });
 
-  it('does not store refs on retry iterations, only on the returned snapshot', async () => {
-    // Two empty iterations then a ready one. Previously we'd call store 3 times
-    // (once per iteration); now we only call it on the final success.
+  it('publishes refs only for the returned snapshot, not for hydration retries', async () => {
     mockGetPageForTargetId.mockResolvedValue(makeMockPage(['https://a.test/']));
     mockTakeAiSnapshotText
       .mockResolvedValueOnce('')
@@ -228,6 +243,8 @@ describe('snapshotAi hydration retry', () => {
       options: { waitForHydration: 2000 },
     });
 
-    expect(mockStoreRoleRefsForTarget).toHaveBeenCalledTimes(1);
+    expect(captures).toHaveLength(3);
+    expect(commits()).toBe(1);
+    expect(captures[2].committed).toBe(true);
   });
 });

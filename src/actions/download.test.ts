@@ -29,7 +29,8 @@ vi.mock('../connection.js', async (importOriginal) => {
     ...actual,
     getPageForTargetId: mockGetPageForTargetId,
     ensurePageState: mockEnsurePageState,
-    refLocator: mockRefLocator,
+    resolveRefLocator: (page: unknown, ref: string) =>
+      Promise.resolve().then(() => ({ locator: mockRefLocator(page, ref) as unknown })),
     normalizeTimeoutMs: mockNormalizeTimeoutMs,
     bumpDownloadArmId: mockBumpDownloadArmId,
     toAIFriendlyError: (err: unknown) => (err instanceof Error ? err : new Error(String(err))),

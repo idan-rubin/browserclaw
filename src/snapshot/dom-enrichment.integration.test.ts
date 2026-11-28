@@ -4,8 +4,8 @@
  *
  *   1. Icon-only buttons (no accessible name, only an `id`) are discovered
  *   2. Elements in open shadow roots are discovered
- *   3. `data-bc-ref` stamps are cleared on re-snapshot so re-used ref numbers
- *      cannot match two elements at once
+ *   3. `data-bc-ref` stamps persist across scans, and a copied stamp never names
+ *      two elements
  *   4. Enriched refs resolve to real locators that can click through to
  *      handler invocation (proving end-to-end that the selector is correct)
  *
@@ -18,7 +18,16 @@ import type { Browser, Page } from 'playwright-core';
 import { chromium } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { enrichSnapshotFromDom, mergeSnapshotWithEnrichment, nextRefCounter } from './dom-enrichment.js';
+import type * as Connection from '../connection.js';
+
+const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
+vi.mock('../connection.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof Connection>()),
+  getPageForTargetId: mocks.page,
+}));
+
+import { snapshotAi } from './ai-snapshot.js';
+import { enrichSnapshotFromDom, mergeSnapshotWithEnrichment } from './dom-enrichment.js';
 
 const ICON_BUTTON_PAGE = [
   '<!doctype html><html><body>',
@@ -71,22 +80,18 @@ function dataUrl(html: string): string {
   return `data:text/html;base64,${Buffer.from(html).toString('base64')}`;
 }
 
-const chromiumAvailable = ((): boolean => {
-  try {
-    return existsSync(chromium.executablePath());
-  } catch {
-    return false;
-  }
-})();
+const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
+  existsSync,
+);
 
-const d = chromiumAvailable ? describe : describe.skip;
+const d = executablePath !== undefined ? describe : describe.skip;
 
 d('enrichSnapshotFromDom (integration)', () => {
   let browser: Browser;
   let page: Page;
 
   beforeAll(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, executablePath });
     page = await browser.newPage();
   });
 
@@ -96,10 +101,11 @@ d('enrichSnapshotFromDom (integration)', () => {
 
   it('discovers icon-only buttons identified by id only', async () => {
     await page.goto(dataUrl(ICON_BUTTON_PAGE));
-    const { lines, refs } = await enrichSnapshotFromDom(page, 1);
+    const { lines, refs } = await enrichSnapshotFromDom(page);
 
     const ids = Object.values(refs).map((r) => r.selector);
-    expect(ids).toContain('[data-bc-ref="e1"]');
+    expect(ids).toHaveLength(1);
+    expect(ids[0]).toMatch(/^\[data-bc-ref="e\d+"\]$/);
 
     const settingsLine = lines.find((l) => l.includes('settings-btn'));
     expect(settingsLine).toBeDefined();
@@ -110,29 +116,41 @@ d('enrichSnapshotFromDom (integration)', () => {
 
   it('traverses open shadow roots', async () => {
     await page.goto(dataUrl(SHADOW_DOM_PAGE));
-    const { lines } = await enrichSnapshotFromDom(page, 1);
+    const { lines } = await enrichSnapshotFromDom(page);
     const shadowLine = lines.find((l) => l.includes('shadow-btn'));
     expect(shadowLine).toBeDefined();
   });
 
-  it('clears stale data-bc-ref stamps between snapshots', async () => {
+  it("keeps an element's stamp and ref across scans", async () => {
     await page.goto(dataUrl(ICON_BUTTON_PAGE));
 
-    await enrichSnapshotFromDom(page, 1);
-    const firstStamp = await page.evaluate(() => document.querySelectorAll('[data-bc-ref]').length);
-    expect(firstStamp).toBe(1);
+    const first = Object.keys((await enrichSnapshotFromDom(page)).refs);
+    expect(await page.evaluate(() => document.querySelectorAll('[data-bc-ref]').length)).toBe(1);
 
-    await enrichSnapshotFromDom(page, 1);
-    const secondStamp = await page.evaluate(() => document.querySelectorAll('[data-bc-ref]').length);
-    expect(secondStamp).toBe(1);
+    const second = Object.keys((await enrichSnapshotFromDom(page)).refs);
+    expect(second).toEqual(first);
+    expect(await page.evaluate(() => document.querySelectorAll('[data-bc-ref]').length)).toBe(1);
+  });
 
-    const match = await page.evaluate(() => document.querySelectorAll('[data-bc-ref="e1"]').length);
-    expect(match).toBe(1);
+  it('gives fresh refs to elements sharing a copied stamp and removes stamps it never issued', async () => {
+    await page.goto(dataUrl('<button id="a">A</button><button id="b">B</button><button id="c">C</button>'));
+    const first = await enrichSnapshotFromDom(page);
+    const refA = first.items.find((item) => item.line.includes('[id="a"]'))?.ref ?? '';
+    await page.evaluate((ref) => {
+      document.getElementById('b')?.setAttribute('data-bc-ref', ref);
+      document.getElementById('c')?.setAttribute('data-bc-ref', 'e999999');
+    }, refA);
+    const second = await enrichSnapshotFromDom(page);
+    const byId = (id: string) => second.items.find((item) => item.line.includes(`[id="${id}"]`))?.ref;
+    expect(byId('a')).not.toBe(refA);
+    expect(byId('b')).not.toBe(refA);
+    expect(byId('c')).not.toBe('e999999');
+    expect(new Set(second.items.map((item) => item.ref)).size).toBe(3);
   });
 
   it('enriched selector resolves to an element that actually clicks', async () => {
     await page.goto(dataUrl(ICON_BUTTON_PAGE));
-    const { refs } = await enrichSnapshotFromDom(page, 1);
+    const { refs } = await enrichSnapshotFromDom(page);
 
     const ref = Object.values(refs).find((r) => r.selector?.startsWith('[data-bc-ref=') === true);
     expect(ref).toBeDefined();
@@ -149,7 +167,7 @@ d('enrichSnapshotFromDom (integration)', () => {
     await page.fill('#pw', 'hunter2-typed');
     await page.fill('#otp', '246810');
     await page.fill('#city', 'Lisbon');
-    const { lines } = await enrichSnapshotFromDom(page, 1);
+    const { lines } = await enrichSnapshotFromDom(page);
     const text = lines.join('\n');
     expect(text).not.toContain('hunter2-typed');
     expect(text).not.toContain('246810');
@@ -167,7 +185,7 @@ d('enrichSnapshotFromDom (integration)', () => {
       Element.prototype.getAttribute = () => null;
       Object.defineProperty(Element.prototype, 'tagName', { get: () => 'DIV' });
     });
-    const { lines } = await enrichSnapshotFromDom(page, 1);
+    const { lines } = await enrichSnapshotFromDom(page);
     const text = lines.join('\n');
     expect(text).not.toContain('hunter2-typed');
     expect(text).not.toContain('246810');
@@ -180,15 +198,15 @@ d('enrichSnapshotFromDom (integration)', () => {
     await page.goto(dataUrl(STALE_SHADOW_STAMP_PAGE));
     await page.fill('#otp', '246810');
     await page.fill('#city', 'Lisbon');
-    expect((await enrichSnapshotFromDom(page, 1)).lines.join('\n')).toContain('[id="inner"]');
+    expect((await enrichSnapshotFromDom(page)).lines.join('\n')).toContain('[id="inner"]');
     await page.evaluate(() => {
       const inner = document.getElementById('host')?.shadowRoot?.querySelector('button');
       if (inner) inner.style.display = 'none';
       Element.prototype.getAttribute = () => null;
       Object.defineProperty(Element.prototype, 'tagName', { get: () => 'DIV' });
     });
-    for (const startRef of [1, 2]) {
-      const text = (await enrichSnapshotFromDom(page, startRef)).lines.join('\n');
+    for (let scan = 0; scan < 2; scan++) {
+      const text = (await enrichSnapshotFromDom(page)).lines.join('\n');
       expect(text).not.toContain('246810');
       expect(text).toContain('[id="otp"] [data-typed="redacted"]');
       expect(text).toContain('[id="city"] [data-typed="Lisbon"]');
@@ -211,7 +229,7 @@ d('enrichSnapshotFromDom (integration)', () => {
         return push.apply(this, items);
       };
     });
-    const { lines, refs } = await enrichSnapshotFromDom(page, 1);
+    const { lines, refs } = await enrichSnapshotFromDom(page);
     const text = lines.join('\n');
     expect(text).not.toContain('246810');
     expect(text).not.toContain('body');
@@ -232,15 +250,16 @@ d('enrichSnapshotFromDom (integration)', () => {
       };
     });
     const built = { snapshot: '- link "Home" [ref=e1]', refs: { e1: { role: 'link', name: 'Home' } } };
-    const merged = mergeSnapshotWithEnrichment(built, await enrichSnapshotFromDom(page, nextRefCounter(built.refs)));
+    const merged = mergeSnapshotWithEnrichment(built, await enrichSnapshotFromDom(page));
     expect(merged.refs.e1).toEqual(built.refs.e1);
     expect(merged.snapshot.match(/\[ref=e1\]/g)).toHaveLength(1);
-    expect(merged.snapshot).toContain('[ref=e2] [id="save"]');
+    expect(merged.snapshot).toMatch(/\[ref=e\d+\] \[id="save"\]/);
+    expect(merged.snapshot).not.toContain('[id="delete"]');
   });
 
   it('keeps the values of an ordinary control whose attribute names need escaping', async () => {
     await page.goto(dataUrl('<button id="b" data-testid="save" data-analytics.id="cta" data-a:b="c">B</button>'));
-    const text = (await enrichSnapshotFromDom(page, 1)).lines.join('\n');
+    const text = (await enrichSnapshotFromDom(page)).lines.join('\n');
     expect(text).toContain('[data-testid="save"]');
     expect(text).toContain('[data-analyticsid="cta"]');
     expect(text).toContain('[data-ab="c"]');
@@ -254,7 +273,7 @@ d('enrichSnapshotFromDom (integration)', () => {
           ".observe(document.getElementById('b'), { attributes: true, attributeFilter: ['data-bc-ref'] });</script>",
       ),
     );
-    const text = (await enrichSnapshotFromDom(page, 1)).lines.join('\n');
+    const text = (await enrichSnapshotFromDom(page)).lines.join('\n');
     expect(text).toContain('[data-testid="save"]');
     expect(text).toContain('[data-tick="redacted"]');
   });
@@ -266,7 +285,7 @@ d('enrichSnapshotFromDom (integration)', () => {
           '\'<button data-kind="primary">S</button><input autocomplete="one-time-code" data-typed="246810">\';</script>',
       ),
     );
-    const text = (await enrichSnapshotFromDom(page, 1)).lines.join('\n');
+    const text = (await enrichSnapshotFromDom(page)).lines.join('\n');
     expect(text).toContain('[data-kind="primary"]');
     expect(text).not.toContain('246810');
   });
@@ -282,11 +301,10 @@ d('enrichSnapshotFromDom (integration)', () => {
         return typeof value === 'function' ? (value.bind(target) as unknown) : value;
       },
     });
-    const text = (await enrichSnapshotFromDom(unreachable, 1)).lines.join('\n');
+    const text = (await enrichSnapshotFromDom(unreachable)).lines.join('\n');
     const warnings = warn.mock.calls.map(([message]) => String(message));
     warn.mockRestore();
-    expect(text).toContain('[ref=e1] [data-testid="redacted"]');
-    expect(text).toContain('[ref=e2] [data-testid="redacted"]');
+    expect(text.match(/\[ref=e\d+\] \[data-testid="redacted"\]/g)).toHaveLength(2);
     expect(warnings).toEqual(['[browserclaw] masked data values that could not be checked (Error)']);
   });
 
@@ -297,9 +315,9 @@ d('enrichSnapshotFromDom (integration)', () => {
     const timed = async (html: string): Promise<{ text: string; ms: number }> => {
       await page.goto('about:blank');
       await page.setContent(html);
-      await enrichSnapshotFromDom(page, 1);
+      await enrichSnapshotFromDom(page);
       const start = performance.now();
-      const { lines } = await enrichSnapshotFromDom(page, 1);
+      const { lines } = await enrichSnapshotFromDom(page);
       return { text: lines.join('\n'), ms: performance.now() - start };
     };
     const unchecked = await timed(fields((i) => `id="f${String(i)}"`) + table);
@@ -313,16 +331,34 @@ d('enrichSnapshotFromDom (integration)', () => {
     await page.setContent(
       `<button id="b" data-label='say "hi" [now]\\ ok' data-url="https://example.test/a?b=1&amp;c=é" data-long="${long}">B</button>`,
     );
-    const text = (await enrichSnapshotFromDom(page, 1)).lines.join('\n');
+    const text = (await enrichSnapshotFromDom(page)).lines.join('\n');
     expect(text).toContain('[data-label="say hi now \\ ok"]');
     expect(text).toContain('[data-url="https://example.test/a?b=1&c=é"]');
     expect(text).toContain(`[data-long="${'x'.repeat(120)}…"]`);
   });
 
-  it('nextRefCounter round-trips with a scoped scan', async () => {
-    await page.goto(dataUrl(ICON_BUTTON_PAGE));
-    const first = await enrichSnapshotFromDom(page, 5);
-    expect(Object.keys(first.refs)).toContain('e5');
-    expect(nextRefCounter(first.refs)).toBe(6);
+  it('aria snapshot lists each control with id/data-testid once, on its aria line', async () => {
+    await page.setContent(
+      '<button id="go" data-testid="go-btn">Go</button><input id="q" type="search" data-testid="query">' +
+        '<a id="home" href="/" data-track="nav">Home</a><select id="s" data-testid="sel"><option>One</option></select>' +
+        '<input id="n" type="number" data-qa="num"><button id="icon" data-action="x"></button>' +
+        '<div id="custom" data-testid="custom" tabindex="0" onclick="1" style="width:20px;height:20px"></div>',
+    );
+    mocks.page.mockResolvedValue(page);
+    for (const options of [{}, { interactive: true, compact: true }]) {
+      const { snapshot } = await snapshotAi({ cdpUrl: 'test', options });
+      for (const id of ['go', 'q', 'home', 's', 'n', 'icon'])
+        expect(snapshot.match(new RegExp(`\\[id="${id}"\\]`, 'g'))).toHaveLength(1);
+      expect(snapshot).toMatch(/- button "Go" \[ref=e\d+\] \[id="go"\] \[data-testid="go-btn"\]/);
+      expect(snapshot).toMatch(/- searchbox \[ref=e\d+\] \[id="q"\] \[data-testid="query"\]/);
+    }
+  });
+
+  it('keeps a candidate whose box matches a line of another role', async () => {
+    await page.setContent('<a href="#x" id="wrap" style="display:inline-block"><button id="inner">Go</button></a>');
+    mocks.page.mockResolvedValue(page);
+    const { snapshot } = await snapshotAi({ cdpUrl: 'test' });
+    expect(snapshot.match(/\[id="wrap"\]/g)).toHaveLength(1);
+    expect(snapshot.match(/\[id="inner"\]/g)).toHaveLength(1);
   });
 });

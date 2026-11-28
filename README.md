@@ -16,7 +16,7 @@ The AI-native browser automation library — born from [OpenClaw](https://github
 
 Most other tools in this space ship a complete AI agent: they take your task, own the LLM loop, decide what to click, and click it. Great — until you already _have_ an agent. Then you've got two brains fighting over who's in charge.
 
-browserclaw is just the eyes and hands. Call `snapshot()` and get an AI-readable text tree where every interactive element carries a numbered ref (`e1`, `e2`, …). The model reads text — the thing it's best at — and hands back a ref ID. browserclaw resolves that ref to one exact element through a Playwright locator and acts. Same page state → same ref → same result: deterministic targeting, no coordinate guessing, no LLM re-interpreting which element it meant. The reasoning stays in _your_ code.
+browserclaw is just the eyes and hands. Call `snapshot()` and get an AI-readable text tree where every interactive element carries a numbered ref (`e1`, `e2`, …). The model reads text — the thing it's best at — and hands back a ref ID. browserclaw resolves that ref to one exact element through a Playwright locator and acts. Same page state → same ref → same result: deterministic targeting, no coordinate guessing, no LLM re-interpreting which element it meant. A ref stays with its element across snapshots, and once that element is gone the ref fails at once instead of clicking whatever took its place. The reasoning stays in _your_ code.
 
 ```typescript
 import { BrowserClaw } from 'browserclaw';
@@ -83,13 +83,13 @@ browserclaw provides browser primitives you can call from an agent loop you alre
 
 Choose by the integration surface your application needs. Competitor details checked against their official documentation on October 10, 2026 (ego lite on November 24, 2026):
 
-| Tool | Integration surface | Action selection |
-| ---- | ------------------- | ---------------- |
-| [browserclaw](https://github.com/idan-rubin/browserclaw) | JS/TS library; caller owns the loop | Snapshot refs → Playwright locators; no model calls inside the library |
-| [browser-use](https://github.com/browser-use/browser-use) | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers |
-| [Stagehand](https://github.com/browserbase/stagehand) | SDK with browser methods and AI primitives; local or Browserbase browsers | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached |
-| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation | Snapshot refs or selectors through Playwright tools |
-| [ego lite](https://github.com/citrolabs/ego-lite) | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
+| Tool                                                          | Integration surface                                                                                                                 | Action selection                                                                                                               |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| [browserclaw](https://github.com/idan-rubin/browserclaw)      | JS/TS library; caller owns the loop                                                                                                 | Snapshot refs → Playwright locators; no model calls inside the library                                                         |
+| [browser-use](https://github.com/browser-use/browser-use)     | Python agent library; [Python/TypeScript Cloud SDK](https://github.com/browser-use/sdk) for hosted tasks and browser infrastructure | Agent-driven tasks, or caller-controlled managed browsers                                                                      |
+| [Stagehand](https://github.com/browserbase/stagehand)         | SDK with browser methods and AI primitives; local or Browserbase browsers                                                           | Direct locators plus natural-language `act`, `observe`, and `extract`; repeated AI calls can be cached                         |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | MCP tools; supports programmatic server creation                                                                                    | Snapshot refs or selectors through Playwright tools                                                                            |
+| [ego lite](https://github.com/citrolabs/ego-lite)             | Desktop browser app for macOS and Windows; agent CLIs drive it through the `ego-browser` skill, inside your logged-in profile       | Agent-written JavaScript calling in-page tools (snapshot, click, fill); snapshot refs come from its customized Chromium engine |
 
 browserclaw exposes snapshots and actions directly in application code. It ships no agent loop or hosted browser service. browser-use, Stagehand, and Playwright MCP also support composing browser operations into your application; their APIs, hosting options, and model involvement differ.
 
@@ -141,7 +141,7 @@ Requires a Chromium-based browser installed on the system (Chrome, Brave, Edge, 
 2. **AI reads** the snapshot text and picks a ref to act on
 3. **Actions target refs** → browserclaw resolves each ref to a Playwright locator and executes the action
 
-> **Note:** Refs belong to the snapshot that created them. Navigation or DOM changes can invalidate them; stale refs may fail with a lookup error or timeout. Always re-snapshot before acting on a changed page.
+> **Refs stay put while the element lives.** An element keeps its ref across snapshots, so a list that grows above it does not shift its number, and ids are never reused: an old ref can't land on a different element. When the element is gone, acting on its ref fails right away with a `StaleRefError` that says why (`removed`, `document-replaced`, `frame-detached`, `expired`), instead of waiting out a timeout. Refs inside iframes are plain `eN` too, and survive other frames navigating. The exception is a control Playwright cannot bind to an element (zero-size or `pointer-events: none`): its ref lasts only until the next snapshot.
 
 ## API
 
@@ -299,9 +299,10 @@ BrowserClaw exports structured errors so workflow code can tell apart the common
 import {
   BrowserTabNotFoundError, // targetId no longer resolves to an open tab
   BlockedBrowserTargetError, // target unavailable after SSRF policy blocked its navigation
-  StaleRefError, // ref is not in the current snapshot
+  StaleRefError, // the ref's element is gone; err.reason says why
+  AmbiguousTargetError, // clickByText/clickByRole/loc= matched several elements; err.candidates lists them
   SnapshotHydrationError, // snapshot returned without interactive refs
-  NavigationRaceError, // the page navigated during an operation
+  NavigationRaceError, // the page kept navigating during an operation (snapshot() already retried once)
   UnresponsiveCdpTargetError, // a tab never answered while connecting; close it or restart the browser
 } from 'browserclaw';
 
@@ -309,11 +310,14 @@ try {
   await page.click('e7');
 } catch (err) {
   if (err instanceof StaleRefError) {
+    // err.reason: 'removed' | 'document-replaced' | 'frame-detached' | 'expired' | 'unknown'
     await page.snapshot({ waitForHydration: true });
     // retry with a fresh ref
   } else throw err;
 }
 ```
+
+`StaleRefError.reason` tells you what happened: `removed` (the element left the page), `document-replaced` (the page or its frame navigated or reloaded), `frame-detached` (its iframe was removed), `expired` (a later snapshot no longer lists it), `unknown` (never issued, or forgotten).
 
 Every tab returns a `targetId` — this is the handle you use everywhere:
 
@@ -360,13 +364,16 @@ const { snapshot, refs, stats, untrusted } = await page.snapshot();
 
 // Options
 const result = await page.snapshot({
-  interactive: true, // Only interactive elements (buttons, links, inputs)
+  interactive: true, // Only interactive elements (buttons, links, inputs, and clickable elements with a pointer cursor)
   compact: true, // Remove structural containers without refs
   maxDepth: 6, // Limit tree depth
   maxChars: 80000, // Truncate if snapshot exceeds this size
   mode: 'aria', // 'aria' (default) or 'role'
   waitForHydration: 5000, // retry until refs appear (or ms budget); throws SnapshotHydrationError if empty
   minInteractiveRefs: 1, // minimum refs required when waitForHydration is set
+  scope: 'viewport', // only what is on screen, plus a line saying whether more is above or below
+  root: 'e12', // one container and its descendants (a ref from an earlier snapshot)
+  locators: true, // print a validated, durable loc=… locator next to each element (larger output)
 });
 
 // Raw ARIA accessibility tree (structured data, not text)
@@ -376,7 +383,13 @@ const { nodes } = await page.ariaSnapshot({ limit: 500 });
 **Snapshot modes:**
 
 - `'aria'` (default) — Uses Playwright's AI-mode snapshot. Refs are resolved via `aria-ref` locators. Best for most use cases. The supported dependency is `playwright-core` >= 1.63 (installed with browserclaw).
-- `'role'` — Captures the native accessibility tree and binds refs to DOM identities. Supports `selector` and `frameSelector` for scoped snapshots; navigation or frame replacement invalidates the capture.
+- `'role'` — Captures the native accessibility tree and binds refs to DOM identities. Supports `selector`, `frameSelector` and `root` for scoped snapshots; navigation or frame replacement invalidates the capture. It lists no pointer-cursor elements and has no `scope: 'viewport'` and no `locators`.
+
+**Smaller snapshots on long pages:** `scope: 'viewport'` lists only what is on screen and ends with a line like `[more content below the viewport: scrollY=0, viewport 600 / page 6332 px; …]`. On a 300-row list that is about 2.5k characters instead of 40k. Refs from a full snapshot keep working after a viewport snapshot, so you can mix the two, except refs for controls Playwright cannot bind, which last only until the next snapshot. `root: 'eN'` lists one container (a dialog, a list, an iframe) and nothing else; a ref from a role-mode snapshot needs `mode: 'role'`.
+
+**Locators that outlive the page:** `snapshot({ locators: true })` prints `[loc=role:button[name="Save"]]` or `[loc=css:[data-testid="save"]]` next to elements whose locator matched exactly that element, and sets `refs[id].loc`. Pass it wherever a ref goes, `click('loc=role:button[name="Save"]')`; unlike refs it still works after a reload or in a new session, which makes it the thing to save in a script. If the page later has two matches, the action fails with `AmbiguousTargetError` rather than guess. Off by default, because hints make snapshots noticeably larger.
+
+A snapshot taken while a click's navigation commits retries once on the new document instead of failing.
 
 > **Security:** All snapshot results include `untrusted: true` to signal that the content originates from an external web page. AI agents consuming snapshots should treat this content as potentially adversarial (e.g. prompt injection via page text).
 
@@ -384,7 +397,7 @@ const { nodes } = await page.ariaSnapshot({ limit: 500 });
 
 ### Actions
 
-All actions target elements by ref ID from the most recent snapshot.
+All actions target elements by ref ID from a snapshot. Any ref parameter also accepts a `loc=` locator hint.
 
 Actions that accept an abort `signal` stop waiting during page selection and before input dispatch. Policy checks already in progress continue in the background so a late denial still quarantines an unsafe document. Once input starts, navigation guards retain ownership until browser work and its policy checks settle.
 
@@ -440,7 +453,7 @@ Batches always stop when an action navigates or closes its page, even with `stop
 
 #### No-snapshot actions
 
-These methods find and click elements without needing a snapshot first — useful when you know the text or role but don't want the snapshot+ref round-trip.
+These methods find and click elements without needing a snapshot first — useful when you know the text or role but don't want the snapshot+ref round-trip. They search the main frame and never guess: an exact match wins over a partial one, and when several visible elements still match, the call throws `AmbiguousTargetError` listing them (`[0] button "Remove"`, `[1] link "Remove"`, …) so you can pass `{ index: N }` or click a ref instead.
 
 ```typescript
 // Click by visible text or title attribute
@@ -450,7 +463,8 @@ await page.clickByText('Save Changes', { exact: true });
 // Click by ARIA role and accessible name
 await page.clickByRole('button', 'Save');
 await page.clickByRole('link', 'Settings');
-await page.clickByRole('button', 'Create', { index: 1 }); // second match
+await page.clickByRole('button', 'Create', { index: 1 }); // second visible match (0-based)
+await page.clickByText('Remove', { index: 0 }); // first of several
 
 // Click by CSS selector
 await page.clickBySelector('#submit-btn');
@@ -707,10 +721,13 @@ const slow = await page.evaluate('() => document.readyState', { timeoutMs: 5000 
 Run JavaScript across the page's frames, including cross-origin iframes, subject to the configured SSRF policy. Results include successful evaluations; blocked frames and ordinary per-frame evaluation failures are skipped. `timeoutMs` sets one total evaluation budget across all frames (default 20 seconds). Exhausting it rejects the call rather than returning partial results.
 
 ```typescript
-const results = await page.evaluateInAllFrames(`() => {
+const results = await page.evaluateInAllFrames(
+  `() => {
   const el = document.querySelector('input[name="cardnumber"]');
   return el ? 'found' : null;
-}`, { timeoutMs: 5000 });
+}`,
+  { timeoutMs: 5000 },
+);
 // Returns: [{ frameUrl: '...', frameName: '...', result: 'found' }, ...]
 ```
 

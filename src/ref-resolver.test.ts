@@ -1,57 +1,100 @@
 import type { Frame, Page } from 'playwright-core';
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
+import { AmbiguousTargetError, StaleRefError } from './errors.js';
+import { nativeRefLocator } from './native-ref-identity.js';
 import { ensurePageState } from './page-utils.js';
+import { allocateRefId, type RefSpec } from './ref-registry.js';
 import {
+  createActionDeadline,
   normalizeCdpUrl,
   parseRoleRef,
+  raceDeadline,
+  refRegistryFor,
   requireRef,
   requireRefOrSelector,
   resolveInteractionTimeoutMs,
   resolveBoundedDelayMs,
-  rememberRoleRefsForTarget,
-  storeRoleRefsForTarget,
-  clearRoleRefsForCdpUrl,
-  refLocator,
+  resolveRefLocator,
 } from './ref-resolver.js';
+
+vi.mock('./native-ref-identity.js', () => ({ nativeRefLocator: vi.fn() }));
 
 // ─── Minimal mock helpers ───
 
-function mockPage(overrides: Record<string, unknown> = {}): Page {
+interface FakeDocument {
+  current: boolean;
+}
+
+interface FakeLocator {
+  selector: string;
+  matches: number;
+  nthIndex?: number;
+  count: () => Promise<number>;
+  evaluateAll: (fn: unknown, doc: { doc: FakeDocument }) => Promise<number>;
+  nth: (index: number) => FakeLocator;
+}
+
+/** A frame whose queries answer from `counts` (by selector or `role:name`) in its current document. */
+function fakeFrame(counts: Record<string, number>) {
+  const state = { doc: { current: true } as FakeDocument, detached: false, evaluations: 0 };
+  const locatorFor = (selector: string): FakeLocator => ({
+    selector,
+    matches: counts[selector] ?? 0,
+    count: () => Promise.resolve(counts[selector] ?? 0),
+    evaluateAll: (_fn, handle) => Promise.resolve(handle.doc.current ? (counts[selector] ?? 0) : -1),
+    nth(index) {
+      return { ...this, nthIndex: index };
+    },
+  });
+  const frame = {
+    isDetached: () => state.detached,
+    locator: (selector: string) => locatorFor(selector),
+    getByRole: (role: string, opts: { name: unknown }) =>
+      locatorFor(`${role}:${typeof opts.name === 'string' ? opts.name : ''}`),
+    evaluateHandle: () => {
+      const doc = state.doc;
+      return Promise.resolve({
+        doc,
+        evaluate: () => {
+          state.evaluations += 1;
+          return Promise.resolve(doc.current);
+        },
+        dispose: () => Promise.resolve(),
+      });
+    },
+  };
+  return { frame: frame as unknown as Frame, state };
+}
+
+function fakePage(frame: Frame) {
   const handlers: Record<string, ((...args: unknown[]) => void)[]> = {};
-  return {
+  const page = {
     on: (event: string, fn: (...args: unknown[]) => void) => {
       (handlers[event] ??= []).push(fn);
     },
-    off: () => {
-      /* noop */
-    },
+    off: () => undefined,
     url: () => 'about:blank',
-    getByRole: (role: string, opts?: { name?: string; exact?: boolean }) => ({
-      _role: role,
-      _name: opts?.name,
-      nth: (n: number) => ({ _role: role, _name: opts?.name, _nth: n }),
-    }),
-    locator: (sel: string) => ({ _selector: sel }),
-    frameLocator: (sel: string) => ({
-      _frameSel: sel,
-      locator: (s: string) => ({ _frameSel: sel, _selector: s }),
-      getByRole: (role: string, opts?: { name?: string; exact?: boolean }) => ({
-        _frameSel: sel,
-        _role: role,
-        _name: opts?.name,
-        nth: (n: number) => ({ _frameSel: sel, _role: role, _name: opts?.name, _nth: n }),
-      }),
-    }),
+    mainFrame: () => frame,
     context: () => ({ newCDPSession: () => Promise.resolve({}) }),
-    evaluate: () => Promise.resolve(undefined),
-    ...overrides,
   } as unknown as Page;
+  ensurePageState(page);
+  const emit = (event: string, arg: unknown) => {
+    for (const fn of handlers[event] ?? []) fn(arg);
+  };
+  return { page, emit };
 }
 
-function mockFrame(selector: string): Frame {
-  return mockPage().frameLocator(selector) as unknown as Frame;
+async function publish(page: Page, frame: Frame, spec: Omit<RefSpec, 'frame' | 'epoch'>): Promise<string> {
+  const registry = refRegistryFor(page);
+  const { epoch } = await registry.documentEpoch(frame, (work) => work);
+  const capture = registry.beginCapture({ complete: false, namespace: spec.kind === 'ax' ? 'ax' : 'e' });
+  const id = capture.register({ ...spec, frame, epoch });
+  capture.commit();
+  return id;
 }
+
+const deadline = () => createActionDeadline(400);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // normalizeCdpUrl
@@ -250,333 +293,207 @@ describe('resolveBoundedDelayMs', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Role Refs Storage & Restoration
+// resolveRefLocator
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('role refs storage', () => {
-  beforeEach(() => {
-    clearRoleRefsForCdpUrl('ws://localhost:9222');
-    clearRoleRefsForCdpUrl('ws://localhost:9223');
-  });
-
-  describe('rememberRoleRefsForTarget', () => {
-    it('stores refs for a target (does not throw on valid input)', () => {
-      const refs = { e1: { role: 'button', name: 'Go' } };
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9222',
-        targetId: 'target1',
-        refs,
-      });
-    });
-
-    it('ignores empty targetId (does not store)', () => {
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9222',
-        targetId: '',
-        refs: { e1: { role: 'button' } },
-      });
-      clearRoleRefsForCdpUrl('ws://localhost:9222');
-    });
-
-    it('ignores whitespace-only targetId', () => {
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9222',
-        targetId: '   ',
-        refs: { e1: { role: 'button' } },
-      });
-      clearRoleRefsForCdpUrl('ws://localhost:9222');
+describe('resolveRefLocator', () => {
+  it('throws unknown for an id that was never issued', async () => {
+    const { frame } = fakeFrame({});
+    const { page } = fakePage(frame);
+    await expect(resolveRefLocator(page, 'e999999999', { deadline: deadline() })).rejects.toMatchObject({
+      name: 'StaleRefError',
+      reason: 'unknown',
+      message: 'Unknown ref e999999999. Take a new snapshot and use a ref from it.',
     });
   });
 
-  describe('storeRoleRefsForTarget', () => {
-    it('stores refs on page state and in cache', () => {
-      const page = mockPage();
-      const refs = { e1: { role: 'link', name: 'Home' } };
-      storeRoleRefsForTarget({
-        page,
-        cdpUrl: 'ws://localhost:9222',
-        targetId: 'tgt1',
-        refs,
-        mode: 'role',
-      });
-      const state = ensurePageState(page);
-      expect(state.roleRefs).toEqual(refs);
-      expect(state.roleRefsMode).toBe('role');
-    });
+  it('throws expired for an id from an earlier connection', async () => {
+    const { frame } = fakeFrame({});
+    const { page } = fakePage(frame);
+    const id = allocateRefId();
+    await expect(resolveRefLocator(page, id, { deadline: deadline() })).rejects.toMatchObject({ reason: 'expired' });
+  });
 
-    it('stores frameSelector when provided', () => {
-      const page = mockPage();
-      storeRoleRefsForTarget({
-        page,
-        cdpUrl: 'ws://localhost:9222',
-        targetId: 'tgt1',
-        refs: { e1: { role: 'button' } },
-        frameSelector: 'iframe#main',
-        frame: mockFrame('iframe#main'),
-        mode: 'role',
-      });
-      const state = ensurePageState(page);
-      expect(state.roleRefsFrameSelector).toBe('iframe#main');
-    });
+  it('old f1e2 refs get the frame-ref hint', async () => {
+    const { frame } = fakeFrame({});
+    const { page } = fakePage(frame);
+    await expect(resolveRefLocator(page, 'f1e2', { deadline: deadline() })).rejects.toThrow(
+      'Unknown ref f1e2: refs are now plain eN. Take a new snapshot and use a ref from it.',
+    );
+  });
 
-    it('skips cache when targetId is undefined', () => {
-      const page = mockPage();
-      storeRoleRefsForTarget({
-        page,
-        cdpUrl: 'ws://localhost:9222',
-        refs: { e1: { role: 'button' } },
-        mode: 'aria',
-      });
-      const state = ensurePageState(page);
-      expect(state.roleRefs).toBeDefined();
-      expect(state.roleRefsMode).toBe('aria');
+  it('resolves a native ref through its marker and returns its info', async () => {
+    const { frame } = fakeFrame({});
+    const { page } = fakePage(frame);
+    const id = await publish(page, frame, {
+      kind: 'native',
+      identity: '7',
+      backendNodeId: 7,
+      info: { role: 'checkbox', name: 'Agree' },
+    });
+    const counted = fakeFrame({ [`[data-browserclaw-ref="${id}"]`]: 1 }).frame;
+    Object.assign(frame, { locator: (selector: string) => counted.locator(selector) });
+    vi.mocked(nativeRefLocator).mockResolvedValue(frame.locator('pinned'));
+    const resolved = await resolveRefLocator(page, `@${id}`, { deadline: deadline() });
+    expect((resolved.locator as unknown as FakeLocator).selector).toBe('pinned');
+    expect(nativeRefLocator).toHaveBeenCalledWith(frame, 7, 'data-browserclaw-ref', id, expect.any(Function));
+    expect(resolved.info).toEqual({ role: 'checkbox', name: 'Agree' });
+  });
+
+  it('throws removed when the locator counts 0 and marks the entry inactive', async () => {
+    const { frame } = fakeFrame({});
+    const { page } = fakePage(frame);
+    const id = await publish(page, frame, {
+      kind: 'dom',
+      identity: 'x',
+      id: allocateRefId(),
+      info: { role: 'button' },
+    });
+    const started = Date.now();
+    await expect(resolveRefLocator(page, id, { deadline: deadline() })).rejects.toMatchObject({ reason: 'removed' });
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(refRegistryFor(page).entry(id)?.active).toBe(false);
+    await expect(resolveRefLocator(page, id, { deadline: deadline() })).rejects.toThrow(
+      `Stale ref ${id}: the element is no longer on the page. Take a new snapshot.`,
+    );
+  });
+
+  it('throws AmbiguousTargetError when a marker matches two elements', async () => {
+    const id = allocateRefId();
+    const { frame } = fakeFrame({ [`[data-bc-ref="${id}"]`]: 2 });
+    const { page } = fakePage(frame);
+    await publish(page, frame, { kind: 'dom', identity: id, id, info: { role: 'button' } });
+    const error: unknown = await resolveRefLocator(page, id, { deadline: deadline() }).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(AmbiguousTargetError);
+    expect(error).toMatchObject({ target: `ref ${id}`, count: 2 });
+  });
+
+  it('throws frame-detached after framedetached', async () => {
+    const { frame } = fakeFrame({});
+    const { page, emit } = fakePage(frame);
+    const id = await publish(page, frame, {
+      kind: 'native',
+      identity: '3',
+      backendNodeId: 3,
+      info: { role: 'button' },
+    });
+    emit('framedetached', frame);
+    await expect(resolveRefLocator(page, id, { deadline: deadline() })).rejects.toMatchObject({
+      reason: 'frame-detached',
     });
   });
 
-  describe('storeRoleRefsForTarget with cache', () => {
-    it('stores refs both on page state and in target cache', () => {
-      const page = mockPage();
-      const refs = { e1: { role: 'button', name: 'OK' } };
-
-      storeRoleRefsForTarget({
-        page,
-        cdpUrl: 'ws://localhost:9222',
-        targetId: 'tgt1',
-        refs,
-        mode: 'role',
-      });
-
-      const state = ensurePageState(page);
-      expect(state.roleRefs).toEqual(refs);
-      expect(state.roleRefsMode).toBe('role');
-      expect(state.roleRefsStoredAt).toBeTypeOf('number');
+  it('throws document-replaced when the document check fails after framenavigated', async () => {
+    const { frame, state } = fakeFrame({ 'button:Go': 1 });
+    const { page, emit } = fakePage(frame);
+    const id = await publish(page, frame, {
+      kind: 'aria',
+      identity: 'e5',
+      pwRef: 'e5',
+      info: { role: 'button', name: 'Go' },
     });
-
-    it('does not throw when targetId is empty (skips cache)', () => {
-      const page = mockPage();
-      storeRoleRefsForTarget({
-        page,
-        cdpUrl: 'ws://localhost:9222',
-        targetId: '',
-        refs: { e1: { role: 'button' } },
-        mode: 'role',
-      });
-      expect(ensurePageState(page).roleRefs).toBeDefined();
+    Object.assign(frame, { locator: () => ({ count: () => Promise.resolve(1) }) });
+    state.doc.current = false;
+    emit('framenavigated', frame);
+    await expect(resolveRefLocator(page, id, { deadline: deadline() })).rejects.toMatchObject({
+      reason: 'document-replaced',
     });
   });
 
-  describe('clearRoleRefsForCdpUrl', () => {
-    it('does not throw on URLs with no cached refs', () => {
-      expect(() => {
-        clearRoleRefsForCdpUrl('ws://localhost:9999');
-      }).not.toThrow();
+  it('keeps refs when the document check returns true after framenavigated', async () => {
+    const { frame, state } = fakeFrame({});
+    const { page, emit } = fakePage(frame);
+    const id = await publish(page, frame, {
+      kind: 'aria',
+      identity: 'e8',
+      pwRef: 'e8',
+      info: { role: 'link', name: 'Next' },
     });
+    Object.assign(frame, { locator: () => ({ count: () => Promise.resolve(1) }) });
+    emit('framenavigated', frame);
+    await expect(resolveRefLocator(page, id, { deadline: deadline() })).resolves.toMatchObject({
+      info: { role: 'link', name: 'Next' },
+    });
+    expect(state.evaluations).toBe(1);
+  });
 
-    it('clears remembered refs so they cannot be used', () => {
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9222',
-        targetId: 'tgt1',
-        refs: { e1: { role: 'button' } },
-      });
-      clearRoleRefsForCdpUrl('ws://localhost:9222');
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9222',
-        targetId: 'tgt1',
-        refs: { e2: { role: 'link' } },
-      });
+  it('resolves a role ref to its occurrence only while the page agrees on the total', async () => {
+    const counts: Record<string, number> = { 'button:Save': 2 };
+    const { frame } = fakeFrame(counts);
+    const { page } = fakePage(frame);
+    const id = await publish(page, frame, {
+      kind: 'role',
+      identity: 'button|Save|1',
+      roleMatch: { role: 'button', name: 'Save', occurrence: 1, total: 2 },
+      info: { role: 'button', name: 'Save' },
     });
+    const resolved = await resolveRefLocator(page, id, { deadline: deadline() });
+    expect((resolved.locator as unknown as FakeLocator).nthIndex).toBe(1);
+    counts['button:Save'] = 3;
+    await expect(resolveRefLocator(page, id, { deadline: deadline() })).rejects.toMatchObject({ reason: 'removed' });
+  });
 
-    it('handles trailing slash normalization', () => {
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9222/',
-        targetId: 'tgt1',
-        refs: { e1: { role: 'button' } },
-      });
-      expect(() => {
-        clearRoleRefsForCdpUrl('ws://localhost:9222');
-      }).not.toThrow();
-    });
+  it('rejects an invalid locator hint with the expected forms', async () => {
+    const { frame } = fakeFrame({});
+    const { page } = fakePage(frame);
+    await expect(resolveRefLocator(page, 'loc=css:a >> xpath=//b', { deadline: deadline() })).rejects.toThrow(
+      'expected loc=role:<role>[name="…"] or loc=css:<selector> (no ">>")',
+    );
+  });
 
-    it('does not clear refs for other cdpUrls', () => {
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9222',
-        targetId: 'tgt1',
-        refs: { e1: { role: 'button' } },
-      });
-      rememberRoleRefsForTarget({
-        cdpUrl: 'ws://localhost:9223',
-        targetId: 'tgt2',
-        refs: { e2: { role: 'link' } },
-      });
-      clearRoleRefsForCdpUrl('ws://localhost:9222');
-      clearRoleRefsForCdpUrl('ws://localhost:9223');
-    });
+  it('stale errors keep the "Stale ref" and "Unknown ref" wording agents match on', () => {
+    expect(new StaleRefError('e1', undefined, 'document-replaced').message).toBe(
+      'Stale ref e1: the page navigated or reloaded since that snapshot. Take a new snapshot.',
+    );
   });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// refLocator
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('refLocator', () => {
-  it('throws on empty ref', () => {
-    const page = mockPage();
-    expect(() => refLocator(page, '')).toThrow('ref is required');
-    expect(() => refLocator(page, '  ')).toThrow('ref is required');
+describe('raceDeadline', () => {
+  it('rejects with the timeout wording when the work misses the deadline', async () => {
+    const late = new Promise<number>((resolve) =>
+      setTimeout(() => {
+        resolve(1);
+      }, 200),
+    );
+    await expect(raceDeadline(late, createActionDeadline(20))).rejects.toThrow('Timeout 20ms exceeded.');
   });
 
-  it('throws on unknown e-ref in role mode', () => {
-    const page = mockPage();
-    ensurePageState(page);
-    expect(() => refLocator(page, 'e999')).toThrow('Unknown ref "e999"');
-  });
-
-  it('throws StaleRefError on axN ref when no aria snapshot was stored', () => {
-    const page = mockPage();
-    ensurePageState(page);
-    expect(() => refLocator(page, 'ax1')).toThrow('Unknown ref "ax1"');
-  });
-
-  it('resolves axN ref via DOM marker selector when domMarker is set', () => {
-    const page = mockPage();
-    storeRoleRefsForTarget({
-      page,
-      cdpUrl: 'ws://localhost:9222',
-      refs: { ax1: { role: 'button', name: 'Submit', domMarker: true } },
-      mode: 'role',
+  it('rejects with the signal reason when aborted', async () => {
+    const controller = new AbortController();
+    const reason = new Error('stop');
+    const pending = raceDeadline(new Promise<number>(() => undefined), createActionDeadline(1000), {
+      signal: controller.signal,
     });
-    const loc = refLocator(page, 'ax1') as unknown as { _selector: string };
-    expect(loc._selector).toBe('[data-browserclaw-ref="ax1"]');
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
   });
 
-  it('falls back to getByRole for axN ref without domMarker', () => {
-    const page = mockPage();
-    storeRoleRefsForTarget({
-      page,
-      cdpUrl: 'ws://localhost:9222',
-      refs: { ax1: { role: 'button', name: 'Submit' } },
-      mode: 'role',
-    });
-    const loc = refLocator(page, 'ax1') as unknown as { _role: string; _name?: string };
-    expect(loc._role).toBe('button');
-    expect(loc._name).toBe('Submit');
-  });
-
-  it('disambiguates first duplicate ax ref with nth=0 in fallback', () => {
-    const page = mockPage();
-    storeRoleRefsForTarget({
-      page,
-      cdpUrl: 'ws://localhost:9222',
-      refs: {
-        ax1: { role: 'button', name: 'Submit', nth: 0 },
-        ax2: { role: 'button', name: 'Submit', nth: 1 },
-      },
-      mode: 'role',
-    });
-    const first = refLocator(page, 'ax1') as unknown as { _nth: number };
-    const second = refLocator(page, 'ax2') as unknown as { _nth: number };
-    expect(first._nth).toBe(0);
-    expect(second._nth).toBe(1);
-  });
-
-  it('returns getByRole locator for known role ref', () => {
-    const page = mockPage();
-    storeRoleRefsForTarget({
-      page,
-      cdpUrl: 'ws://localhost:9222',
-      refs: { e1: { role: 'button', name: 'Submit' } },
-      mode: 'role',
-    });
-    const loc = refLocator(page, 'e1') as unknown as { _role: string; _name: string };
-    expect(loc._role).toBe('button');
-    expect(loc._name).toBe('Submit');
-  });
-
-  it('returns nth locator for ref with nth', () => {
-    const page = mockPage();
-    storeRoleRefsForTarget({
-      page,
-      cdpUrl: 'ws://localhost:9222',
-      refs: { e1: { role: 'button', name: 'Save', nth: 1 } },
-      mode: 'role',
-    });
-    const loc = refLocator(page, 'e1') as unknown as { _role: string; _name: string; _nth: number };
-    expect(loc._nth).toBe(1);
-  });
-
-  it('returns aria-ref locator in aria mode', () => {
-    const page = mockPage();
-    const state = ensurePageState(page);
-    state.roleRefsMode = 'aria';
-    state.roleRefs = { e1: { role: 'button' } };
-    const loc = refLocator(page, 'e1') as unknown as { _selector: string };
-    expect(loc._selector).toBe('aria-ref=e1');
-  });
-
-  it('returns aria-ref locator for non-e-ref strings', () => {
-    const page = mockPage();
-    const loc = refLocator(page, 'customRef') as unknown as { _selector: string };
-    expect(loc._selector).toBe('aria-ref=customRef');
-  });
-
-  it('strips @ prefix', () => {
-    const page = mockPage();
-    const loc = refLocator(page, '@customRef') as unknown as { _selector: string };
-    expect(loc._selector).toBe('aria-ref=customRef');
-  });
-
-  it('strips ref= prefix', () => {
-    const page = mockPage();
-    const loc = refLocator(page, 'ref=customRef') as unknown as { _selector: string };
-    expect(loc._selector).toBe('aria-ref=customRef');
-  });
-
-  it('uses the resolved frame in aria mode', () => {
-    const page = mockPage();
-    const state = ensurePageState(page);
-    state.roleRefsMode = 'aria';
-    state.roleRefs = { e1: { role: 'button' } };
-    state.roleRefsFrameSelector = 'iframe#content';
-    state.roleRefsFrame = mockFrame('iframe#content');
-    const loc = refLocator(page, 'e1') as unknown as { _frameSel: string; _selector: string };
-    expect(loc._frameSel).toBe('iframe#content');
-    expect(loc._selector).toBe('aria-ref=e1');
-  });
-
-  it('uses the resolved frame in role mode', () => {
-    const page = mockPage();
-    storeRoleRefsForTarget({
-      page,
-      cdpUrl: 'ws://localhost:9222',
-      refs: { e1: { role: 'link', name: 'Home' } },
-      frameSelector: 'iframe#nav',
-      frame: mockFrame('iframe#nav'),
-      mode: 'role',
-    });
-    const loc = refLocator(page, 'e1') as unknown as { _frameSel: string; _role: string };
-    expect(loc._frameSel).toBe('iframe#nav');
-    expect(loc._role).toBe('link');
-  });
-
-  it('resolves DOM-enriched selector refs directly via page.locator', () => {
-    const page = mockPage();
-    const state = ensurePageState(page);
-    state.roleRefsMode = 'aria';
-    state.roleRefs = { e5: { role: 'button', selector: '[data-bc-ref="e5"]' } };
-    const loc = refLocator(page, 'e5') as unknown as { _selector: string; _frameSel?: string };
-    expect(loc._selector).toBe('[data-bc-ref="e5"]');
-    expect(loc._frameSel).toBeUndefined();
-  });
-
-  it('routes DOM-enriched selector refs through the resolved frame', () => {
-    const page = mockPage();
-    const state = ensurePageState(page);
-    state.roleRefsMode = 'aria';
-    state.roleRefs = { e5: { role: 'button', selector: '[data-bc-ref="e5"]' } };
-    state.roleRefsFrameSelector = 'iframe#content';
-    state.roleRefsFrame = mockFrame('iframe#content');
-    const loc = refLocator(page, 'e5') as unknown as { _frameSel: string; _selector: string };
-    expect(loc._frameSel).toBe('iframe#content');
-    expect(loc._selector).toBe('[data-bc-ref="e5"]');
+  it('with an already-aborted signal observes the in-flight work', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const controller = new AbortController();
+      controller.abort(new Error('document changed'));
+      const work = new Promise<number>((_resolve, reject) => {
+        setTimeout(() => {
+          reject(new Error('locator.count: Target page, context or browser has been closed'));
+        }, 20);
+      });
+      await expect(raceDeadline(work, createActionDeadline(1000), { signal: controller.signal })).rejects.toThrow(
+        'document changed',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(unhandled).toEqual([]);
+      expect(warn).toHaveBeenCalledWith('[browserclaw] a page query failed after its deadline (Error)');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      warn.mockRestore();
+    }
   });
 });

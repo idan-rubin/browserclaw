@@ -128,7 +128,7 @@ const middleClick: Act = (page) => page.clickBySelector('#t', { button: 'middle'
 const shiftClick: Act = (page) => page.clickBySelector('#t', { modifiers: ['Shift'] });
 const ctrlEnter: Act = (page) => page.press('ControlOrMeta+Enter');
 const clickInFrame: Act = async (page) => {
-  const frameButton = /button "go" \[ref=(f\d+e\d+)\]/;
+  const frameButton = /button "go" \[ref=(e\d+)\]/;
   const ref = await vi.waitFor(async () => {
     const found = frameButton.exec((await page.snapshot()).snapshot)?.[1];
     expect(found).toBeDefined();

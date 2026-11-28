@@ -3,7 +3,13 @@ import { stripVTControlCharacters } from 'node:util';
 import type { Page, Frame, BrowserContext, Browser } from 'playwright-core';
 
 import { BlockedBrowserTargetError } from './connection.js';
-import { BrowserTabNotFoundError, NavigationRaceError, SnapshotHydrationError, StaleRefError } from './errors.js';
+import {
+  AmbiguousTargetError,
+  BrowserTabNotFoundError,
+  NavigationRaceError,
+  SnapshotHydrationError,
+  StaleRefError,
+} from './errors.js';
 import { BrowserCdpEndpointBlockedError, InvalidBrowserNavigationUrlError } from './security.js';
 import { STEALTH_SCRIPT } from './stealth.js';
 import type { PageState, ContextState, NetworkRequest, DialogHandler } from './types.js';
@@ -259,16 +265,13 @@ export function ensurePageState(page: Page): PageState {
       });
     });
 
-    const invalidateFrameRefs = (frame: Frame) => {
-      if (frame !== page.mainFrame() && state.roleRefsMode !== 'aria' && frame !== state.roleRefsFrame) return;
-      state.roleRefs = undefined;
-      state.roleRefsMode = undefined;
-      state.roleRefsFrame = undefined;
-      state.roleRefsFrameSelector = undefined;
-      state.roleRefsStoredAt = undefined;
-    };
-    page.on('framenavigated', invalidateFrameRefs);
-    page.on('framedetached', invalidateFrameRefs);
+    // Synchronous on purpose: a listener returning a promise turns its rejection into a process crash.
+    page.on('framenavigated', (frame: Frame) => {
+      state.refs?.frameNavigated(frame);
+    });
+    page.on('framedetached', (frame: Frame) => {
+      state.refs?.frameDetached(frame);
+    });
 
     page.on('close', () => {
       pageStates.delete(page);
@@ -368,6 +371,7 @@ export function toAIFriendlyError(error: unknown, selector: string): Error {
     error instanceof NavigationRaceError ||
     error instanceof SnapshotHydrationError ||
     error instanceof StaleRefError ||
+    error instanceof AmbiguousTargetError ||
     error instanceof InvalidBrowserNavigationUrlError ||
     error instanceof BrowserCdpEndpointBlockedError ||
     error instanceof BlockedBrowserTargetError

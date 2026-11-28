@@ -1,7 +1,7 @@
 import type { Frame, Locator, Page } from 'playwright-core';
 
 import { withPlaywrightPageCdpSession } from '../connection.js';
-import type { SnapshotOptions } from '../types.js';
+import type { RoleRefInfo, SnapshotOptions } from '../types.js';
 
 import { markNativeRefs, withNativeSnapshotRoot } from './native-markers.js';
 import { buildNativeRoleSnapshot, readScopedAXNodes, type NativeRoleSnapshot } from './native-tree.js';
@@ -15,6 +15,11 @@ export async function captureNativeRoleSnapshot(opts: {
   remaining: () => number;
   assertCurrent: () => void;
   options?: Pick<SnapshotOptions, 'interactive' | 'compact' | 'maxDepth'>;
+  assignRef: (backendNodeId: number, info: RoleRefInfo) => string;
+  /** Markers of earlier captures in this document that must survive the clear. */
+  keep: () => { ref: string; backendDOMNodeId: number }[];
+  /** Earlier refs whose element could not take its marker again. */
+  onLost: (refs: string[]) => void;
 }): Promise<NativeRoleSnapshot> {
   const root = await opts.locator.elementHandle({ timeout: opts.remaining() });
   let captureOwnsRoot = false;
@@ -35,15 +40,19 @@ export async function captureNativeRoleSnapshot(opts: {
               await redactSensitiveAXNodeValues(session, nodes);
               await redactAXNodesInsideSensitiveField(session, nodes, rootBackendNodeId);
               opts.assertCurrent();
-              const captured = buildNativeRoleSnapshot(nodes, rootBackendNodeId, opts.options);
+              const captured = buildNativeRoleSnapshot(nodes, rootBackendNodeId, opts.options, opts.assignRef);
+              const keep = opts.keep();
               const marked = await markNativeRefs({
                 session,
                 rootBackendNodeId,
                 refs: captured.backendRefs,
+                keep,
                 assertCurrent: opts.assertCurrent,
               });
-              if (marked.size !== captured.backendRefs.length)
+              if (captured.backendRefs.some(({ ref }) => !marked.has(ref)))
                 throw new Error('Snapshot controls changed before refs were bound; retry.');
+              const lost = keep.filter(({ ref }) => !marked.has(ref)).map(({ ref }) => ref);
+              if (lost.length > 0) opts.onLost(lost);
               return captured;
             },
           });
