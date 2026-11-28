@@ -78,6 +78,83 @@ describe('fillAndVerify', () => {
     expect(Date.now() - started).toBeLessThan(2000);
   });
 
+  it('stops a stuck focus check when the caller aborts, and presses no keys', async () => {
+    const { locator, page, keyboard, evaluate } = field(['']);
+    const read = evaluate.getMockImplementation();
+    const isChecking = vi.fn();
+    evaluate.mockImplementation(((fn: unknown) => {
+      if (!String(fn).includes('activeElement')) return read?.(fn);
+      isChecking();
+      return new Promise(() => undefined);
+    }) as never);
+    const controller = new AbortController();
+    const reason = new Error('caller stopped');
+    const filling = fillAndVerify({
+      page,
+      locator,
+      text: 'abc',
+      label: 'e1',
+      deadline: createActionDeadline(3000),
+      signal: controller.signal,
+    });
+    const rejected = expect(filling).rejects.toBe(reason);
+    await vi.waitFor(() => {
+      expect(isChecking).toHaveBeenCalled();
+    });
+    const started = Date.now();
+    controller.abort(reason);
+    await rejected;
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(keyboard.press).not.toHaveBeenCalled();
+    expect(keyboard.type).not.toHaveBeenCalled();
+  });
+
+  it('presses no keys when the caller aborts during a focus check that then succeeds', async () => {
+    const { locator, page, keyboard, evaluate } = field(['']);
+    const read = evaluate.getMockImplementation();
+    const controller = new AbortController();
+    const reason = new Error('caller stopped');
+    evaluate.mockImplementation(((fn: unknown) => {
+      if (!String(fn).includes('activeElement')) return read?.(fn);
+      return Promise.resolve(true).finally(() => {
+        controller.abort(reason);
+      });
+    }) as never);
+    await expect(
+      fillAndVerify({
+        page,
+        locator,
+        text: 'abc',
+        label: 'e1',
+        deadline: createActionDeadline(3000),
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(keyboard.press).not.toHaveBeenCalled();
+  });
+
+  it('stops a stuck key press when the caller aborts', async () => {
+    const { locator, page, keyboard } = field(['']);
+    keyboard.type.mockImplementation(() => new Promise(() => undefined));
+    const controller = new AbortController();
+    const reason = new Error('caller stopped');
+    const filling = fillAndVerify({
+      page,
+      locator,
+      text: 'abc',
+      label: 'e1',
+      deadline: createActionDeadline(3000),
+      signal: controller.signal,
+    });
+    const rejected = expect(filling).rejects.toBe(reason);
+    await vi.waitFor(() => {
+      expect(keyboard.type).toHaveBeenCalled();
+    });
+    controller.abort(reason);
+    await rejected;
+    expect(keyboard.type).toHaveBeenCalledTimes(1);
+  });
+
   it('stops reading the field when the caller aborts', async () => {
     const { locator, page, evaluate, fill } = field(['abc']);
     const controller = new AbortController();
