@@ -74,6 +74,7 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
       ),
     );
     site.page('/eval', html('<p>eval</p>'));
+    site.page('/late-element', html('<button id="late">Late</button>'));
     site.route('/poll', (_request, response) => {
       response.writeHead(200, { 'content-type': 'text/plain' });
       response.write('open');
@@ -295,6 +296,20 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     expect(error).toMatchObject({ executionStopped: true, pageResponsive: true });
     expect(Date.now() - started).toBeLessThan(4000);
     expect(await page.evaluate('() => 1 + 1')).toBe(2);
+  });
+
+  it('never runs a script whose element appears after the evaluate timeout', async () => {
+    await page.goto(`${site.origin}/late-element`);
+    const { refs } = await page.snapshot();
+    const ref = Object.entries(refs).find(([, info]) => info.name === 'Late')?.[0] ?? '';
+    await page.evaluate('() => { window.late = document.querySelector("#late"); window.late.remove(); }');
+    await expect(page.evaluate('() => { document.title = "ran"; }', { ref, timeoutMs: 1000 })).rejects.toMatchObject({
+      name: 'EvaluateTimeoutError',
+      mayHaveLateEffects: false,
+    });
+    await page.evaluate('() => { document.body.append(window.late); }');
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(await page.evaluate('() => document.title')).not.toBe('ran');
   });
 
   it('does not stop another evaluate that is within its budget when one times out', async () => {

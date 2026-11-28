@@ -47,6 +47,7 @@ interface RunningEvaluation {
 
 const runningEvaluations = new Set<RunningEvaluation>();
 const TERMINATION_SETTLE_MS = 250;
+const ELEMENT_WAIT_MARGIN_MS = 50;
 const PENDING_DOCUMENT_GRACE_MS = 5000;
 const PENDING_DOCUMENT_RECHECK_MS = 250;
 
@@ -417,13 +418,14 @@ export async function evaluateViaPlaywright(opts: {
   }
 
   // Node-side deadline: a synchronous loop never lets the in-page timer fire. The guard attached the fence first.
-  const runEvaluation = async (evaluate: () => Promise<unknown>): Promise<unknown> => {
+  const runEvaluation = async (evaluate: (elementWaitMs: number) => Promise<unknown>): Promise<unknown> => {
     signal?.throwIfAborted();
     const deadline = createActionDeadline(outerTimeout);
     const started = startEvaluation(page);
     running = started.entry;
     try {
-      const evaluation = evaluate();
+      // Playwright must give up on the element before the deadline, or the script could run after the timeout.
+      const evaluation = evaluate(Math.max(1, deadline.remainingMs() - ELEMENT_WAIT_MARGIN_MS));
       trackScript(started.entry, evaluation);
       // The script keeps running after a timeout; its later rejection is already reported as the timeout.
       evaluation.catch(() => undefined);
@@ -434,6 +436,14 @@ export async function evaluateViaPlaywright(opts: {
       }
       return outcome.value;
     } catch (error) {
+      if (error instanceof Error && error.name === 'TimeoutError')
+        throw new EvaluateTimeoutError({
+          timeoutMs: outerTimeout,
+          executionStopped: false,
+          mayHaveLateEffects: false,
+          pageResponsive: await tabAnswers(page),
+          message: `evaluate timed out after ${String(outerTimeout)}ms waiting for its element; the script did not run.`,
+        });
       if (isInPageTimeout(error))
         throw new EvaluateTimeoutError({ timeoutMs: outerTimeout, executionStopped: false, pageResponsive: true });
       throw error;
@@ -449,11 +459,12 @@ export async function evaluateViaPlaywright(opts: {
       const locator = refLocator(page, opts.ref);
       return await assertInteractionNavigationCompletedSafely({
         action: () =>
-          runEvaluation(() =>
-            locator.evaluate(ELEMENT_EVALUATOR as (...args: unknown[]) => unknown, {
-              fnBody: fnText,
-              timeoutMs: evaluateTimeout,
-            }),
+          runEvaluation((elementWaitMs) =>
+            locator.evaluate(
+              ELEMENT_EVALUATOR as (...args: unknown[]) => unknown,
+              { fnBody: fnText, timeoutMs: evaluateTimeout },
+              { timeout: elementWaitMs },
+            ),
           ),
         abortPromise,
         cdpUrl: opts.cdpUrl,
