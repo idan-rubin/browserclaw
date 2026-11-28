@@ -27,7 +27,7 @@ function normalize(text: string, kind: FieldState['kind']): string {
 }
 
 // Adapted from ego lite (MIT): src/driver/page-actions.ts
-/** Classify what a field shows after filling. `empty`, `unchanged`, `appended` and `truncated` are rejections. */
+/** Classify the value a field shows after filling. */
 export function classifyFillOutcome(before: FieldState, expectedText: string, actualText: string): FillOutcome {
   const expected = normalize(expectedText, before.kind);
   const actual = normalize(actualText, before.kind);
@@ -36,12 +36,16 @@ export function classifyFillOutcome(before: FieldState, expectedText: string, ac
   if (expected === '') return 'unchanged';
   if (before.maxLength > 0 && expected.length > before.maxLength && actual === expected.slice(0, before.maxLength))
     return 'truncated';
+  if (before.type === 'number') {
+    if (actual === '') return 'empty';
+    if (Number.isFinite(Number(expected)) && Number(actual) === Number(expected)) return 'formatted';
+    return actual === previous ? 'unchanged' : 'mismatched';
+  }
   if (actual !== '' && actual.toLowerCase() === expected.toLowerCase()) return 'formatted';
   if (/^[\d\s()+\-./,]+$/.test(expected) && /\d/.test(expected)) {
     const digits = (text: string): string => text.replace(/\D/g, '');
     if (digits(actual) === digits(expected)) return 'formatted';
   }
-  if (before.type === 'number' && actual.trim() !== '' && Number(actual) === Number(expected)) return 'formatted';
   if (actual === '') return 'empty';
   if (previous !== '' && actual === previous + expected) return 'appended';
   if (previous !== '' && actual === previous) return 'unchanged';
@@ -49,7 +53,13 @@ export function classifyFillOutcome(before: FieldState, expectedText: string, ac
 }
 
 function isRejected(outcome: FillOutcome): outcome is FieldValueOutcome {
-  return outcome === 'empty' || outcome === 'unchanged' || outcome === 'appended' || outcome === 'truncated';
+  return (
+    outcome === 'empty' ||
+    outcome === 'unchanged' ||
+    outcome === 'appended' ||
+    outcome === 'truncated' ||
+    outcome === 'mismatched'
+  );
 }
 
 /** Read a field's kind, type, value and maxlength. Undefined when the read fails or hits the deadline. */
@@ -132,6 +142,8 @@ function rejectionMessage(
       return `Field "${label}" did not accept the text: it is still empty ${attempted} (${expected}). ${next}`;
     case 'unchanged':
       return `Field "${label}" did not accept the text: it still shows its previous value ${attempted} (${expected}). ${next}`;
+    case 'mismatched':
+      return `Field "${label}" contains a different numeric value ${attempted} (${expected}). ${next}`;
     case 'appended':
       return `Field "${label}" did not accept the text: the text was added after the existing value instead of replacing it, ${attempted} (${expected}). ${next}`;
   }

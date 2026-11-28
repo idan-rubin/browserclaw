@@ -284,10 +284,6 @@ export async function pressAndHoldViaCdp(opts: {
                 y,
                 button: 'left',
                 clickCount: 1,
-              }).catch((error: unknown) => {
-                console.warn(
-                  `[browserclaw] pressAndHold could not release the mouse: ${error instanceof Error ? error.message : String(error)}`,
-                );
               });
             }
           },

@@ -17,6 +17,11 @@ interface PopupRecord extends ActionPopup {
   seq: number;
 }
 
+interface PendingPopup {
+  at: number;
+  url: string;
+}
+
 interface TargetLog {
   targetId: string;
   sessionId: string;
@@ -28,7 +33,9 @@ interface TargetLog {
   lastActivityAt: number;
   popupSeq: number;
   popups: PopupRecord[];
-  pendingOpens: { url: string; at: number }[];
+  pendingOpens: PendingPopup[];
+  dispositions: PendingPopup[];
+  possibleOpeners?: { targetId: string; intent: PendingPopup }[];
 }
 
 const MAX_IN_FLIGHT = 1000;
@@ -84,14 +91,18 @@ export function popupsForState(state: PageState, mark: PopupMark): ActionPopup[]
 /** True while a window the page asked to open since `mark` has not attached yet. */
 export function hasUnpairedPopupSince(state: PageState, mark: PopupMark): boolean {
   const entry = logByState.get(state);
-  return entry?.log.pendingOpens.some((open) => open.at >= mark.at) === true;
+  return (
+    entry !== undefined &&
+    [entry.log.pendingOpens, entry.log.dispositions].some((queue) => queue.some((open) => open.at >= mark.at))
+  );
 }
 
 /** Forget windows the page asked to open since `mark` that never attached, such as blocked popups. */
 export function discardUnpairedPopupsSince(state: PageState, mark: PopupMark): void {
-  const opens = logByState.get(state)?.log.pendingOpens;
-  if (!opens) return;
-  for (let index = opens.length - 1; index >= 0; index--) if (opens[index].at >= mark.at) opens.splice(index, 1);
+  const log = logByState.get(state)?.log;
+  if (!log) return;
+  for (const queue of [log.pendingOpens, log.dispositions])
+    for (let index = queue.length - 1; index >= 0; index--) if (queue[index].at >= mark.at) queue.splice(index, 1);
 }
 
 function resourceType(value: unknown): string {
@@ -152,8 +163,6 @@ export function createCdpNetworkLog() {
   const targets = new Map<string, TargetLog>();
   const frameTargets = new Map<string, TargetLog>();
   const sessions = new Map<string, { log: TargetLog; parent?: string; targetId: string }>();
-  // Modifier and middle clicks open tabs with no windowOpen and no opener; they pair with the next openerless tab.
-  const pendingDispositions: { log: TargetLog; url: string; at: number }[] = [];
   const isOpen = (targetId: string): boolean => targets.has(targetId);
 
   const dropInFlight = (log: TargetLog, drop: (request: InFlightRequest) => boolean): void => {
@@ -187,6 +196,24 @@ export function createCdpNetworkLog() {
     return index > 0 ? queue.splice(index, 1)[0] : queue.shift();
   };
 
+  function matchFirstDocument(log: TargetLog, frameId: unknown, url: unknown): void {
+    if (!log.possibleOpeners || frameId !== log.targetId || typeof url !== 'string' || !url || url === 'about:blank')
+      return;
+    const candidates = log.possibleOpeners.filter(
+      ({ targetId, intent }) =>
+        targets.get(targetId)?.dispositions.includes(intent) === true &&
+        intent.at >= Date.now() - POPUP_PAIRING_WINDOW_MS &&
+        intent.url.split('#', 1)[0] === url.split('#', 1)[0],
+    );
+    delete log.possibleOpeners;
+    if (candidates.length !== 1) return;
+    const { targetId, intent } = candidates[0];
+    const owner = targets.get(targetId);
+    if (!owner) return;
+    owner.dispositions.splice(owner.dispositions.indexOf(intent), 1);
+    recordPopup(owner, log.targetId, intent.url);
+  }
+
   function detach(sessionId: string): void {
     const session = sessions.get(sessionId);
     if (!session) return;
@@ -217,6 +244,7 @@ export function createCdpNetworkLog() {
         popupSeq: 0,
         popups: [],
         pendingOpens: [],
+        dispositions: [],
       };
       targets.set(targetId, log);
       sessions.set(id, { log, targetId });
@@ -226,9 +254,13 @@ export function createCdpNetworkLog() {
       if (opener) {
         const open = takeRecent(opener.pendingOpens, url);
         recordPopup(opener, targetId, open?.url ?? url ?? '');
-      } else if (openerId === undefined) {
-        const disposition = takeRecent(pendingDispositions, url);
-        if (disposition) recordPopup(disposition.log, targetId, disposition.url);
+      } else if (openerId === undefined && params.waitingForDebugger === true && info.url === '') {
+        const cutoff = Date.now() - POPUP_PAIRING_WINDOW_MS;
+        log.possibleOpeners = [...targets.values()].flatMap((owner) =>
+          owner.dispositions
+            .filter((intent) => intent.at >= cutoff)
+            .map((intent) => ({ targetId: owner.targetId, intent })),
+        );
       }
     } else if ((info.type === 'iframe' || info.type === 'worker') && typeof sessionId === 'string') {
       const parent = sessions.get(sessionId);
@@ -249,6 +281,7 @@ export function createCdpNetworkLog() {
       const frame = record(params.frame);
       const frameId = optionalString(frame?.id);
       if (frameId === undefined) return;
+      matchFirstDocument(log, frameId, frame?.url);
       const parentId = optionalString(frame?.parentId);
       const loaderId = optionalString(frame?.loaderId);
       log.frameParents.set(frameId, parentId);
@@ -275,8 +308,8 @@ export function createCdpNetworkLog() {
     }
     if (method === 'Page.frameRequestedNavigation') {
       if (params.disposition !== 'newTab' && params.disposition !== 'newWindow') return;
-      pendingDispositions.push({ log, url: typeof params.url === 'string' ? params.url : '', at: Date.now() });
-      if (pendingDispositions.length > MAX_POPUPS) pendingDispositions.shift();
+      log.dispositions.push({ url: typeof params.url === 'string' ? params.url : '', at: Date.now() });
+      if (log.dispositions.length > MAX_POPUPS) log.dispositions.shift();
     }
   }
 
@@ -305,6 +338,7 @@ export function createCdpNetworkLog() {
       const previous = log.pending.get(id);
       if (method === 'Network.requestWillBeSent') {
         const request = record(params.request);
+        if (params.type === 'Document') matchFirstDocument(log, params.frameId, request?.url);
         if (
           typeof request?.url !== 'string' ||
           !request.url ||
@@ -378,7 +412,6 @@ export function createCdpNetworkLog() {
       sessions.clear();
       targets.clear();
       frameTargets.clear();
-      pendingDispositions.length = 0;
     },
   };
 }

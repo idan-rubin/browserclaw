@@ -13,6 +13,8 @@ describe('classifyFillOutcome', () => {
     [input(), 'abc', 'abc', 'exact'],
     [input(), '(555) 123-4567', '5551234567', 'formatted'],
     [input('', -1, 'number'), '1.50', '1.5', 'formatted'],
+    [input('125', -1, 'number'), '1.25', '125', 'unchanged'],
+    [input('', -1, 'number'), '-4', '4', 'mismatched'],
     [input(), 'Jane', 'JANE', 'formatted'],
     [input('', 5), 'abcdefgh', 'abcde', 'truncated'],
     [input(), 'abc', '', 'empty'],

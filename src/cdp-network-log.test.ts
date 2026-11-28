@@ -171,7 +171,21 @@ describe('in-flight requests and popups for actions', () => {
     });
     log.receive({
       method: 'Target.attachedToTarget',
-      params: { sessionId: 'p3', targetInfo: { type: 'page', targetId: 'popup-3' } },
+      params: {
+        waitingForDebugger: true,
+        sessionId: 'external',
+        targetInfo: { type: 'page', targetId: 'other-client', url: 'about:blank' },
+      },
+    });
+    expect(hasUnpairedPopupSince(state, mark)).toBe(true);
+    log.receive({
+      method: 'Target.attachedToTarget',
+      params: { waitingForDebugger: true, sessionId: 'p3', targetInfo: { type: 'page', targetId: 'popup-3', url: '' } },
+    });
+    log.receive({
+      method: 'Page.frameNavigated',
+      sessionId: 'p3',
+      params: { frame: { id: 'popup-3', url: 'https://x.test/middle-click' } },
     });
     log.receive({
       method: 'Target.attachedToTarget',

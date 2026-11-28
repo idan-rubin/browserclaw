@@ -195,7 +195,7 @@ export class EvaluateTimeoutError extends Error {
 }
 
 /** What a field showed when browserclaw gave up filling it. */
-export type FieldValueOutcome = 'empty' | 'unchanged' | 'appended' | 'truncated';
+export type FieldValueOutcome = 'empty' | 'unchanged' | 'appended' | 'truncated' | 'mismatched';
 
 /**
  * Thrown when a field does not show the typed text after fill and one retry with
