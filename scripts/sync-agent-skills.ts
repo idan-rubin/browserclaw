@@ -8,11 +8,12 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const canonical = '.claude/skills/browserclaw/SKILL.md';
 const copies = ['.agents/skills/browserclaw/SKILL.md', 'plugins/browserclaw/skills/browserclaw/SKILL.md'];
-const versioned = [
-  ['plugins/browserclaw/plugin.json', (json) => json],
-  ['plugins/browserclaw/.claude-plugin/plugin.json', (json) => json],
-  ['.claude-plugin/marketplace.json', (json) => json.plugins[0]],
-  ['.cursor-plugin/marketplace.json', (json) => json.plugins[0]],
+type Manifest = { version?: string; plugins?: { version?: string }[] };
+const versioned: [string, (manifest: Manifest) => string | undefined][] = [
+  ['plugins/browserclaw/plugin.json', (json) => json.version],
+  ['plugins/browserclaw/.claude-plugin/plugin.json', (json) => json.version],
+  ['.claude-plugin/marketplace.json', (json) => json.plugins?.[0]?.version],
+  ['.cursor-plugin/marketplace.json', (json) => json.plugins?.[0]?.version],
 ];
 
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
@@ -25,7 +26,7 @@ for (const [file, owner] of versioned) {
   const path = join(root, file);
   const text = readFileSync(path, 'utf8');
   const fields = text.match(/"version": "[^"]*"/g) ?? [];
-  if (fields.length !== 1 || typeof owner(JSON.parse(text)).version !== 'string')
+  if (fields.length !== 1 || typeof owner(JSON.parse(text)) !== 'string')
     throw new Error(`${file} must have exactly one "version" field, at the expected path`);
   writeFileSync(path, text.replace(/"version": "[^"]*"/, `"version": "${version}"`));
   console.log(`Set ${file} version to ${version}`);

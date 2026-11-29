@@ -117,7 +117,7 @@ describe('agent skill copies and plugin manifests', () => {
     const repo = mkdtempSync(path.join(dir, 'release-'));
     for (const file of [
       'package.json',
-      'scripts/sync-agent-skills.mjs',
+      'scripts/sync-agent-skills.ts',
       CANONICAL,
       ...COPIES,
       ...PLUGIN_MANIFESTS,

@@ -10,3 +10,4 @@ dist/
 .claude/worktrees/
 sync/
 internal/
+/.githooks/pre-push
