@@ -79,6 +79,23 @@ describe('CDP bearer token after the first connect', () => {
     }
   });
 
+  it('lists targets under the configured HTTP base when its path ends in /cdp', async () => {
+    const cdp = await startConnectionCdpServer({ httpBasePath: '/team/cdp' });
+    try {
+      const endpoint = `${cdp.httpUrl}/team/cdp`;
+      await connectBrowser(endpoint, 'tok3n');
+      const seen = cdp.authSeen.length;
+
+      await tryTerminateExecutionViaCdp(endpoint, 'T1');
+
+      expect(cdp.httpPaths).toContain('/team/cdp/json/version');
+      expect(cdp.httpPaths.at(-1)).toBe('/team/cdp/json/list');
+      expect(cdp.authSeen.slice(seen)).toEqual([BEARER, BEARER]);
+    } finally {
+      await cdp.close();
+    }
+  });
+
   it('does not send the token to a socket the endpoint advertises on another port', async () => {
     const elsewhere = await startConnectionCdpServer();
     const cdp = await startConnectionCdpServer({ listSocketPort: Number(new URL(elsewhere.httpUrl).port) });

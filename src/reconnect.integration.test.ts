@@ -12,6 +12,7 @@ import { BrowserClaw } from './browser.js';
 import { cdpMessageText } from './cdp-network.js';
 import { newPageCdpSession } from './cdp-session.js';
 import { connectBrowser, hasCachedPlaywrightBrowserConnection } from './connection.js';
+import * as pageTarget from './page-target.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   (candidate) => candidate !== '' && existsSync(candidate),
@@ -41,6 +42,7 @@ interface AuthProxy {
   url: string;
   refused: string[];
   dials: () => number;
+  requests: () => number;
   setToken: (token: string) => void;
   dropConnections: () => void;
   /** Withhold the next client command with this method and drop every connection instead. */
@@ -54,6 +56,7 @@ async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolea
   const refused: string[] = [];
   const closers = new Set<() => void>();
   let dials = 0;
+  let requests = 0;
   let port = 0;
   let token = TOKEN;
   let dropOn: string | undefined;
@@ -72,6 +75,7 @@ async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolea
     return ok;
   };
   const server = createServer((req, res) => {
+    requests++;
     const { path: requestPath, prefix } = route(req);
     const upstreamPath = HTTP_PATHS.get(requestPath);
     if ((opts.openDiscovery !== true && !allowed(req, 'http')) || upstreamPath === undefined) {
@@ -93,6 +97,7 @@ async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolea
   });
   const sockets = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
+    requests++;
     const socketPath = SOCKET_PATH.exec(route(req).path)?.[0];
     if (!allowed(req, 'socket') || socketPath === undefined) {
       socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -132,6 +137,7 @@ async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolea
     url: `http://127.0.0.1:${String(port)}`,
     refused,
     dials: () => dials,
+    requests: () => requests,
     setToken: (next) => {
       token = next;
     },
@@ -213,6 +219,7 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
 
   it('connects with a new token once the handle that held the old one has stopped', async () => {
     const { browser: old, proxy } = await connect();
+    const oldPage = await old.currentPage();
     proxy.setToken(NEXT_TOKEN);
     proxy.dropConnections();
     await vi.waitFor(() => {
@@ -225,9 +232,51 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     connected.push(browser);
     const page = await browser.currentPage();
 
+    await expect(old.tabs()).rejects.toThrow('stopped');
+    await expect(oldPage.title()).rejects.toThrow('stopped');
+    await expect(old.page(page.id).title()).rejects.toThrow('stopped');
     expect(await page.evaluate('() => 3 + 3')).toBe(6);
     expect(proxy.refused).toEqual([]);
   }, 60_000);
+
+  it.each(['shared', 'replacement'] as const)(
+    'keeps a delayed retry off a %s handle',
+    async (kind) => {
+      const { browser: old, proxy } = await connect();
+      const shared = kind === 'shared' ? await BrowserClaw.connect(proxy.url, { authToken: TOKEN }) : undefined;
+      if (shared) connected.push(shared);
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const read = vi.spyOn(pageTarget, 'pageTargetInfo').mockImplementationOnce(async () => {
+        await gate;
+        throw new Error('Target page, context or browser has been closed');
+      });
+      try {
+        const pending = old.tabs();
+        await vi.waitFor(() => {
+          expect(read).toHaveBeenCalled();
+        });
+        await old.stop();
+        let active = shared;
+        if (!active) {
+          proxy.setToken(NEXT_TOKEN);
+          active = await BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN });
+          connected.push(active);
+        }
+        const dials = proxy.dials();
+        resume();
+        await expect(pending).rejects.toThrow('stopped');
+        expect(await active.tabs()).toHaveLength(1);
+        expect(proxy.dials()).toBe(dials);
+      } finally {
+        resume();
+        read.mockRestore();
+      }
+    },
+    60_000,
+  );
 
   it('keeps each endpoint on one host and port on its own token', async () => {
     const { browser, proxy } = await connect();
@@ -247,11 +296,31 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     expect(proxy.refused).toEqual([]);
   }, 60_000);
 
-  it('refuses a second connect without the token while an authenticated handle is open', async () => {
-    const { proxy } = await connect();
+  it('rejects conflicting credentials before the first concurrent connect finishes probing', async () => {
+    const proxy = await startAuthProxy(chromePort);
+    proxies.push(proxy);
+    const first = BrowserClaw.connect(proxy.url, { authToken: TOKEN });
+    await expect(BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN })).rejects.toThrow('different credentials');
+    connected.push(await first);
+    expect(proxy.refused).toEqual([]);
 
-    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow('Cannot connect to Chrome');
-    expect(proxy.refused).not.toEqual([]);
+    const requests = proxy.requests();
+    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow('different credentials');
+    expect(proxy.requests()).toBe(requests);
+  }, 60_000);
+
+  it('keeps a polling operation on its originating handle when another handle shares the adapter', async () => {
+    const { browser, proxy } = await connect();
+    const other = await BrowserClaw.connect(proxy.url, { authToken: TOKEN });
+    connected.push(other);
+    const page = await browser.currentPage();
+    const polling = expect(browser.waitForTab({ titleContains: 'missing tab', timeoutMs: 3000 })).rejects.toThrow(
+      'stopped',
+    );
+    await browser.stop();
+    await polling;
+    await expect(page.title()).rejects.toThrow('stopped');
+    expect(await other.tabs()).toHaveLength(1);
   }, 60_000);
 
   it('makes a new client authenticate for itself where only the socket checks the token', async () => {
@@ -261,8 +330,10 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     connected.push(first);
     const dialsBefore = proxy.dials();
 
+    const requests = proxy.requests();
     await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow('different credentials');
     await expect(BrowserClaw.connect(proxy.url, { authToken: 'wrong-token' })).rejects.toThrow('different credentials');
+    expect(proxy.requests()).toBe(requests);
     expect(proxy.refused).toEqual([]);
 
     proxy.dropConnections();

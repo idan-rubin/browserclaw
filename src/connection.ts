@@ -17,6 +17,7 @@ import {
   hasProxyEnvConfigured,
   isCdpUrlProxyRouted,
 } from './chrome-launcher.js';
+import { connectionOwnerSignal } from './connection-operation.js';
 import { BrowserTabNotFoundError, UnresponsiveCdpTargetError } from './errors.js';
 import { pageTargetId } from './page-target.js';
 import {
@@ -135,13 +136,13 @@ export async function takeAiSnapshotText(
 async function fetchJsonForCdp(
   url: string,
   timeoutMs: number,
-  ssrfPolicy?: SsrfPolicy,
-  configuredUrl?: string,
+  ssrfPolicy: SsrfPolicy | undefined,
+  configuredUrl: string,
+  token: string | undefined,
 ): Promise<unknown> {
   const fetchUrl = stripUrlCredentials(url);
   try {
-    const headers =
-      configuredUrl !== undefined ? bearerHeadersFor(configuredUrl, url, savedTokenFor(configuredUrl)) : undefined;
+    const headers = bearerHeadersFor(configuredUrl, url, token);
     return await fetchCdpJson(url, { timeoutMs, ssrfPolicy, configuredUrl, ...(headers ? { headers } : {}) });
   } catch (err) {
     if (process.env.DEBUG !== undefined && process.env.DEBUG !== '')
@@ -383,7 +384,6 @@ interface EndpointSession {
   token: string | undefined;
 }
 const sessionByCdpUrl = new Map<string, EndpointSession>();
-const savedTokenFor = (cdpUrl: string): string | undefined => sessionByCdpUrl.get(normalizeCdpUrl(cdpUrl))?.token;
 const OTHER_CREDENTIALS_MESSAGE =
   'Another handle in this process is open on this endpoint with different credentials. Stop it first, or pass the same authToken.';
 const SESSION_ENDED_MESSAGE = 'The browser handle this operation belongs to was stopped before it could reconnect.';
@@ -401,6 +401,7 @@ function bearerHeadersFor(
   return { Authorization: `Bearer ${token}` };
 }
 interface ConnectionLeaseState {
+  credentials?: EndpointSession;
   records: Set<{ browser?: Browser }>;
   transferable: Set<Browser>;
 }
@@ -423,27 +424,41 @@ function transferBrowserLeases(normalized: string, successor: Browser): void {
 }
 
 /** A BrowserClaw handle owns one lease on the adapter it actually connected to. */
-export function acquireBrowserConnectionLease(cdpUrl: string): {
+export function acquireBrowserConnectionLease(
+  cdpUrl: string,
+  credentials?: { authToken?: string },
+): {
+  endpoint: string;
+  signal: AbortSignal;
   bind: (browser: Browser) => void;
   release: () => Promise<boolean>;
 } {
   const normalized = normalizeCdpUrl(cdpUrl);
-  const state = connectionLeasesByCdpUrl.get(normalized) ?? {
+  const state: ConnectionLeaseState = connectionLeasesByCdpUrl.get(normalized) ?? {
     records: new Set<{ browser?: Browser }>(),
     transferable: new Set<Browser>(),
   };
+  if (credentials) {
+    const token = credentials.authToken === '' ? undefined : credentials.authToken;
+    const existing = state.credentials ?? sessionByCdpUrl.get(normalized);
+    if (existing && existing.token !== token) throw new Error(OTHER_CREDENTIALS_MESSAGE);
+    state.credentials = { token };
+  }
   connectionLeasesByCdpUrl.set(normalized, state);
   const record: { browser?: Browser } = {};
   state.records.add(record);
-  let released = false;
+  const controller = new AbortController();
   return {
+    endpoint: normalized,
+    signal: controller.signal,
     bind: (connected) => {
-      if (released || record.browser) throw new Error('Browser connection lease is already bound or released.');
+      if (controller.signal.aborted || record.browser)
+        throw new Error('Browser connection lease is already bound or released.');
       record.browser = connected;
     },
     release: async () => {
-      if (released) return false;
-      released = true;
+      if (controller.signal.aborted) return false;
+      controller.abort(new Error(SESSION_ENDED_MESSAGE));
       state.records.delete(record);
       const browser = record.browser;
       const shouldRetire =
@@ -455,6 +470,7 @@ export function acquireBrowserConnectionLease(cdpUrl: string): {
       // With no handle left, a re-dial still in flight would cache a browser nobody can close.
       const orphanedRedial = state.records.size === 0 && connectingByCdpUrl.has(normalized);
       if (state.records.size === 0 && connectionLeasesByCdpUrl.get(normalized) === state) {
+        delete state.credentials;
         connectionLeasesByCdpUrl.delete(normalized);
         sessionByCdpUrl.delete(normalized);
       }
@@ -692,6 +708,10 @@ function takeCachedConnection(normalized: string, expectedBrowser?: Browser): Ca
 
 export function evictStaleConnection(cdpUrl: string, expectedBrowser: Browser): void {
   const normalized = normalizeCdpUrl(cdpUrl);
+  if (connectionOwnerSignal(normalized)?.aborted !== true) retireStaleAdapter(normalized, expectedBrowser);
+}
+
+function retireStaleAdapter(normalized: string, expectedBrowser: Browser): void {
   const connection = takeCachedConnection(normalized, expectedBrowser);
   if (connection) markBrowserForLeaseTransfer(normalized, expectedBrowser);
   if (connection) void closeTrackedConnection(connection).catch(() => undefined);
@@ -721,7 +741,7 @@ async function awaitPendingConnection(
     if (signal?.aborted === true && pending.waiters === 0 && connectingByCdpUrl.get(normalized) === pending) {
       pending.attempt.cancelled = true;
       connectingByCdpUrl.delete(normalized);
-      if (pending.attempt.browser) evictStaleConnection(normalized, pending.attempt.browser);
+      if (pending.attempt.browser) retireStaleAdapter(normalized, pending.attempt.browser);
     }
   }
 }
@@ -801,6 +821,11 @@ export async function connectBrowser(
   const ownToken = authToken !== undefined && authToken !== '' ? authToken : undefined;
   // A caller that brings its own credentials is a new client; any other call is made for a handle that is already open.
   const bringsCredentials = credentials === 'own' || ownToken !== undefined;
+  const ownerSignal = bringsCredentials ? undefined : connectionOwnerSignal(normalized);
+  if (ownerSignal) {
+    signal = signal ? AbortSignal.any([ownerSignal, signal]) : ownerSignal;
+    signal.throwIfAborted();
+  }
   const sessionAtStart = sessionByCdpUrl.get(normalized);
   // An open handle's call never outlives the session it began in, even if a new handle has opened another since.
   const sessionEnded = (): boolean =>
@@ -944,7 +969,7 @@ export async function connectBrowser(
           if (isCancelled()) throw new Error('Playwright connection attempt was superseded.');
         } catch (error) {
           connectionAttempt.retired = connected;
-          evictStaleConnection(normalized, browser);
+          retireStaleAdapter(normalized, browser);
           void closeTrackedConnection(connected).catch(() => undefined);
           throw error;
         }
@@ -1036,15 +1061,20 @@ async function tryTerminateExecutionViaCdp(
   cdpUrl: string,
   targetId: string,
   ssrfPolicy?: SsrfPolicy,
-  isCurrent: () => boolean = () => true,
+  ownsAdapter: () => boolean = () => true,
 ): Promise<void> {
+  const endpoint = normalizeCdpUrl(cdpUrl);
+  const owner = connectionOwnerSignal(endpoint);
+  const session = sessionByCdpUrl.get(endpoint);
+  const isCurrent = (): boolean =>
+    owner?.aborted !== true && sessionByCdpUrl.get(endpoint) === session && ownsAdapter();
   if (!isCurrent()) return;
   await assertCdpEndpointAllowed(cdpUrl, ssrfPolicy);
   if (!isCurrent()) return;
-  const httpBase = normalizeCdpHttpBaseForJsonEndpoints(cdpUrl);
+  const httpBase = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
   const listUrl = appendCdpPath(httpBase, '/json/list');
   const controlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
-  const targets = await fetchJsonForCdp(listUrl, 2000, controlPolicy, cdpUrl);
+  const targets = await fetchJsonForCdp(listUrl, 2000, controlPolicy, cdpUrl, session?.token);
 
   if (!Array.isArray(targets) || !isCurrent()) return;
   const target = targets.find((entry: unknown) => {
@@ -1060,7 +1090,7 @@ async function tryTerminateExecutionViaCdp(
     configuredUrl: cdpUrl,
   });
   if (!isCurrent()) return;
-  const headers = bearerHeadersFor(cdpUrl, wsUrl, savedTokenFor(cdpUrl));
+  const headers = bearerHeadersFor(cdpUrl, wsUrl, session?.token);
   const socket = await openPinnedCdpSocket(
     { url: wsUrl, lookup: pin?.lookup },
     { timeoutMs: 2000, ...(headers ? { headers } : {}) },
@@ -1118,6 +1148,8 @@ export async function forceDisconnectPlaywrightConnection(opts: {
   page?: Page;
 }): Promise<void> {
   const normalized = normalizeCdpUrl(opts.cdpUrl);
+  const owner = connectionOwnerSignal(normalized);
+  if (owner?.aborted === true) return;
   const cur = cachedByCdpUrl.get(normalized);
   if (!cur) {
     // Legacy callers can time out while their first connection is still queued.

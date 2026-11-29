@@ -8,6 +8,7 @@ import { cdpMessageText } from './cdp-network.js';
 /** Minimal real CDP transport for connection lifecycle tests; no browser process. */
 export async function startConnectionCdpServer(
   opts: {
+    httpBasePath?: string;
     listGate?: Promise<void>;
     onList?: () => void;
     contextlessTarget?: boolean | { sessionId?: string };
@@ -34,6 +35,7 @@ export async function startConnectionCdpServer(
 ) {
   const frames: Record<string, unknown>[] = [];
   const authSeen: string[] = [];
+  const httpPaths: string[] = [];
   let connections = 0;
   let handshakes = 0;
   let browserSessions = 0;
@@ -44,7 +46,8 @@ export async function startConnectionCdpServer(
     authSeen.push(req.headers.authorization ?? '');
     const port = (server.address() as AddressInfo).port;
     res.setHeader('content-type', 'application/json');
-    if (req.url?.startsWith('/json/list') === true) {
+    httpPaths.push(req.url ?? '');
+    if (req.url === `${opts.httpBasePath ?? ''}/json/list`) {
       opts.onList?.();
       void Promise.resolve(opts.listGate).then(() => {
         res.end(
@@ -182,6 +185,7 @@ export async function startConnectionCdpServer(
     httpUrl: `http://127.0.0.1:${String(port)}`,
     frames,
     authSeen,
+    httpPaths,
     queueCommandFailure(failure: { method: string; message: string; sessionOnly?: boolean }) {
       commandFailures.push(failure);
     },
