@@ -36,9 +36,9 @@
     "check-exports": "npx tsx scripts/check-exports.ts",
     "prepublishOnly": "npm run build && npx tsx scripts/check-exports.ts",
     "test": "vitest run",
-    "sync:agent-skills": "node scripts/sync-agent-skills.mjs",
-    "version": "node scripts/sync-agent-skills.mjs --stage",
-    "prepare": "node scripts/install-git-hooks.mjs"
+    "sync:agent-skills": "jiti scripts/sync-agent-skills.ts",
+    "version": "jiti scripts/sync-agent-skills.ts --stage",
+    "prepare": "node --input-type=module < scripts/install-git-hooks.ts"
   },
   "keywords": [
     "browser",

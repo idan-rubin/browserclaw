@@ -22,6 +22,7 @@ Instructions for coding agents that change browserclaw itself. To use browsercla
 
 ## Conventions
 
+- Write tracked scripts and Git hooks in TypeScript.
 - ESLint (`strictTypeChecked`) and Prettier cover `src/` only. Run `npm run format:check` before pushing.
 - No explanatory comments; one short line only when a WHY is needed. Keep existing provenance comments (`// Adapted from …`, OpenClaw origin notes).
 - Never write an empty `catch`; log a warning with `console.warn('[browserclaw] …')`.
