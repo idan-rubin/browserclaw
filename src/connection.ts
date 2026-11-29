@@ -33,6 +33,7 @@ import {
   InvalidBrowserNavigationUrlError,
   assertCdpEndpointAllowed,
   resolveCdpEndpointPin,
+  cdpEndpointAuthority,
   getHeadersWithAuth,
   isPrivateNetworkAllowedByPolicy,
   scopeCdpPolicyToConfiguredEndpoint,
@@ -139,7 +140,7 @@ async function fetchJsonForCdp(
 ): Promise<unknown> {
   const fetchUrl = stripUrlCredentials(url);
   try {
-    const headers = configuredUrl !== undefined ? bearerHeadersFor(configuredUrl) : undefined;
+    const headers = configuredUrl !== undefined ? bearerHeadersFor(configuredUrl, url) : undefined;
     return await fetchCdpJson(url, { timeoutMs, ssrfPolicy, configuredUrl, ...(headers ? { headers } : {}) });
   } catch (err) {
     if (process.env.DEBUG !== undefined && process.env.DEBUG !== '')
@@ -376,9 +377,12 @@ const stealthByCdpUrl = new Map<string, boolean>();
 const lastPolicyByCdpUrl = new Map<string, SsrfPolicy>();
 const authTokenByCdpUrl = new Map<string, string>();
 
-function bearerHeadersFor(cdpUrl: string): Record<string, string> | undefined {
+// The token goes only to the configured endpoint's own authority, never to another address it advertises.
+function bearerHeadersFor(cdpUrl: string, dialUrl: string): Record<string, string> | undefined {
   const token = authTokenByCdpUrl.get(normalizeCdpUrl(cdpUrl));
   if (token === undefined || stripUrlCredentials(cdpUrl) !== cdpUrl) return undefined;
+  if (!URL.canParse(cdpUrl) || !URL.canParse(dialUrl)) return undefined;
+  if (cdpEndpointAuthority(dialUrl) !== cdpEndpointAuthority(cdpUrl)) return undefined;
   return { Authorization: `Bearer ${token}` };
 }
 interface ConnectionLeaseState {
@@ -985,7 +989,7 @@ async function tryTerminateExecutionViaCdp(
     configuredUrl: cdpUrl,
   });
   if (!isCurrent()) return;
-  const headers = bearerHeadersFor(cdpUrl);
+  const headers = bearerHeadersFor(cdpUrl, wsUrl);
   const socket = await openPinnedCdpSocket(
     { url: wsUrl, lookup: pin?.lookup },
     { timeoutMs: 2000, ...(headers ? { headers } : {}) },

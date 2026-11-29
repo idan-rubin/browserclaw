@@ -26,6 +26,8 @@ export async function startConnectionCdpServer(
     /** Never answer the announced page target's session, or the browser's auto-attach command. */
     unresponsive?: 'page-target' | 'browser';
     port?: number;
+    /** Advertise the listed target's socket on another port. */
+    listSocketPort?: number;
   } = {},
 ) {
   const frames: Record<string, unknown>[] = [];
@@ -45,7 +47,7 @@ export async function startConnectionCdpServer(
           JSON.stringify([
             {
               id: 'T1',
-              webSocketDebuggerUrl: `ws://127.0.0.1:${String(port)}/devtools/${opts.targetSocket ?? 'page'}/T1`,
+              webSocketDebuggerUrl: `ws://127.0.0.1:${String(opts.listSocketPort ?? port)}/devtools/${opts.targetSocket ?? 'page'}/T1`,
             },
           ]),
         );

@@ -48,6 +48,23 @@ describe('CDP bearer token after the first connect', () => {
     }
   });
 
+  it('does not send the token to a socket the endpoint advertises on another port', async () => {
+    const elsewhere = await startConnectionCdpServer();
+    const cdp = await startConnectionCdpServer({ listSocketPort: Number(new URL(elsewhere.httpUrl).port) });
+    try {
+      await connectBrowser(cdp.httpUrl, 'tok3n');
+      const seen = cdp.authSeen.length;
+
+      await tryTerminateExecutionViaCdp(cdp.httpUrl, 'T1');
+
+      expect(cdp.authSeen.slice(seen)).toEqual([BEARER]);
+      expect(elsewhere.authSeen).toEqual(['']);
+    } finally {
+      await cdp.close();
+      await elsewhere.close();
+    }
+  });
+
   it('does not send the token to another endpoint on the same host and port', async () => {
     const cdp = await startConnectionCdpServer();
     try {
