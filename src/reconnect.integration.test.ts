@@ -215,6 +215,9 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     const { proxy } = await connect();
     proxy.setToken(NEXT_TOKEN);
     proxy.dropConnections();
+    await vi.waitFor(() => {
+      expect(hasCachedPlaywrightBrowserConnection(proxy.url)).toBe(false);
+    });
 
     const browser = await BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN });
     connected.push(browser);
@@ -256,8 +259,9 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     connected.push(first);
     const dialsBefore = proxy.dials();
 
-    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow();
-    expect(proxy.refused).toContain('socket');
+    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow('different credentials');
+    await expect(BrowserClaw.connect(proxy.url, { authToken: 'wrong-token' })).rejects.toThrow('different credentials');
+    expect(proxy.refused).toEqual([]);
 
     proxy.dropConnections();
     await vi.waitFor(() => {
@@ -266,25 +270,9 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow();
     await expect(BrowserClaw.connect(proxy.url, { authToken: 'wrong-token' })).rejects.toThrow();
 
+    expect(proxy.refused).toContain('socket');
     expect(proxy.dials()).toBe(dialsBefore);
     expect(await (await first.currentPage()).evaluate('() => 2 + 2')).toBe(4);
-  }, 60_000);
-
-  it('takes a replaced token while the old connection is still open', async () => {
-    const { browser, proxy } = await connect();
-    proxy.setToken(NEXT_TOKEN);
-
-    const second = await BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN });
-    connected.push(second);
-    proxy.dropConnections();
-
-    await vi.waitFor(
-      async () => {
-        expect(await (await browser.currentPage()).evaluate('() => 2 + 2')).toBe(4);
-      },
-      { timeout: 20_000, interval: 250 },
-    );
-    expect(proxy.refused).toEqual([]);
   }, 60_000);
 
   it('retries a navigation the drop interrupted without an unauthenticated request', async () => {

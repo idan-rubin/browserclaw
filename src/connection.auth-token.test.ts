@@ -159,15 +159,19 @@ describe('CDP bearer token after the first connect', () => {
     }
   });
 
-  it('refuses a new client without a token while an authenticated connection is open', async () => {
+  it('refuses a new client with other credentials while an authenticated connection is open', async () => {
     const cdp = await startConnectionCdpServer();
     cdp.requireSocketAuthorization(BEARER);
     try {
-      await connectBrowser(cdp.httpUrl, 'tok3n');
+      const { browser } = await connectBrowser(cdp.httpUrl, 'tok3n');
+      const handshakes = cdp.handshakes;
 
-      await expect(asNewClient(cdp.httpUrl)).rejects.toThrow();
+      await expect(asNewClient(cdp.httpUrl)).rejects.toThrow('different credentials');
+      await expect(asNewClient(cdp.httpUrl, 'wr0ng')).rejects.toThrow('different credentials');
 
-      expect(hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(true);
+      expect(cdp.handshakes).toBe(handshakes);
+      await dropConnection(cdp.httpUrl, browser);
+      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
     } finally {
       await cdp.close();
     }
