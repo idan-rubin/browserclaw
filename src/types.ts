@@ -178,6 +178,7 @@ export interface ConnectOptions {
    * Bearer token for authenticating with the CDP endpoint.
    * Required when connecting to a browser instance that has auth enabled
    * (e.g. OpenClaw browser control with gateway.auth.token).
+   * It is sent with every later request to that endpoint, including reconnects, until `stop()`.
    */
   authToken?: string;
   /**

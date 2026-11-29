@@ -6,6 +6,7 @@ import type { Browser, Page, Frame, CDPSession } from 'playwright-core';
 import { raceWithAbort } from './abort.js';
 import { cdpNetworkLogs } from './cdp-network-log.js';
 import { closeCdpSocket, fetchCdpJson, openPinnedCdpSocket, sendCdpCommand, type CdpEndpoint } from './cdp-network.js';
+import { newPageCdpSession } from './cdp-session.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
 import {
   getChromeWebSocketEndpoint,
@@ -33,6 +34,9 @@ import {
   assertCdpEndpointAllowed,
   resolveCdpEndpointPin,
   getHeadersWithAuth,
+  getCdpAuthToken,
+  rememberCdpAuthToken,
+  forgetCdpAuthToken,
   isPrivateNetworkAllowedByPolicy,
   scopeCdpPolicyToConfiguredEndpoint,
   stripUrlCredentials,
@@ -181,7 +185,7 @@ export async function withPlaywrightPageCdpSession<T>(
     let ownerFrame = frame;
     for (;;) {
       try {
-        session = await page.context().newCDPSession(ownerFrame ?? page);
+        session = await newPageCdpSession(page, ownerFrame ?? page);
         break;
       } catch (error) {
         if (!ownerFrame || !(error instanceof Error) || !error.message.includes('does not have a separate CDP session'))
@@ -424,8 +428,10 @@ export function acquireBrowserConnectionLease(cdpUrl: string): {
           ? ![...state.records].some((active) => active.browser === browser) &&
             cachedByCdpUrl.get(normalized)?.browser === browser
           : state.records.size === 0);
-      if (state.records.size === 0 && connectionLeasesByCdpUrl.get(normalized) === state)
+      if (state.records.size === 0 && connectionLeasesByCdpUrl.get(normalized) === state) {
         connectionLeasesByCdpUrl.delete(normalized);
+        forgetCdpAuthToken(normalized);
+      }
       if (!shouldRetire) return false;
       const retiring = closePlaywrightBrowserConnection({ cdpUrl: normalized });
       leaseRetirements.set(normalized, retiring);
@@ -776,6 +782,8 @@ export async function connectBrowser(
   };
 
   // Only return a cached connection once its initialization has completed.
+  rememberCdpAuthToken(normalized, authToken);
+  const effectiveToken = getCdpAuthToken(normalized);
   if (ssrfPolicy !== undefined) lastPolicyByCdpUrl.set(normalized, ssrfPolicy);
   const effectivePolicy = ssrfPolicy ?? lastPolicyByCdpUrl.get(normalized);
   const existing_cached = cachedByCdpUrl.get(normalized);
@@ -798,7 +806,7 @@ export async function connectBrowser(
         const timeout = 5000 + attempt * 2000;
         let discovered: CdpEndpoint | null;
         try {
-          discovered = await getChromeWebSocketEndpoint(normalized, timeout, authToken, effectivePolicy);
+          discovered = await getChromeWebSocketEndpoint(normalized, timeout, effectiveToken, effectivePolicy);
         } catch (discoveryErr) {
           if (isPolicyError(discoveryErr)) throw discoveryErr;
           discovered = null;
@@ -811,9 +819,7 @@ export async function connectBrowser(
         }
         const endpoint = discovered ?? { url: normalized, lookup: configuredPin?.lookup };
         const connectAt = async (target: CdpEndpoint) => {
-          const headers: Record<string, string> = getHeadersWithAuth(target.url);
-          if (authToken !== undefined && authToken !== '' && !headers.Authorization)
-            headers.Authorization = `Bearer ${authToken}`;
+          const headers: Record<string, string> = getHeadersWithAuth(target.url, {}, effectiveToken);
           // Credentials travel in the Authorization header; never in the dialed URL.
           const connectionUrl = stripUrlCredentials(target.url);
           // The custom transport only accepts an actual WebSocket endpoint; it
@@ -896,6 +902,7 @@ export async function disconnectBrowser(): Promise<void> {
   const urls = new Set([...cachedByCdpUrl.keys(), ...connectingByCdpUrl.keys(), ...retainedClosingByCdpUrl.keys()]);
   stealthByCdpUrl.clear();
   lastPolicyByCdpUrl.clear();
+  forgetCdpAuthToken();
   for (const state of connectionLeasesByCdpUrl.values()) state.transferable.clear();
   clearBlockedTargetsForCdpUrl();
   clearBlockedPageRefsForCdpUrl();
@@ -919,6 +926,7 @@ export async function closePlaywrightBrowserConnection(opts?: {
       clearBlockedPageRefsForCdpUrl(normalized);
       stealthByCdpUrl.delete(normalized);
       lastPolicyByCdpUrl.delete(normalized);
+      forgetCdpAuthToken(normalized);
     }
     await retireConnectionExact(normalized);
   } else {

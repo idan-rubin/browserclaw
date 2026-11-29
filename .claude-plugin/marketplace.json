@@ -10,7 +10,7 @@
     {
       "name": "browserclaw",
       "source": "./plugins/browserclaw",
-      "version": "0.21.0",
+      "version": "0.21.1",
       "description": "Drive a Chromium browser from Node.js with snapshot refs: the browserclaw skill for coding agents",
       "category": "development"
     }
