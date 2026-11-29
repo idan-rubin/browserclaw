@@ -2,19 +2,32 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import {
+  acquireBrowserConnectionLease,
   closePlaywrightBrowserConnection,
   connectBrowser,
   disconnectBrowser,
   hasCachedPlaywrightBrowserConnection,
   tryTerminateExecutionViaCdp,
 } from './connection.js';
+import * as security from './security.js';
 
 const BEARER = 'Bearer tok3n';
 
 describe('CDP bearer token after the first connect', () => {
   afterEach(async () => {
+    vi.restoreAllMocks();
     await disconnectBrowser();
   });
+
+  const asNewClient = (cdpUrl: string, authToken?: string) =>
+    connectBrowser(cdpUrl, authToken, undefined, undefined, undefined, 'own');
+
+  async function dropConnection(cdpUrl: string, browser: { close: () => Promise<void> }): Promise<void> {
+    await browser.close();
+    await vi.waitFor(() => {
+      expect(hasCachedPlaywrightBrowserConnection(cdpUrl)).toBe(false);
+    });
+  }
 
   it('re-dials with the token the connection was given', async () => {
     const cdp = await startConnectionCdpServer();
@@ -141,6 +154,141 @@ describe('CDP bearer token after the first connect', () => {
 
       expect(connected.browser.isConnected()).toBe(true);
       expect(await stale).toBe('failed');
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('refuses a new client without a token while an authenticated connection is open', async () => {
+    const cdp = await startConnectionCdpServer();
+    cdp.requireSocketAuthorization(BEARER);
+    try {
+      await connectBrowser(cdp.httpUrl, 'tok3n');
+
+      await expect(asNewClient(cdp.httpUrl)).rejects.toThrow();
+
+      expect(hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(true);
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('refuses a new client without a token that arrives during an authenticated re-dial', async () => {
+    const cdp = await startConnectionCdpServer({ handshakeDelayMs: 150 });
+    cdp.requireSocketAuthorization(BEARER);
+    try {
+      await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
+      const handshakes = cdp.handshakes;
+      const redial = connectBrowser(cdp.httpUrl);
+      await vi.waitFor(() => {
+        expect(cdp.handshakes).toBe(handshakes + 1);
+      });
+
+      await expect(asNewClient(cdp.httpUrl)).rejects.toThrow();
+
+      expect((await redial).browser.isConnected()).toBe(true);
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('keeps the working token when a new client brings one the endpoint refuses', async () => {
+    const cdp = await startConnectionCdpServer();
+    cdp.requireSocketAuthorization(BEARER);
+    try {
+      await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
+
+      await expect(asNewClient(cdp.httpUrl, 'wr0ng')).rejects.toThrow();
+
+      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('does not let a refused token interrupt a re-dial or the ones after it', async () => {
+    const cdp = await startConnectionCdpServer({ handshakeDelayMs: 150 });
+    cdp.requireSocketAuthorization(BEARER);
+    try {
+      await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
+      const handshakes = cdp.handshakes;
+      const redial = connectBrowser(cdp.httpUrl);
+      await vi.waitFor(() => {
+        expect(cdp.handshakes).toBe(handshakes + 1);
+      });
+
+      await expect(asNewClient(cdp.httpUrl, 'wr0ng')).rejects.toThrow();
+
+      const reconnected = await redial;
+      expect(reconnected.browser.isConnected()).toBe(true);
+      await dropConnection(cdp.httpUrl, reconnected.browser);
+      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('lets a late re-dial wait for a newer token instead of cancelling it', async () => {
+    const cdp = await startConnectionCdpServer({ handshakeDelayMs: 150 });
+    try {
+      await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
+      cdp.requireSocketAuthorization('Bearer n3w');
+      const resolvePin = security.resolveCdpEndpointPin;
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let held = false;
+      vi.spyOn(security, 'resolveCdpEndpointPin').mockImplementation(async (...args) => {
+        if (!held) {
+          held = true;
+          await gate;
+        }
+        return await resolvePin(...args);
+      });
+      const handshakes = cdp.handshakes;
+      const late = connectBrowser(cdp.httpUrl).then(
+        (connected) => connected.browser,
+        () => undefined,
+      );
+      const rotated = connectBrowser(cdp.httpUrl, 'n3w').then(
+        (connected) => connected.browser,
+        () => undefined,
+      );
+      await vi.waitFor(() => {
+        expect(cdp.handshakes).toBe(handshakes + 1);
+      });
+
+      release();
+
+      const browser = await rotated;
+      expect(browser?.isConnected()).toBe(true);
+      expect(await late).toBe(browser);
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('stops a re-dial that is still in flight when the last handle is released', async () => {
+    const cdp = await startConnectionCdpServer({ handshakeDelayMs: 150 });
+    try {
+      const lease = acquireBrowserConnectionLease(cdp.httpUrl);
+      const { browser } = await connectBrowser(cdp.httpUrl, 'tok3n');
+      lease.bind(browser);
+      await dropConnection(cdp.httpUrl, browser);
+      const handshakes = cdp.handshakes;
+      const redial = connectBrowser(cdp.httpUrl).then(
+        () => 'connected',
+        () => 'failed',
+      );
+      await vi.waitFor(() => {
+        expect(cdp.handshakes).toBe(handshakes + 1);
+      });
+
+      await lease.release();
+
+      expect(await redial).toBe('failed');
+      expect(hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(false);
     } finally {
       await cdp.close();
     }

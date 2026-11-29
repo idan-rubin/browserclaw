@@ -249,22 +249,42 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     expect(proxy.refused).not.toEqual([]);
   }, 60_000);
 
-  it('makes a new client without a token authenticate for itself after the connection dropped', async () => {
+  it('makes a new client authenticate for itself where only the socket checks the token', async () => {
     const proxy = await startAuthProxy(chromePort, { openDiscovery: true });
     proxies.push(proxy);
     const first = await BrowserClaw.connect(proxy.url, { authToken: TOKEN });
     connected.push(first);
     const dialsBefore = proxy.dials();
+
+    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow();
+    expect(proxy.refused).toContain('socket');
+
     proxy.dropConnections();
     await vi.waitFor(() => {
       expect(hasCachedPlaywrightBrowserConnection(proxy.url)).toBe(false);
     });
-
     await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow();
+    await expect(BrowserClaw.connect(proxy.url, { authToken: 'wrong-token' })).rejects.toThrow();
 
     expect(proxy.dials()).toBe(dialsBefore);
-    expect(proxy.refused).toContain('socket');
     expect(await (await first.currentPage()).evaluate('() => 2 + 2')).toBe(4);
+  }, 60_000);
+
+  it('takes a replaced token while the old connection is still open', async () => {
+    const { browser, proxy } = await connect();
+    proxy.setToken(NEXT_TOKEN);
+
+    const second = await BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN });
+    connected.push(second);
+    proxy.dropConnections();
+
+    await vi.waitFor(
+      async () => {
+        expect(await (await browser.currentPage()).evaluate('() => 2 + 2')).toBe(4);
+      },
+      { timeout: 20_000, interval: 250 },
+    );
+    expect(proxy.refused).toEqual([]);
   }, 60_000);
 
   it('retries a navigation the drop interrupted without an unauthenticated request', async () => {

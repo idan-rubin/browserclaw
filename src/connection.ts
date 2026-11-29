@@ -352,6 +352,7 @@ interface CachedConnection {
   browser: Browser;
   cdpUrl: string;
   onDisconnected?: () => void;
+  authToken?: string;
 }
 
 interface ConnectionAttempt {
@@ -444,11 +445,13 @@ export function acquireBrowserConnectionLease(cdpUrl: string): {
           ? ![...state.records].some((active) => active.browser === browser) &&
             cachedByCdpUrl.get(normalized)?.browser === browser
           : state.records.size === 0);
+      // With no handle left, a re-dial still in flight would cache a browser nobody can close.
+      const orphanedRedial = state.records.size === 0 && connectingByCdpUrl.has(normalized);
       if (state.records.size === 0 && connectionLeasesByCdpUrl.get(normalized) === state) {
         connectionLeasesByCdpUrl.delete(normalized);
         authTokenByCdpUrl.delete(normalized);
       }
-      if (!shouldRetire) return false;
+      if (!shouldRetire && !orphanedRedial) return false;
       const retiring = closePlaywrightBrowserConnection({ cdpUrl: normalized });
       leaseRetirements.set(normalized, retiring);
       try {
@@ -800,30 +803,81 @@ export async function connectBrowser(
 
   // Only return a cached connection once its initialization has completed.
   const ownToken = authToken !== undefined && authToken !== '' ? authToken : undefined;
-  if (ownToken !== undefined) authTokenByCdpUrl.set(normalized, ownToken);
   // A new client presents only its own token; a re-dial for an open handle reuses the saved one.
-  const dialToken = ownToken ?? (credentials === 'own' ? undefined : authTokenByCdpUrl.get(normalized));
+  const tokenToDial = (): string | undefined =>
+    ownToken ?? (credentials === 'own' ? undefined : authTokenByCdpUrl.get(normalized));
+  // A caller that brings its own credentials shares a connection opened with others only after proving them.
+  const bringsCredentials = credentials === 'own' || ownToken !== undefined;
+  let dialToken = tokenToDial();
   if (ssrfPolicy !== undefined) lastPolicyByCdpUrl.set(normalized, ssrfPolicy);
   const effectivePolicy = ssrfPolicy ?? lastPolicyByCdpUrl.get(normalized);
   const existing_cached = cachedByCdpUrl.get(normalized);
-  if (existing_cached && !connectingByCdpUrl.has(normalized)) return await observeCached(existing_cached);
+  if (
+    existing_cached &&
+    !connectingByCdpUrl.has(normalized) &&
+    (!bringsCredentials || existing_cached.authToken === dialToken)
+  )
+    return await observeCached(existing_cached);
   const configuredPin = await resolveCdpEndpointPin(normalized, effectivePolicy, undefined, signal);
   signal?.throwIfAborted();
 
-  const existing = connectingByCdpUrl.get(normalized);
-  // An attempt still dialing with another token is retired, so a replaced token is not retried on the caller's behalf.
-  const outdated =
-    existing !== undefined &&
-    dialToken !== undefined &&
-    dialToken !== existing.authToken &&
-    existing.attempt.browser === undefined;
-  if (existing && !outdated) return await observeCached(await awaitPendingConnection(normalized, existing, signal));
-  if (existing) existing.attempt.cancelled = true;
+  const isPolicyError = (err: unknown): boolean =>
+    err instanceof BrowserCdpEndpointBlockedError || err instanceof InvalidBrowserNavigationUrlError;
+  const dialHeaders = (targetUrl: string): Record<string, string> => {
+    const headers: Record<string, string> = getHeadersWithAuth(targetUrl);
+    const bearer =
+      ownToken !== undefined
+        ? { Authorization: `Bearer ${ownToken}` }
+        : bearerHeadersFor(normalized, targetUrl, dialToken);
+    if (bearer !== undefined && !headers.Authorization) headers.Authorization = bearer.Authorization;
+    return headers;
+  };
+  // A throwaway socket: the endpoint has to accept the caller's own credentials before it shares the open connection.
+  const proveCredentials = async (): Promise<void> => {
+    const discovered = await getChromeWebSocketEndpoint(normalized, 5000, ownToken, effectivePolicy).catch(
+      (err: unknown) => {
+        if (isPolicyError(err)) throw err;
+        return null;
+      },
+    );
+    const endpoint = discovered ?? { url: normalized, lookup: configuredPin?.lookup };
+    const socket = await openPinnedCdpSocket(
+      { ...endpoint, url: stripUrlCredentials(endpoint.url) },
+      { timeoutMs: 5000, headers: dialHeaders(endpoint.url) },
+    );
+    closeCdpSocket(socket);
+    if (ownToken !== undefined) authTokenByCdpUrl.set(normalized, ownToken);
+  };
+
+  let proven = false;
+  for (;;) {
+    signal?.throwIfAborted();
+    dialToken = tokenToDial();
+    const cached = cachedByCdpUrl.get(normalized);
+    const pending = connectingByCdpUrl.get(normalized);
+    if (cached === undefined && pending === undefined) break;
+    const openedWith = pending !== undefined ? pending.authToken : cached?.authToken;
+    const shares = proven || openedWith === dialToken || (cached !== undefined && !bringsCredentials);
+    if (shares && pending !== undefined)
+      return await observeCached(await awaitPendingConnection(normalized, pending, signal));
+    if (shares && cached !== undefined) return await observeCached(cached);
+    if (cached !== undefined) {
+      await raceWithAbort(proveCredentials(), signal);
+      proven = true;
+    } else if (pending !== undefined) {
+      // Never cancel or join a dial made with other credentials; decide again once it has settled.
+      await raceWithAbort(
+        pending.promise.then(
+          () => undefined,
+          () => undefined,
+        ),
+        signal,
+      );
+    }
+  }
 
   const connectionAttempt: ConnectionAttempt = { cancelled: false };
   const isCancelled = (): boolean => connectionAttempt.cancelled;
-  const isPolicyError = (err: unknown): boolean =>
-    err instanceof BrowserCdpEndpointBlockedError || err instanceof InvalidBrowserNavigationUrlError;
   const connectWithRetry = async (): Promise<CachedConnection> => {
     let lastErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -845,12 +899,7 @@ export async function connectBrowser(
         }
         const endpoint = discovered ?? { url: normalized, lookup: configuredPin?.lookup };
         const connectAt = async (target: CdpEndpoint) => {
-          const headers: Record<string, string> = getHeadersWithAuth(target.url);
-          const bearer =
-            ownToken !== undefined
-              ? { Authorization: `Bearer ${ownToken}` }
-              : bearerHeadersFor(normalized, target.url, dialToken);
-          if (bearer !== undefined && !headers.Authorization) headers.Authorization = bearer.Authorization;
+          const headers = dialHeaders(target.url);
           // Credentials travel in the Authorization header; never in the dialed URL.
           const connectionUrl = stripUrlCredentials(target.url);
           // The custom transport only accepts an actual WebSocket endpoint; it
@@ -883,9 +932,10 @@ export async function connectBrowser(
             cachedByCdpUrl.delete(normalized);
           }
         };
-        const connected: CachedConnection = { browser, cdpUrl: normalized, onDisconnected };
+        const connected: CachedConnection = { browser, cdpUrl: normalized, onDisconnected, authToken: dialToken };
         connectionAttempt.browser = browser;
         cachedByCdpUrl.set(normalized, connected);
+        if (ownToken !== undefined) authTokenByCdpUrl.set(normalized, ownToken);
         transferBrowserLeases(normalized, browser);
         browser.on('disconnected', onDisconnected);
         try {
@@ -919,6 +969,8 @@ export async function connectBrowser(
   const promise = withConnectionLock(normalized, async () => {
     if (isCancelled()) throw new Error('Playwright connection attempt was cancelled before it started.');
     const rechecked = cachedByCdpUrl.get(normalized);
+    if (rechecked && bringsCredentials && rechecked.authToken !== dialToken)
+      throw new Error('The CDP connection was opened with other credentials while this client waited.');
     if (rechecked) return await observeCached(rechecked);
     return await connectWithRetry();
   }).finally(() => {
