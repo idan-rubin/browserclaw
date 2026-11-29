@@ -181,8 +181,10 @@ const browser = await BrowserClaw.launch({
   recordVideo: { dir: './videos' }, // optional: record every page; videos flushed on page/context close
 });
 
-// Connect to an already-running Chrome instance
+// Connect to an already-running Chrome instance and work in the tab that is in front
 const browser = await BrowserClaw.connect('http://localhost:9222');
+const page = await browser.currentPage();
+await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
 
 // Connect to an auth-protected CDP endpoint (e.g. an OpenClaw gateway)
 const browser = await BrowserClaw.connect('http://host:9222', { authToken: '…', stealth: true });
@@ -266,12 +268,11 @@ const browser2 = await BrowserClaw.launch({
 
 ### Pages & Tabs
 
-For a single-tab session, start with `BrowserClaw.launch({ url })`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab.
+For a single-tab session, start with `BrowserClaw.launch({ url })`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In a browser you `connect()` to, `currentPage()` is the tab in front (the one most recently brought to the front, by you or by the person using the browser), and `page.goto(url)` keeps you in it.
 
 ```typescript
-const page = await browser.currentPage(); // reuse the first tab
-await page.goto('https://demo.playwright.dev/todomvc'); // navigate it if needed
-const current = await browser.currentPage(); // get first usable (non-blank) tab
+const page = await browser.currentPage(); // the tab in front
+await page.goto('https://demo.playwright.dev/todomvc'); // navigate it; no new tab
 const tabs = await browser.tabs(); // list all tabs
 const handle = browser.page(tabs[0].targetId); // wrap existing tab
 const appPage = await browser.waitForTab({ urlContains: 'app-web' });
@@ -306,7 +307,7 @@ await page.refreshTargetId({ fallback: 'active' });
 await page.reacquire();
 ```
 
-> **Contract — heuristic by design:** These resolvers do not query Chrome's focused tab; CDP doesn't expose that cleanly over connect-over-CDP. They apply a fixed preference order — old targetId → old URL → first non-blank accessible tab → any accessible tab — and that order is the contract. Use them for recovery after a target has been lost; don't use them to "ask which tab the human is looking at." When you need deterministic tab selection, capture the `targetId` up front via `browser.open()` / `browser.waitForTab()` / `browser.tabs()` and keep using that handle.
+> **Contract:** These resolvers apply a fixed preference order — old targetId → old URL → the non-blank accessible tab most recently in front → any accessible tab — and that order is the contract. "In front" comes from Chrome's own tab list; an endpoint that serves none (some WebSocket-only gateways) falls back to the first non-blank tab. Use them for recovery after a target has been lost. When you need deterministic tab selection, capture the `targetId` up front via `browser.open()` / `browser.waitForTab()` / `browser.tabs()` and keep using that handle.
 
 BrowserClaw exports structured errors so workflow code can tell apart the common failure modes:
 

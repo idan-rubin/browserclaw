@@ -350,6 +350,9 @@ interface CachedConnection {
   onDisconnected?: () => void;
 }
 
+// A read of the endpoint a connection is already open to answers to the policy that connection was dialed under.
+const dialPolicyByBrowser = new WeakMap<Browser, { policy: SsrfPolicy | undefined }>();
+
 interface ConnectionAttempt {
   cancelled: boolean;
   retired?: CachedConnection;
@@ -837,6 +840,7 @@ export async function connectBrowser(
           void closeTrackedConnection(connectionAttempt.retired).catch(() => undefined);
           throw new Error('Playwright connection attempt was superseded.');
         }
+        dialPolicyByBrowser.set(browser, { policy: effectivePolicy });
         let disconnected = false;
         const isDisconnected = (): boolean => disconnected;
         const onDisconnected = () => {
@@ -1377,13 +1381,11 @@ export function isBrowserInternalTargetUrl(url: string): boolean {
  *
  *  1. The page matching `preferTargetId` when still accessible.
  *  2. A page whose URL matches `preferUrl` exactly (helpful after reloads).
- *  3. The first non-blank accessible page (skips `about:blank` placeholders).
- *  4. The first accessible page (even if blank).
+ *  3. The non-blank accessible page most recently in front (skips `about:blank` placeholders).
+ *  4. The accessible page most recently in front (even if blank).
  *
- * In multi-tab sessions without any prefer-hints, the first non-blank tab
- * "wins" regardless of which tab the user is actually looking at. Callers
- * that need true active-tab semantics should track `targetId` explicitly
- * via `browser.open()` / `browser.waitForTab()` instead.
+ * Where the endpoint serves no tab list, "most recently in front" falls back
+ * to the order Playwright reports pages in.
  *
  * Returns null when no accessible pages remain.
  */
@@ -1397,12 +1399,44 @@ export async function resolveActiveTargetId(
   const { accessible } = await partitionAccessiblePages({ browser, cdpUrl, pages, ssrfPolicy: opts?.ssrfPolicy });
   if (!accessible.length) return null;
 
+  const tidOf = (page: Page): Promise<string | null> => pageTargetId(page).catch(() => null);
+  const lastShown = accessible.length > 1 ? await listTargetIdsByLastShown(cdpUrl, browser) : [];
   return pickActiveTargetId({
-    accessible,
+    accessible: await orderByLastShown(accessible, lastShown, tidOf),
     preferTargetId: opts?.preferTargetId?.trim() ?? '',
     preferUrl: opts?.preferUrl?.trim() ?? '',
-    tidOf: (page) => pageTargetId(page).catch(() => null),
+    tidOf,
   });
+}
+
+// Chrome lists its targets most recently shown first: the only sign of which tab is in front.
+async function listTargetIdsByLastShown(cdpUrl: string, browser: Browser): Promise<string[]> {
+  const dialed = dialPolicyByBrowser.get(browser);
+  if (dialed === undefined) return [];
+  const listUrl = appendCdpPath(normalizeCdpHttpBaseForJsonEndpoints(cdpUrl), '/json/list');
+  const policy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, dialed.policy);
+  const targets = await fetchJsonForCdp(listUrl, 2000, policy, cdpUrl);
+  if (!Array.isArray(targets)) return [];
+  return targets.flatMap((entry: unknown) => {
+    const id = (entry as { id?: unknown } | null)?.id;
+    return typeof id === 'string' ? [id] : [];
+  });
+}
+
+/** @internal Exported for testing. */
+export async function orderByLastShown(
+  pages: Page[],
+  targetIdsByLastShown: string[],
+  tidOf: (page: Page) => Promise<string | null>,
+): Promise<Page[]> {
+  if (targetIdsByLastShown.length === 0) return pages;
+  const ranked = await Promise.all(
+    pages.map(async (page) => {
+      const rank = targetIdsByLastShown.indexOf((await tidOf(page)) ?? '');
+      return { page, rank: rank === -1 ? targetIdsByLastShown.length : rank };
+    }),
+  );
+  return ranked.sort((a, b) => a.rank - b.rank).map(({ page }) => page);
 }
 
 /**
