@@ -22,6 +22,24 @@ describe('CDP bearer token after the first connect', () => {
   const asNewClient = (cdpUrl: string, authToken?: string) =>
     connectBrowser(cdpUrl, authToken, undefined, undefined, undefined, 'own');
 
+  // Holds the next endpoint resolution, which a re-dial awaits before it registers itself.
+  function holdNextEndpointResolution(): { release: () => void; isHeld: () => boolean } {
+    const resolvePin = security.resolveCdpEndpointPin;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = false;
+    vi.spyOn(security, 'resolveCdpEndpointPin').mockImplementation(async (...args) => {
+      if (!held) {
+        held = true;
+        await gate;
+      }
+      return await resolvePin(...args);
+    });
+    return { release, isHeld: () => held };
+  }
+
   async function dropConnection(cdpUrl: string, browser: { close: () => Promise<void> }): Promise<void> {
     await browser.close();
     await vi.waitFor(() => {
@@ -237,19 +255,7 @@ describe('CDP bearer token after the first connect', () => {
     try {
       await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
       cdp.requireSocketAuthorization('Bearer n3w');
-      const resolvePin = security.resolveCdpEndpointPin;
-      let release: () => void = () => undefined;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let held = false;
-      vi.spyOn(security, 'resolveCdpEndpointPin').mockImplementation(async (...args) => {
-        if (!held) {
-          held = true;
-          await gate;
-        }
-        return await resolvePin(...args);
-      });
+      const resolution = holdNextEndpointResolution();
       const handshakes = cdp.handshakes;
       const late = connectBrowser(cdp.httpUrl).then(
         (connected) => connected.browser,
@@ -263,7 +269,7 @@ describe('CDP bearer token after the first connect', () => {
         expect(cdp.handshakes).toBe(handshakes + 1);
       });
 
-      release();
+      resolution.release();
 
       const browser = await rotated;
       expect(browser?.isConnected()).toBe(true);
@@ -293,6 +299,47 @@ describe('CDP bearer token after the first connect', () => {
 
       expect(await redial).toBe('failed');
       expect(hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(false);
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('drops a re-dial that was still resolving the endpoint when the last handle was released', async () => {
+    const cdp = await startConnectionCdpServer();
+    try {
+      const lease = acquireBrowserConnectionLease(cdp.httpUrl);
+      const { browser } = await connectBrowser(cdp.httpUrl, 'tok3n');
+      lease.bind(browser);
+      await dropConnection(cdp.httpUrl, browser);
+      const resolution = holdNextEndpointResolution();
+      const redial = connectBrowser(cdp.httpUrl).then(
+        () => 'connected',
+        () => 'failed',
+      );
+      await vi.waitFor(() => {
+        expect(resolution.isHeld()).toBe(true);
+      });
+
+      await lease.release();
+      resolution.release();
+
+      expect(await redial).toBe('failed');
+      expect(hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(false);
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('refuses the old token once a replaced one has connected', async () => {
+    const cdp = await startConnectionCdpServer();
+    try {
+      await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
+      await asNewClient(cdp.httpUrl, 'n3w');
+      const handshakes = cdp.handshakes;
+
+      await expect(asNewClient(cdp.httpUrl, 'tok3n')).rejects.toThrow('different credentials');
+
+      expect(cdp.handshakes).toBe(handshakes);
     } finally {
       await cdp.close();
     }

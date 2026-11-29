@@ -793,6 +793,7 @@ export async function connectBrowser(
 ): Promise<CachedConnection> {
   signal?.throwIfAborted();
   const normalized = normalizeCdpUrl(cdpUrl);
+  const leasedAtStart = connectionLeasesByCdpUrl.has(normalized);
   await leaseRetirements.get(normalized)?.catch(() => undefined);
   signal?.throwIfAborted();
   if (observeOptions?.stealth === true && stealthByCdpUrl.get(normalized) !== true)
@@ -857,7 +858,9 @@ export async function connectBrowser(
   }
 
   const connectionAttempt: ConnectionAttempt = { cancelled: false };
-  const isCancelled = (): boolean => connectionAttempt.cancelled;
+  // Once every handle this dial was for has stopped, nobody could close the browser it would cache.
+  const isCancelled = (): boolean =>
+    connectionAttempt.cancelled || (leasedAtStart && !connectionLeasesByCdpUrl.has(normalized));
   const isPolicyError = (err: unknown): boolean =>
     err instanceof BrowserCdpEndpointBlockedError || err instanceof InvalidBrowserNavigationUrlError;
   const connectWithRetry = async (): Promise<CachedConnection> => {
