@@ -67,6 +67,7 @@ import {
   discoverChromeCdpUrl,
   activateMacOsWindowByPid,
 } from './chrome-launcher.js';
+import { bindConnectionOwner, inheritConnectionOwner, scopeConnectionOperations } from './connection-operation.js';
 import {
   connectBrowser,
   acquireBrowserConnectionLease,
@@ -2140,7 +2141,7 @@ export class BrowserClaw {
     cdpUrl: string,
     chrome: RunningChrome | null,
     telemetry: RunTelemetry,
-    releaseConnection: () => Promise<boolean>,
+    lease: ReturnType<typeof acquireBrowserConnectionLease>,
     ssrfPolicy?: SsrfPolicy,
     recordVideo?: { dir: string; size?: { width: number; height: number } },
     stealth = false,
@@ -2151,7 +2152,8 @@ export class BrowserClaw {
     this.ssrfPolicy = ssrfPolicy;
     this.recordVideo = recordVideo;
     this.stealth = stealth;
-    this.releaseConnection = releaseConnection;
+    this.releaseConnection = lease.release;
+    bindConnectionOwner(this, lease);
   }
 
   /**
@@ -2186,29 +2188,20 @@ export class BrowserClaw {
     let releaseConnectionOnLaunchFailure: (() => Promise<boolean>) | undefined;
     try {
       const cdpUrl = `http://127.0.0.1:${String(chrome.cdpPort)}`;
-      const lease = acquireBrowserConnectionLease(cdpUrl);
+      const lease = acquireBrowserConnectionLease(cdpUrl, {});
       releaseConnectionOnLaunchFailure = lease.release;
       /* eslint-disable @typescript-eslint/no-deprecated -- backward-compat bridge for allowInternal */
       const ssrfPolicy =
         opts.allowInternal === true ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true } : opts.ssrfPolicy;
       /* eslint-enable @typescript-eslint/no-deprecated */
       // Bootstrap connect to our own freshly-spawned loopback Chrome — no policy check.
-      const connected = await connectBrowser(cdpUrl, undefined, undefined, { stealth });
+      const connected = await connectBrowser(cdpUrl, undefined, undefined, { stealth }, undefined, 'own');
       lease.bind(connected.browser);
-      const releaseConnection = lease.release;
       const telemetry: RunTelemetry = {
         launchMs: chrome.launchMs,
         timestamps: { startedAt, launchedAt: new Date().toISOString() },
       };
-      const browser = new BrowserClaw(
-        cdpUrl,
-        chrome,
-        telemetry,
-        releaseConnection,
-        ssrfPolicy,
-        opts.recordVideo,
-        stealth,
-      );
+      const browser = new BrowserClaw(cdpUrl, chrome, telemetry, lease, ssrfPolicy, opts.recordVideo, stealth);
       if (opts.url !== undefined && opts.url !== '') {
         const navT0 = Date.now();
         if (opts.recordVideo !== undefined) {
@@ -2278,21 +2271,20 @@ export class BrowserClaw {
     const ssrfPolicy =
       opts?.allowInternal === true ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true } : opts?.ssrfPolicy;
     /* eslint-enable @typescript-eslint/no-deprecated */
-    // Surface SSRF policy errors with the right error type rather than letting
-    // isChromeReachable swallow them and report the generic "Cannot connect".
-    await assertCdpEndpointAllowed(resolvedUrl, ssrfPolicy);
-    if (!(await isChromeReachable(resolvedUrl, 3000, opts?.authToken, ssrfPolicy))) {
-      throw new Error(`Cannot connect to Chrome at ${resolvedUrl}. Is Chrome running with --remote-debugging-port?`);
-    }
-    const lease = acquireBrowserConnectionLease(resolvedUrl);
+    const lease = acquireBrowserConnectionLease(resolvedUrl, { authToken: opts?.authToken });
     try {
-      const connected = await connectBrowser(resolvedUrl, opts?.authToken, ssrfPolicy, { stealth });
+      // Check the policy before the reachability probe can mask a policy denial.
+      await assertCdpEndpointAllowed(resolvedUrl, ssrfPolicy);
+      if (!(await isChromeReachable(resolvedUrl, 3000, opts?.authToken, ssrfPolicy))) {
+        throw new Error(`Cannot connect to Chrome at ${resolvedUrl}. Is Chrome running with --remote-debugging-port?`);
+      }
+      const connected = await connectBrowser(resolvedUrl, opts?.authToken, ssrfPolicy, { stealth }, undefined, 'own');
       lease.bind(connected.browser);
       const telemetry: RunTelemetry = {
         connectMs: Date.now() - connectT0,
         timestamps: { startedAt, connectedAt: new Date().toISOString() },
       };
-      return new BrowserClaw(resolvedUrl, null, telemetry, lease.release, ssrfPolicy, opts?.recordVideo, stealth);
+      return new BrowserClaw(resolvedUrl, null, telemetry, lease, ssrfPolicy, opts?.recordVideo, stealth);
     } catch (error) {
       await lease.release().catch(() => undefined);
       throw error;
@@ -2323,7 +2315,7 @@ export class BrowserClaw {
       recordVideo: this.recordVideo,
       stealth: this.stealth,
     });
-    return new CrawlPage(this.cdpUrl, tab.targetId, this.ssrfPolicy);
+    return this.page(tab.targetId);
   }
 
   /**
@@ -2345,7 +2337,7 @@ export class BrowserClaw {
     }
     const tid = await resolveActiveTargetId(this.cdpUrl, { ssrfPolicy: this.ssrfPolicy });
     if (tid === null) throw new BrowserTabNotFoundError('No pages available. Use browser.open(url) to create a tab.');
-    return new CrawlPage(this.cdpUrl, tid, this.ssrfPolicy);
+    return this.page(tid);
   }
 
   /**
@@ -2386,7 +2378,7 @@ export class BrowserClaw {
       targetId: tab.targetId,
       ssrfPolicy: this.ssrfPolicy,
     });
-    return new CrawlPage(this.cdpUrl, tab.targetId, this.ssrfPolicy);
+    return this.page(tab.targetId);
   }
 
   /**
@@ -2419,7 +2411,7 @@ export class BrowserClaw {
    * @returns CrawlPage for the specified tab
    */
   page(targetId: string): CrawlPage {
-    return new CrawlPage(this.cdpUrl, targetId, this.ssrfPolicy);
+    return inheritConnectionOwner(this, new CrawlPage(this.cdpUrl, targetId, this.ssrfPolicy));
   }
 
   /** The CDP endpoint URL for this browser connection. */
@@ -2495,3 +2487,6 @@ export class BrowserClaw {
     this._telemetry.authOk = ok;
   }
 }
+
+scopeConnectionOperations(CrawlPage.prototype);
+scopeConnectionOperations(BrowserClaw.prototype, ['stop']);

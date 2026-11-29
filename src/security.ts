@@ -167,7 +167,7 @@ export function scopeCdpPolicyToConfiguredEndpoint(cdpUrl: string, ssrfPolicy?: 
   return scopedPolicy;
 }
 
-function cdpEndpointAuthority(url: string): string {
+export function cdpEndpointAuthority(url: string): string {
   const parsed = new URL(url);
   const usesTls = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
   const port = parsed.port || (usesTls ? '443' : '80');

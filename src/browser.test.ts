@@ -38,7 +38,9 @@ vi.mock('./connection.js', async (importOriginal) => {
   return {
     ...actual,
     closePlaywrightBrowserConnection: mockCloseAdapter,
-    acquireBrowserConnectionLease: () => ({
+    acquireBrowserConnectionLease: (endpoint: string) => ({
+      endpoint,
+      signal: new AbortController().signal,
       bind: () => undefined,
       release: async () => {
         await mockCloseAdapter();
