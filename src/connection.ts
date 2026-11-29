@@ -345,11 +345,11 @@ export { getHeadersWithAuth, stripUrlCredentials } from './security.js';
 // ── Persistent Connection Cache ──
 
 interface CachedConnection {
+  endpointPolicy?: SsrfPolicy;
   browser: Browser;
   cdpUrl: string;
   onDisconnected?: () => void;
   authToken?: string;
-  endpointPolicy?: SsrfPolicy;
 }
 
 interface ConnectionAttempt {
