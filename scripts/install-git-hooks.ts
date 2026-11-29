@@ -17,8 +17,9 @@ try {
     const configured = git(['config', '--type=path', '--get', 'core.hooksPath']);
     const commonDir = resolve(packageRoot, git(['rev-parse', '--git-common-dir']) ?? '.git');
     const effective = configured === undefined ? join(commonDir, 'hooks') : resolve(packageRoot, configured);
+    const usesRepoHooks = existsSync(effective) && realpathSync(effective) === realpathSync(join(packageRoot, HOOKS));
     if (
-      configured !== HOOKS &&
+      !usesRepoHooks &&
       existsSync(effective) &&
       readdirSync(effective).some((name) => !name.endsWith('.sample') && !name.startsWith('.'))
     ) {
@@ -27,7 +28,7 @@ try {
       const hook = join(packageRoot, HOOKS, 'pre-push');
       copyFileSync(hook + '.ts', hook);
       chmodSync(hook, 0o755);
-      if (configured !== HOOKS && git(['config', '--local', 'core.hooksPath', HOOKS]) === undefined)
+      if (!usesRepoHooks && git(['config', '--local', 'core.hooksPath', HOOKS]) === undefined)
         throw new Error(`git config core.hooksPath ${HOOKS} failed`);
     }
   }
