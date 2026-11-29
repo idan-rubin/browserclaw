@@ -211,14 +211,16 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     expect(proxy.refused).toEqual([]);
   }, 60_000);
 
-  it('connects with a new token after the endpoint replaced the old one', async () => {
-    const { proxy } = await connect();
+  it('connects with a new token once the handle that held the old one has stopped', async () => {
+    const { browser: old, proxy } = await connect();
     proxy.setToken(NEXT_TOKEN);
     proxy.dropConnections();
     await vi.waitFor(() => {
       expect(hasCachedPlaywrightBrowserConnection(proxy.url)).toBe(false);
     });
+    await expect(BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN })).rejects.toThrow('different credentials');
 
+    await old.stop();
     const browser = await BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN });
     connected.push(browser);
     const page = await browser.currentPage();
@@ -267,10 +269,10 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     await vi.waitFor(() => {
       expect(hasCachedPlaywrightBrowserConnection(proxy.url)).toBe(false);
     });
-    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow();
-    await expect(BrowserClaw.connect(proxy.url, { authToken: 'wrong-token' })).rejects.toThrow();
+    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow('different credentials');
+    await expect(BrowserClaw.connect(proxy.url, { authToken: 'wrong-token' })).rejects.toThrow('different credentials');
 
-    expect(proxy.refused).toContain('socket');
+    expect(proxy.refused).toEqual([]);
     expect(proxy.dials()).toBe(dialsBefore);
     expect(await (await first.currentPage()).evaluate('() => 2 + 2')).toBe(4);
   }, 60_000);

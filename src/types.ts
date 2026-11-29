@@ -179,6 +179,8 @@ export interface ConnectOptions {
    * Required when connecting to a browser instance that has auth enabled
    * (e.g. OpenClaw browser control with gateway.auth.token).
    * It is sent with every later request to that endpoint, including reconnects, until `stop()`.
+   * While a handle is open on an endpoint, a `connect()` that brings a different token, or none, is refused:
+   * stop the open handles before connecting with a new token.
    */
   authToken?: string;
   /**
