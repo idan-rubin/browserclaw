@@ -198,8 +198,7 @@ export class CrawlPage {
    * Useful after reconnection when the old target ID may be stale.
    *
    * If the current target is gone (tab closed or replaced after a hard
-   * redesign), falls back to the best-effort page resolver (the non-blank
-   * accessible tab most recently in front, then any accessible tab) when
+   * redesign), falls back to the same tab selection as `currentPage()` when
    * `fallback: 'active'` is set. By default, throws `BrowserTabNotFoundError`
    * if the old target is gone.
    */
@@ -231,9 +230,8 @@ export class CrawlPage {
    *
    * Primitive for recovering from lost tab handles after navigation or
    * aggressive re-renders. Captures the page's current URL (when still
-   * reachable) so the resolver can prefer the same page after a reload,
-   * then falls back to the original targetId, then the non-blank
-   * accessible tab most recently in front, then any accessible tab.
+   * reachable). Recovery prefers the original target ID, then that URL,
+   * then the best available content tab.
    *
    * Track `targetId` explicitly when you need deterministic tab selection.
    *
@@ -2329,17 +2327,14 @@ export class BrowserClaw {
   }
 
   /**
-   * Get a CrawlPage handle for the tab in front.
+   * Get a handle to the focused content tab, when Chrome can identify it.
    *
-   * That is the tab most recently brought to the front, whether by this
-   * handle (`open()`, `focus()`) or by the person using the browser. An
-   * `about:blank` placeholder is skipped while another tab exists. To go
-   * somewhere in that tab, call `page.goto(url)`; `browser.open(url)` adds a tab.
+   * Content tabs take priority over blank and new-tab pages. When focus is
+   * unavailable, visibility and last visible time determine the choice.
+   * Indistinguishable tabs keep their existing order. Call `page.goto(url)`
+   * to navigate the selected tab, or `browser.open(url)` to add a tab.
    *
-   * Where the endpoint serves no tab list (some WebSocket-only gateways),
-   * this returns the first usable tab instead.
-   *
-   * @returns CrawlPage for the tab in front
+   * @returns A handle to the selected tab
    */
   async currentPage(): Promise<CrawlPage> {
     const connectT0 = Date.now();

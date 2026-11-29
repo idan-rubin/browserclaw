@@ -17,7 +17,6 @@ import {
   withNoProxyForCdpUrl,
   getAllPages,
   takeAiSnapshotText,
-  orderByLastShown,
   pickActiveTargetId,
   isRecoverablePlaywrightDisconnectError,
   isRecoverableStalePageSelectionError,
@@ -649,32 +648,6 @@ describe('takeAiSnapshotText', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// orderByLastShown
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('orderByLastShown', () => {
-  const pages = [pageWithUrl('https://a.test/'), pageWithUrl('https://b.test/'), pageWithUrl('https://c.test/')];
-  const tids = new Map<Page, string>([
-    [pages[0], 't-a'],
-    [pages[1], 't-b'],
-    [pages[2], 't-c'],
-  ]);
-  const tidOf = (page: Page) => Promise.resolve(tids.get(page) ?? null);
-
-  it('puts the most recently shown tab first', async () => {
-    expect(await orderByLastShown(pages, ['t-c', 't-a', 't-b'], tidOf)).toEqual([pages[2], pages[0], pages[1]]);
-  });
-
-  it('keeps tabs the list does not mention after the listed ones, in their own order', async () => {
-    expect(await orderByLastShown(pages, ['worker', 't-c'], tidOf)).toEqual([pages[2], pages[0], pages[1]]);
-  });
-
-  it('keeps the given order when there is no list', async () => {
-    expect(await orderByLastShown(pages, [], tidOf)).toEqual(pages);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
 // pickActiveTargetId
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -691,8 +664,10 @@ describe('pickActiveTargetId', () => {
     ]);
     const tidOf = (page: Page) => Promise.resolve(tids.get(page) ?? null);
 
-    const result = await pickActiveTargetId({ accessible, preferTargetId: 't-b', preferUrl: '', tidOf });
+    const orderPages = vi.fn((pages: Page[]) => Promise.resolve(pages));
+    const result = await pickActiveTargetId({ accessible, preferTargetId: 't-b', preferUrl: '', tidOf, orderPages });
     expect(result).toBe('t-b');
+    expect(orderPages).not.toHaveBeenCalled();
   });
 
   it('returns the page matching preferUrl when no targetId matches', async () => {

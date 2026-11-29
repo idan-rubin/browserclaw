@@ -35,6 +35,7 @@ export async function connectOverPinnedCdp(
   let closeNotified = false;
   let nextInternalId = -10_000;
   const internalReplies = new Map<number, (message: Record<string, unknown>) => void>();
+  const initializingTabs = new Set<string>();
   const attachedPageTargets = new Map<string, string>();
   const pendingSessionCommands = new Map<number, { sessionId: string; sentAt: number }>();
   const heldResumes = new Map<string, Promise<void>>();
@@ -117,6 +118,18 @@ export async function connectOverPinnedCdp(
     send(message) {
       if (closeReason !== undefined) throw new Error('CDP transport closed');
       const command = record(message);
+      const sessionId = command?.sessionId;
+      // Playwright's startup override would make background tabs report that they have focus.
+      if (
+        command?.method === 'Emulation.setFocusEmulationEnabled' &&
+        typeof sessionId === 'string' &&
+        initializingTabs.delete(sessionId)
+      ) {
+        forward({ ...command, params: { enabled: false } });
+        return;
+      }
+      if (command?.method === 'Runtime.runIfWaitingForDebugger' && typeof sessionId === 'string')
+        initializingTabs.delete(sessionId);
       const hold =
         command?.method === 'Runtime.runIfWaitingForDebugger' && typeof command.sessionId === 'string'
           ? heldResumes.get(command.sessionId)
@@ -207,9 +220,10 @@ export async function connectOverPinnedCdp(
           target.type === 'page'
         )
           attachedPageTargets.set(params.sessionId, target.targetId);
-      } else if (initializing && message.method === 'Target.detachedFromTarget') {
+      } else if (message.method === 'Target.detachedFromTarget') {
         const detached = record(message.params)?.sessionId;
         if (typeof detached === 'string' && detached !== '') {
+          initializingTabs.delete(detached);
           attachedPageTargets.delete(detached);
           for (const [id, command] of pendingSessionCommands)
             if (command.sessionId === detached) pendingSessionCommands.delete(id);
@@ -236,6 +250,8 @@ export async function connectOverPinnedCdp(
       if (message.method === 'Target.attachedToTarget' && root) {
         const params = record(message.params);
         const sessionId = params?.sessionId;
+        if (record(params?.targetInfo)?.type === 'page' && typeof sessionId === 'string')
+          initializingTabs.add(sessionId);
         const hold =
           params && typeof sessionId === 'string' && sessionId !== '' ? popupFence.attach(params) : undefined;
         if (hold && typeof sessionId === 'string') {

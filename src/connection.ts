@@ -350,9 +350,6 @@ interface CachedConnection {
   onDisconnected?: () => void;
 }
 
-// A read of the endpoint a connection is already open to answers to the policy that connection was dialed under.
-const dialPolicyByBrowser = new WeakMap<Browser, { policy: SsrfPolicy | undefined }>();
-
 interface ConnectionAttempt {
   cancelled: boolean;
   retired?: CachedConnection;
@@ -840,7 +837,6 @@ export async function connectBrowser(
           void closeTrackedConnection(connectionAttempt.retired).catch(() => undefined);
           throw new Error('Playwright connection attempt was superseded.');
         }
-        dialPolicyByBrowser.set(browser, { policy: effectivePolicy });
         let disconnected = false;
         const isDisconnected = (): boolean => disconnected;
         const onDisconnected = () => {
@@ -1372,23 +1368,7 @@ export function isBrowserInternalTargetUrl(url: string): boolean {
   return BROWSER_INTERNAL_TARGET_URL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
-/**
- * Best-effort heuristic resolver for a usable page targetId.
- *
- * This does NOT query Chrome's actual focused/visible tab — CDP does not
- * expose a simple "which tab is foregrounded" signal, so the resolver
- * picks the most plausible candidate by this preference order:
- *
- *  1. The page matching `preferTargetId` when still accessible.
- *  2. A page whose URL matches `preferUrl` exactly (helpful after reloads).
- *  3. The non-blank accessible page most recently in front (skips `about:blank` placeholders).
- *  4. The accessible page most recently in front (even if blank).
- *
- * Where the endpoint serves no tab list, "most recently in front" falls back
- * to the order Playwright reports pages in.
- *
- * Returns null when no accessible pages remain.
- */
+/** Resolve an accessible tab, honoring recovery hints before checking focus. */
 export async function resolveActiveTargetId(
   cdpUrl: string,
   opts?: { preferTargetId?: string; preferUrl?: string; ssrfPolicy?: SsrfPolicy },
@@ -1399,44 +1379,73 @@ export async function resolveActiveTargetId(
   const { accessible } = await partitionAccessiblePages({ browser, cdpUrl, pages, ssrfPolicy: opts?.ssrfPolicy });
   if (!accessible.length) return null;
 
-  const tidOf = (page: Page): Promise<string | null> => pageTargetId(page).catch(() => null);
-  const lastShown = accessible.length > 1 ? await listTargetIdsByLastShown(cdpUrl, browser) : [];
+  const tidOf = async (page: Page): Promise<string | null> => {
+    const id = await pageTargetId(page).catch(() => null);
+    if (
+      page.isClosed() ||
+      isBlockedPageRef(cdpUrl, page, opts?.ssrfPolicy) ||
+      (id !== null && isBlockedTarget(cdpUrl, id, opts?.ssrfPolicy))
+    )
+      return null;
+    return id;
+  };
   return pickActiveTargetId({
-    accessible: await orderByLastShown(accessible, lastShown, tidOf),
+    accessible,
     preferTargetId: opts?.preferTargetId?.trim() ?? '',
     preferUrl: opts?.preferUrl?.trim() ?? '',
     tidOf,
+    orderPages: orderByPageActivity,
   });
 }
 
-// Chrome lists its targets most recently shown first: the only sign of which tab is in front.
-async function listTargetIdsByLastShown(cdpUrl: string, browser: Browser): Promise<string[]> {
-  const dialed = dialPolicyByBrowser.get(browser);
-  if (dialed === undefined) return [];
-  const listUrl = appendCdpPath(normalizeCdpHttpBaseForJsonEndpoints(cdpUrl), '/json/list');
-  const policy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, dialed.policy);
-  const targets = await fetchJsonForCdp(listUrl, 2000, policy, cdpUrl);
-  if (!Array.isArray(targets)) return [];
-  return targets.flatMap((entry: unknown) => {
-    const id = (entry as { id?: unknown } | null)?.id;
-    return typeof id === 'string' ? [id] : [];
-  });
+function documentActivity(): [boolean, boolean, number] {
+  const lastVisible = performance
+    .getEntriesByType('visibility-state')
+    .filter((entry) => entry.name === 'visible')
+    .at(-1);
+  return [
+    Document.prototype.hasFocus.call(document),
+    document.visibilityState === 'visible',
+    lastVisible ? performance.timeOrigin + lastVisible.startTime : 0,
+  ];
 }
 
-/** @internal Exported for testing. */
-export async function orderByLastShown(
-  pages: Page[],
-  targetIdsByLastShown: string[],
-  tidOf: (page: Page) => Promise<string | null>,
-): Promise<Page[]> {
-  if (targetIdsByLastShown.length === 0) return pages;
+async function orderByPageActivity(pages: Page[]): Promise<Page[]> {
   const ranked = await Promise.all(
     pages.map(async (page) => {
-      const rank = targetIdsByLastShown.indexOf((await tidOf(page)) ?? '');
-      return { page, rank: rank === -1 ? targetIdsByLastShown.length : rank };
+      const activity = await withPlaywrightPageCdpSession(
+        page,
+        async (session) => {
+          const { frameTree } = await session.send('Page.getFrameTree');
+          const { executionContextId } = await session.send('Page.createIsolatedWorld', {
+            frameId: frameTree.frame.id,
+            worldName: 'browserclaw-tab-activity',
+          });
+          const { result } = await session.send('Runtime.evaluate', {
+            contextId: executionContextId,
+            expression: `(${documentActivity.toString()})()`,
+            returnByValue: true,
+          });
+          return result.value as unknown;
+        },
+        2000,
+      ).catch(() => undefined);
+      const values: unknown[] = Array.isArray(activity) ? activity : [];
+      const [focused, visible, lastShown] = values;
+      return {
+        page,
+        focused: focused === true,
+        visible: visible === true,
+        lastShown: typeof lastShown === 'number' ? lastShown : 0,
+      };
     }),
   );
-  return ranked.sort((a, b) => a.rank - b.rank).map(({ page }) => page);
+  return ranked
+    .sort(
+      (a, b) =>
+        Number(b.focused) - Number(a.focused) || Number(b.visible) - Number(a.visible) || b.lastShown - a.lastShown,
+    )
+    .map(({ page }) => page);
 }
 
 /**
@@ -1450,6 +1459,7 @@ export async function pickActiveTargetId(opts: {
   preferTargetId: string;
   preferUrl: string;
   tidOf: (page: Page) => Promise<string | null>;
+  orderPages?: (pages: Page[]) => Promise<Page[]>;
 }): Promise<string | null> {
   const { accessible, preferTargetId, preferUrl, tidOf } = opts;
 
@@ -1460,28 +1470,22 @@ export async function pickActiveTargetId(opts: {
     }
   }
 
-  if (preferUrl !== '') {
-    for (const page of accessible) {
-      if (page.url() === preferUrl) {
-        const tid = await tidOf(page);
-        if (tid !== null && tid !== '') return tid;
-      }
-    }
-  }
-
-  for (const page of accessible) {
-    const url = page.url();
-    if (!isBlankUrl(url) && !isBrowserInternalTargetUrl(url)) {
+  const pickFrom = async (pages: Page[]) => {
+    const ordered = pages.length > 1 && opts.orderPages ? await opts.orderPages(pages) : pages;
+    for (const page of ordered) {
       const tid = await tidOf(page);
       if (tid !== null && tid !== '') return tid;
     }
+    return null;
+  };
+  if (preferUrl !== '') {
+    const match = await pickFrom(accessible.filter((page) => page.url() === preferUrl));
+    if (match !== null) return match;
   }
 
-  for (const page of accessible) {
-    if (isBrowserInternalTargetUrl(page.url())) continue;
-    const tid = await tidOf(page);
-    if (tid !== null && tid !== '') return tid;
-  }
-
-  return null;
+  const usable = accessible.filter((page) => !isBrowserInternalTargetUrl(page.url()));
+  return (
+    (await pickFrom(usable.filter((page) => !isBlankUrl(page.url())))) ??
+    (await pickFrom(usable.filter((page) => isBlankUrl(page.url()))))
+  );
 }

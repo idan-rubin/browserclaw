@@ -268,7 +268,7 @@ const browser2 = await BrowserClaw.launch({
 
 ### Pages & Tabs
 
-For a single-tab session, start with `BrowserClaw.launch({ url })`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In a browser you `connect()` to, `currentPage()` is the tab in front (the one most recently brought to the front, by you or by the person using the browser), and `page.goto(url)` keeps you in it.
+For a single-tab session, start with `BrowserClaw.launch({ url })`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
 
 ```typescript
 const page = await browser.currentPage(); // the tab in front
@@ -307,7 +307,7 @@ await page.refreshTargetId({ fallback: 'active' });
 await page.reacquire();
 ```
 
-> **Contract:** These resolvers apply a fixed preference order — old targetId → old URL → the non-blank accessible tab most recently in front → any accessible tab — and that order is the contract. "In front" comes from Chrome's own tab list; an endpoint that serves none (some WebSocket-only gateways) falls back to the first non-blank tab. Use them for recovery after a target has been lost. When you need deterministic tab selection, capture the `targetId` up front via `browser.open()` / `browser.waitForTab()` / `browser.tabs()` and keep using that handle.
+> Recovery prefers the previous target ID, then the previous URL. Among the remaining candidates, content tabs take precedence over blank tabs. Chrome's document focus, visibility and last visible time break ties. If Chrome cannot distinguish the candidates, BrowserClaw uses their existing order. For a specific tab, keep the handle from `browser.open()` or `browser.waitForTab()`, or select its ID from `browser.tabs()`.
 
 BrowserClaw exports structured errors so workflow code can tell apart the common failure modes:
 

@@ -1104,12 +1104,17 @@ export function createTabFence(
         clearTimeout(timer);
       }
     },
-    claim: () => Promise.all([...states.keys()].map((target) => answeredUnlessHeld(target, enableNetwork(target)))),
+    claim: () =>
+      Promise.all([
+        answeredUnlessHeld(rootTarget, rootTarget.send('Emulation.setFocusEmulationEnabled', { enabled: true })),
+        ...[...states.keys()].map((target) => answeredUnlessHeld(target, enableNetwork(target))),
+      ]),
     release: (): Promise<unknown> => {
       networkEnabled = new Map();
-      released = Promise.allSettled(
-        [...states.keys()].map((target) => answeredUnlessHeld(target, target.send('Network.disable'))),
-      ).then(() => {
+      released = Promise.allSettled([
+        answeredUnlessHeld(rootTarget, rootTarget.send('Emulation.setFocusEmulationEnabled', { enabled: false })),
+        ...[...states.keys()].map((target) => answeredUnlessHeld(target, target.send('Network.disable'))),
+      ]).then(() => {
         for (const state of states.values()) {
           state.documents.clear();
           state.finishedDocuments.clear();
