@@ -45,7 +45,7 @@ try {
 ```
 
 - Don't guess method names or options. Versions with the `skill` command throw `UnknownOptionError` on an unknown option, showing the expected call.
-- `launch({ url })` opens the first tab; `browser.currentPage()` returns it. `browser.open(url)` adds a tab.
+- `launch({ url })` opens the first tab; `browser.currentPage()` returns it. After `connect()`, `currentPage()` prefers the focused content tab. Use `page.goto(url)` to navigate it. `browser.open(url)` adds a tab.
 - Refs are stable while the element exists. They expire when it is removed or renamed, or the page navigates; actions then fail at once with `StaleRefError`: re-snapshot.
 - Call `browser.stop()` in `finally`.
 - Navigation to private and loopback addresses is blocked by default. When the user asks for local access, allow only that host: `launch({ ssrfPolicy: { allowedHostnames: ['localhost'] } })` (list the exact host you navigate to, for example `127.0.0.1`). Use `dangerouslyAllowPrivateNetwork: true` only when the user asks for the whole private network.

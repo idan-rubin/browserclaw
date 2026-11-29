@@ -60,3 +60,7 @@ jobs:
       - name: Require the Chromium revision playwright-core expects
         run: node -e "const p = require('playwright-core').chromium.executablePath(); if (!require('fs').existsSync(p)) { console.error('Chromium is missing at ' + p); process.exit(1); }"
       - run: npm test
+      - name: Check focus across Chrome windows on a display
+        run: xvfb-run -a npm test -- src/current-page.integration.test.ts -t "between windows"
+        env:
+          BROWSERCLAW_TEST_HEADED: '1'

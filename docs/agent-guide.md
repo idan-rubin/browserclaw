@@ -263,6 +263,8 @@ await browser.focus(page.id); // switch back
 await browser.close(page2.id); // close a single tab
 ```
 
+`browser.currentPage()` prefers the focused content tab. When several windows qualify or Chrome cannot report the selection, it uses the endpoint's recent tab order if available. Blank and browser-internal tabs yield to content tabs.
+
 A tab a click opened is in that click's receipt (`popups`, see [What an action reports](#what-an-action-reports)). For one a page timer opens later, `await browser.waitForTab({ urlContains: 'checkout' })` returns its page.
 
 ### Extract data from a listing
@@ -284,7 +286,15 @@ Stage local files inside `DEFAULT_UPLOAD_DIR` from `browserclaw` before uploadin
 
 `npx browserclaw help BrowserClaw.launch` lists every option. The window is visible by default; pass `headless: true` to hide it. Without `isolated: true` or `userDataDir`, every launch reuses one persistent `browserclaw` profile.
 
-To attach to an already-running Chrome: `await BrowserClaw.connect('http://localhost:9222')`. Always call `stop()` when finished: it closes a Chrome you launched, even if connected handles remain, and leaves one you only connected to running.
+To attach to an already-running Chrome and work in the tab that is in front:
+
+```typescript
+const browser = await BrowserClaw.connect('http://localhost:9222');
+const page = await browser.currentPage(); // prefers the focused content tab
+await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
+```
+
+Always call `stop()` when finished: it closes a Chrome you launched, even if connected handles remain, and leaves one you only connected to running.
 Navigation to private or loopback addresses is blocked by default. When the user asks for local access, allow only that host: `launch({ ssrfPolicy: { allowedHostnames: ['localhost'] } })` (list the exact host you navigate to, for example `127.0.0.1`). Use `dangerouslyAllowPrivateNetwork: true` only when the user asks for the whole private network. `hostnameAllowlist` is a filter and grants no private-network access.
 
 ## Recovery

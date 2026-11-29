@@ -664,8 +664,10 @@ describe('pickActiveTargetId', () => {
     ]);
     const tidOf = (page: Page) => Promise.resolve(tids.get(page) ?? null);
 
-    const result = await pickActiveTargetId({ accessible, preferTargetId: 't-b', preferUrl: '', tidOf });
+    const orderPages = vi.fn((pages: Page[]) => Promise.resolve(pages));
+    const result = await pickActiveTargetId({ accessible, preferTargetId: 't-b', preferUrl: '', tidOf, orderPages });
     expect(result).toBe('t-b');
+    expect(orderPages).not.toHaveBeenCalled();
   });
 
   it('returns the page matching preferUrl when no targetId matches', async () => {

@@ -350,6 +350,7 @@ export { getHeadersWithAuth, stripUrlCredentials } from './security.js';
 // ── Persistent Connection Cache ──
 
 interface CachedConnection {
+  endpointPolicy?: SsrfPolicy;
   browser: Browser;
   cdpUrl: string;
   onDisconnected?: () => void;
@@ -962,6 +963,7 @@ export async function connectBrowser(
         if (!sessionByCdpUrl.has(normalized)) sessionByCdpUrl.set(normalized, { token: dialToken });
         transferBrowserLeases(normalized, browser);
         browser.on('disconnected', onDisconnected);
+        connected.endpointPolicy = effectivePolicy;
         try {
           if (await isHeadlessChromium(browser)) markHeadlessBrowser(browser);
           await observeBrowser(browser, effectiveObserveOptions);
@@ -1494,41 +1496,117 @@ export function isBrowserInternalTargetUrl(url: string): boolean {
   return BROWSER_INTERNAL_TARGET_URL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
-/**
- * Best-effort heuristic resolver for a usable page targetId.
- *
- * This does NOT query Chrome's actual focused/visible tab — CDP does not
- * expose a simple "which tab is foregrounded" signal, so the resolver
- * picks the most plausible candidate by this preference order:
- *
- *  1. The page matching `preferTargetId` when still accessible.
- *  2. A page whose URL matches `preferUrl` exactly (helpful after reloads).
- *  3. The first non-blank accessible page (skips `about:blank` placeholders).
- *  4. The first accessible page (even if blank).
- *
- * In multi-tab sessions without any prefer-hints, the first non-blank tab
- * "wins" regardless of which tab the user is actually looking at. Callers
- * that need true active-tab semantics should track `targetId` explicitly
- * via `browser.open()` / `browser.waitForTab()` instead.
- *
- * Returns null when no accessible pages remain.
- */
+/** Resolve an accessible tab, honoring recovery hints before checking focus. */
 export async function resolveActiveTargetId(
   cdpUrl: string,
   opts?: { preferTargetId?: string; preferUrl?: string; ssrfPolicy?: SsrfPolicy },
 ): Promise<string | null> {
-  const { browser } = await connectBrowser(cdpUrl, undefined, opts?.ssrfPolicy);
+  const connection = await connectBrowser(cdpUrl, undefined, opts?.ssrfPolicy);
+  const { browser } = connection;
   const pages = getAllPages(browser);
   if (!pages.length) return null;
   const { accessible } = await partitionAccessiblePages({ browser, cdpUrl, pages, ssrfPolicy: opts?.ssrfPolicy });
   if (!accessible.length) return null;
 
+  const tidOf = async (page: Page): Promise<string | null> => {
+    const id = await pageTargetId(page).catch(() => null);
+    if (
+      page.isClosed() ||
+      isBlockedPageRef(cdpUrl, page, opts?.ssrfPolicy) ||
+      (id !== null && isBlockedTarget(cdpUrl, id, opts?.ssrfPolicy))
+    )
+      return null;
+    return id;
+  };
   return pickActiveTargetId({
     accessible,
     preferTargetId: opts?.preferTargetId?.trim() ?? '',
     preferUrl: opts?.preferUrl?.trim() ?? '',
-    tidOf: (page) => pageTargetId(page).catch(() => null),
+    tidOf,
+    orderPages: (candidates) => orderByTabSelection(candidates, connection),
   });
+}
+
+async function selectedPageTargetIds(browser: Browser): Promise<Set<string>> {
+  const ids = new Set<string>();
+  let session: CDPSession | undefined;
+  let finished = false;
+  const query = async (): Promise<void> => {
+    const client = await browser.newBrowserCDPSession();
+    if (finished) {
+      await client.detach();
+      return;
+    }
+    session = client;
+    const { targetInfos } = await client.send('Target.getTargets', { filter: [{ type: 'tab' }] });
+    client.on('Target.attachedToTarget', ({ targetInfo }) => {
+      if (targetInfo.type === 'page' && (targetInfo.subtype === undefined || targetInfo.subtype === ''))
+        ids.add(targetInfo.targetId);
+    });
+    for (const tab of targetInfos) {
+      if ((tab.embedderData?.tabActive as unknown) === true) {
+        await client.send('Target.autoAttachRelated', {
+          targetId: tab.targetId,
+          waitForDebuggerOnStart: false,
+          filter: [{ type: 'page' }],
+        });
+      }
+    }
+  };
+  try {
+    await withOperationTimeout(query(), 2000, 'Chrome tab selection');
+    return ids;
+  } catch {
+    return new Set();
+  } finally {
+    finished = true;
+    void session?.detach().catch(() => undefined);
+  }
+}
+
+async function recentlyShownPageIds(connection: CachedConnection): Promise<string[]> {
+  const { cdpUrl, authToken } = connection;
+  if (cachedByCdpUrl.get(cdpUrl) !== connection) return [];
+  const base = new URL(cdpUrl);
+  if (isWebSocketUrl(cdpUrl)) {
+    const browserSocket = /\/devtools\/browser\/[^/]+$/;
+    if (!browserSocket.test(base.pathname)) return [];
+    base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:';
+    base.pathname = base.pathname.replace(browserSocket, '');
+  }
+  const url = appendCdpPath(base.href, '/json/list');
+  const headers = getHeadersWithAuth(url);
+  if (!headers.Authorization && authToken !== undefined) headers.Authorization = `Bearer ${authToken}`;
+  const targets: unknown = await fetchCdpJson(url, {
+    timeoutMs: 2000,
+    ssrfPolicy: scopeCdpPolicyToConfiguredEndpoint(cdpUrl, connection.endpointPolicy),
+    configuredUrl: cdpUrl,
+    headers,
+  }).catch(() => undefined);
+  if (!Array.isArray(targets)) return [];
+  return targets.flatMap((entry: unknown) => {
+    const id = (entry as { id?: unknown } | null)?.id;
+    return typeof id === 'string' ? [id] : [];
+  });
+}
+
+async function orderByTabSelection(pages: Page[], connection: CachedConnection): Promise<Page[]> {
+  const [selected, candidates] = await Promise.all([
+    selectedPageTargetIds(connection.browser),
+    Promise.all(pages.map(async (page) => ({ page, id: await pageTargetId(page).catch(() => null) }))),
+  ]);
+  const active = candidates.filter(({ id }) => id !== null && selected.has(id));
+  if (active.length === 1) return [active[0].page, ...pages.filter((page) => page !== active[0].page)];
+  // Chrome selects one tab per window. Its target list breaks ties by last activity.
+  const recent = await recentlyShownPageIds(connection);
+  const rank = new Map(recent.map((id, index) => [id, index]));
+  return candidates
+    .sort(
+      (a, b) =>
+        Number(selected.has(b.id ?? '')) - Number(selected.has(a.id ?? '')) ||
+        (rank.get(a.id ?? '') ?? recent.length) - (rank.get(b.id ?? '') ?? recent.length),
+    )
+    .map(({ page }) => page);
 }
 
 /**
@@ -1542,6 +1620,7 @@ export async function pickActiveTargetId(opts: {
   preferTargetId: string;
   preferUrl: string;
   tidOf: (page: Page) => Promise<string | null>;
+  orderPages?: (pages: Page[]) => Promise<Page[]>;
 }): Promise<string | null> {
   const { accessible, preferTargetId, preferUrl, tidOf } = opts;
 
@@ -1552,28 +1631,22 @@ export async function pickActiveTargetId(opts: {
     }
   }
 
-  if (preferUrl !== '') {
-    for (const page of accessible) {
-      if (page.url() === preferUrl) {
-        const tid = await tidOf(page);
-        if (tid !== null && tid !== '') return tid;
-      }
-    }
-  }
-
-  for (const page of accessible) {
-    const url = page.url();
-    if (!isBlankUrl(url) && !isBrowserInternalTargetUrl(url)) {
+  const pickFrom = async (pages: Page[]) => {
+    const ordered = pages.length > 1 && opts.orderPages ? await opts.orderPages(pages) : pages;
+    for (const page of ordered) {
       const tid = await tidOf(page);
       if (tid !== null && tid !== '') return tid;
     }
+    return null;
+  };
+  if (preferUrl !== '') {
+    const match = await pickFrom(accessible.filter((page) => page.url() === preferUrl));
+    if (match !== null) return match;
   }
 
-  for (const page of accessible) {
-    if (isBrowserInternalTargetUrl(page.url())) continue;
-    const tid = await tidOf(page);
-    if (tid !== null && tid !== '') return tid;
-  }
-
-  return null;
+  const usable = accessible.filter((page) => !isBrowserInternalTargetUrl(page.url()));
+  return (
+    (await pickFrom(usable.filter((page) => !isBlankUrl(page.url())))) ??
+    (await pickFrom(usable.filter((page) => isBlankUrl(page.url()))))
+  );
 }

@@ -417,6 +417,7 @@ export function createTabFence(
   const states = new Map<FenceTarget, TargetState>();
   const invocations = new Set<FenceInvocation>();
   let released: Promise<unknown> = Promise.resolve();
+  let actionFocus: Promise<unknown> | undefined;
   let change = createDeferred<undefined>();
   const standing = birth ? createOpenedTabStanding(birth.opener) : createStandingNavigationPolicy();
   const notify = (): void => {
@@ -1105,9 +1106,19 @@ export function createTabFence(
         clearTimeout(timer);
       }
     },
-    claim: () => Promise.all([...states.keys()].map((target) => answeredUnlessHeld(target, enableNetwork(target)))),
+    claim: () => {
+      actionFocus ??= answeredUnlessHeld(
+        rootTarget,
+        rootTarget.send('Emulation.setFocusEmulationEnabled', { enabled: true }),
+      );
+      return Promise.all([
+        actionFocus,
+        ...[...states.keys()].map((target) => answeredUnlessHeld(target, enableNetwork(target))),
+      ]);
+    },
     release: (): Promise<unknown> => {
       networkEnabled = new Map();
+      actionFocus = undefined;
       released = Promise.allSettled(
         [...states.keys()].map((target) => answeredUnlessHeld(target, target.send('Network.disable'))),
       ).then(() => {
