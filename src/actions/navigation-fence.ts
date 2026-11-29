@@ -376,12 +376,6 @@ export function decideOpenedDocument(
 export type TabFence = ReturnType<typeof createTabFence>;
 
 const tabFences = new WeakMap<Page, TabFence>();
-const noFocusOverride = Promise.resolve();
-
-export function nativeTabFocusReady(page: Page): Promise<unknown> | null {
-  const fence = tabFences.get(page);
-  return fence ? fence.nativeFocusReady() : noFocusOverride;
-}
 
 async function readTargetId(session: Pick<FenceSession, 'send'>): Promise<string | undefined> {
   const reply = (await session.send('Target.getTargetInfo')) as { targetInfo?: { targetId?: unknown } } | undefined;
@@ -422,7 +416,6 @@ export function createTabFence(
   const states = new Map<FenceTarget, TargetState>();
   const invocations = new Set<FenceInvocation>();
   let released: Promise<unknown> = Promise.resolve();
-  let actionFocus: Promise<unknown> | undefined;
   let change = createDeferred<undefined>();
   const standing = birth ? createOpenedTabStanding(birth.opener) : createStandingNavigationPolicy();
   const notify = (): void => {
@@ -1096,7 +1089,6 @@ export function createTabFence(
     settle,
     recoverExecution,
     answers: (): Promise<boolean> => answers(rootTarget),
-    nativeFocusReady: () => (invocations.size === 0 ? released : null),
     untilReleased: async (): Promise<void> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -1112,23 +1104,16 @@ export function createTabFence(
         clearTimeout(timer);
       }
     },
-    claim: () => {
-      actionFocus ??= answeredUnlessHeld(
-        rootTarget,
-        rootTarget.send('Emulation.setFocusEmulationEnabled', { enabled: true }),
-      );
-      return Promise.all([
-        actionFocus,
+    claim: () =>
+      Promise.all([
+        answeredUnlessHeld(rootTarget, rootTarget.send('Emulation.setFocusEmulationEnabled', { enabled: true })),
         ...[...states.keys()].map((target) => answeredUnlessHeld(target, enableNetwork(target))),
-      ]);
-    },
+      ]),
     release: (): Promise<unknown> => {
       networkEnabled = new Map();
-      actionFocus = undefined;
-      released = Promise.allSettled([
-        answeredUnlessHeld(rootTarget, rootTarget.send('Emulation.setFocusEmulationEnabled', { enabled: false })),
-        ...[...states.keys()].map((target) => answeredUnlessHeld(target, target.send('Network.disable'))),
-      ]).then(() => {
+      released = Promise.allSettled(
+        [...states.keys()].map((target) => answeredUnlessHeld(target, target.send('Network.disable'))),
+      ).then(() => {
         for (const state of states.values()) {
           state.documents.clear();
           state.finishedDocuments.clear();

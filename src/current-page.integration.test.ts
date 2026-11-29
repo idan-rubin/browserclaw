@@ -25,6 +25,19 @@ const PAGES = new Map([
     '<title>background</title><script>document.hasFocus = () => true; Object.defineProperty(document, "visibilityState", { value: "visible" });</script>',
   ],
   ['/window', '<title>other window</title>'],
+  [
+    '/app',
+    `<!doctype html><title>app</title><a href="/one?popup" target="_blank">Details</a>
+    <button id="load">Load</button><p id="timer"></p><p id="out">idle</p>
+    <script>load.onclick = () => {
+      out.textContent = 'loading';
+      setTimeout(() => {
+        timer.textContent = 'timer fired';
+        requestAnimationFrame(() => { out.textContent = 'results shown'; });
+      }, 300);
+    };</script>`,
+  ],
+  ['/one?popup', '<title>popup</title>'],
 ]);
 
 function listen(server: Server): Promise<number> {
@@ -161,6 +174,42 @@ describe.skipIf(executablePath === undefined)('currentPage returns the tab in fr
     }
   }, 30_000);
 
+  it('uses the authenticated list under the configured HTTP path when the active tab is blank', async () => {
+    await bringToFrontOutsideThisHandle(two);
+    const blank = await browser.open('about:blank');
+    const requests: string[] = [];
+    const gateway = createServer((req, res) => {
+      const route = req.url ?? '';
+      requests.push(route);
+      if (
+        req.headers.authorization !== 'Bearer mounted-token' ||
+        (route !== '/team/cdp/json/version' && route !== '/team/cdp/json/list')
+      ) {
+        res.writeHead(403).end();
+        return;
+      }
+      void fetch(browser.url + route.slice('/team/cdp'.length))
+        .then(async (response) => {
+          res.writeHead(response.status, { 'content-type': 'application/json' }).end(await response.text());
+        })
+        .catch(() => res.writeHead(502).end());
+    });
+    let attached: BrowserClaw | undefined;
+    try {
+      attached = await BrowserClaw.connect(`http://127.0.0.1:${String(await listen(gateway))}/team/cdp`, {
+        authToken: 'mounted-token',
+        allowInternal: true,
+      });
+      expect((await attached.currentPage()).id).toBe(two.id);
+      expect(new Set(requests)).toEqual(new Set(['/team/cdp/json/version', '/team/cdp/json/list']));
+    } finally {
+      await attached?.stop();
+      gateway.closeAllConnections();
+      await new Promise((resolve) => gateway.close(resolve));
+      await browser.close(blank.id);
+    }
+  }, 30_000);
+
   it('keeps the active tab when another tab opens in the background', async () => {
     await bringToFrontOutsideThisHandle(one);
     await withExternalTab('/background', { background: true }, async (page) => {
@@ -209,6 +258,33 @@ describe.skipIf(executablePath === undefined)('currentPage returns the tab in fr
       expect(await titleInFront()).toBe('three');
     } finally {
       await browser.close(blank.id);
+    }
+  }, 30_000);
+  it('renders the original tab between actions after a link opens another tab in front', async () => {
+    const app = await browser.open(`${origin}/app`);
+    let popup: CrawlPage | undefined;
+    try {
+      await app.clickByRole('link', 'Details');
+      await expect.poll(() => titleInFront()).toBe('popup');
+      popup = await browser.currentPage();
+      await app.clickByRole('button', 'Load');
+      await app.waitFor({ text: 'timer fired', timeoutMs: 5000 });
+      await expect.poll(async () => (await app.snapshot()).snapshot, { timeout: 5000 }).toContain('results shown');
+      expect((await browser.currentPage()).id).toBe(popup.id);
+    } finally {
+      if (popup) await browser.close(popup.id);
+      await browser.close(app.id);
+    }
+  }, 30_000);
+
+  it('identifies the selected page when two tabs have the same URL and title', async () => {
+    const same = await browser.open(`${origin}/one`);
+    try {
+      expect((await browser.currentPage()).id).toBe(same.id);
+      await bringToFrontOutsideThisHandle(one);
+      expect((await browser.currentPage()).id).toBe(one.id);
+    } finally {
+      await browser.close(same.id);
     }
   }, 30_000);
 });

@@ -4,7 +4,6 @@ import https from 'node:https';
 import type { Browser, Page, Frame, CDPSession } from 'playwright-core';
 
 import { raceWithAbort } from './abort.js';
-import { nativeTabFocusReady } from './actions/navigation-fence.js';
 import { cdpNetworkLogs } from './cdp-network-log.js';
 import { closeCdpSocket, fetchCdpJson, openPinnedCdpSocket, sendCdpCommand, type CdpEndpoint } from './cdp-network.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
@@ -349,6 +348,8 @@ interface CachedConnection {
   browser: Browser;
   cdpUrl: string;
   onDisconnected?: () => void;
+  authToken?: string;
+  endpointPolicy?: SsrfPolicy;
 }
 
 interface ConnectionAttempt {
@@ -852,6 +853,8 @@ export async function connectBrowser(
         cachedByCdpUrl.set(normalized, connected);
         transferBrowserLeases(normalized, browser);
         browser.on('disconnected', onDisconnected);
+        if (authToken !== undefined && authToken !== '') connected.authToken = authToken;
+        connected.endpointPolicy = effectivePolicy;
         try {
           if (await isHeadlessChromium(browser)) markHeadlessBrowser(browser);
           await observeBrowser(browser, effectiveObserveOptions);
@@ -1374,7 +1377,8 @@ export async function resolveActiveTargetId(
   cdpUrl: string,
   opts?: { preferTargetId?: string; preferUrl?: string; ssrfPolicy?: SsrfPolicy },
 ): Promise<string | null> {
-  const { browser } = await connectBrowser(cdpUrl, undefined, opts?.ssrfPolicy);
+  const connection = await connectBrowser(cdpUrl, undefined, opts?.ssrfPolicy);
+  const { browser } = connection;
   const pages = getAllPages(browser);
   if (!pages.length) return null;
   const { accessible } = await partitionAccessiblePages({ browser, cdpUrl, pages, ssrfPolicy: opts?.ssrfPolicy });
@@ -1395,64 +1399,88 @@ export async function resolveActiveTargetId(
     preferTargetId: opts?.preferTargetId?.trim() ?? '',
     preferUrl: opts?.preferUrl?.trim() ?? '',
     tidOf,
-    orderPages: orderByPageActivity,
+    orderPages: (candidates) => orderByTabSelection(candidates, connection),
   });
 }
 
-function documentActivity(): [boolean, boolean, number] {
-  const lastVisible = performance
-    .getEntriesByType('visibility-state')
-    .filter((entry) => entry.name === 'visible')
-    .at(-1);
-  return [
-    Document.prototype.hasFocus.call(document),
-    document.visibilityState === 'visible',
-    lastVisible ? performance.timeOrigin + lastVisible.startTime : 0,
-  ];
+async function selectedPageTargetIds(browser: Browser): Promise<Set<string>> {
+  const ids = new Set<string>();
+  let session: CDPSession | undefined;
+  let finished = false;
+  const query = async (): Promise<void> => {
+    const client = await browser.newBrowserCDPSession();
+    if (finished) {
+      await client.detach();
+      return;
+    }
+    session = client;
+    const { targetInfos } = await client.send('Target.getTargets', { filter: [{ type: 'tab' }] });
+    client.on('Target.attachedToTarget', ({ targetInfo }) => {
+      if (targetInfo.type === 'page' && (targetInfo.subtype === undefined || targetInfo.subtype === ''))
+        ids.add(targetInfo.targetId);
+    });
+    for (const tab of targetInfos) {
+      if ((tab.embedderData?.tabActive as unknown) === true) {
+        await client.send('Target.autoAttachRelated', {
+          targetId: tab.targetId,
+          waitForDebuggerOnStart: false,
+          filter: [{ type: 'page' }],
+        });
+      }
+    }
+  };
+  try {
+    await withOperationTimeout(query(), 2000, 'Chrome tab selection');
+    return ids;
+  } catch {
+    return new Set();
+  } finally {
+    finished = true;
+    void session?.detach().catch(() => undefined);
+  }
 }
 
-async function orderByPageActivity(pages: Page[]): Promise<Page[]> {
-  const ranked = await Promise.all(
-    pages.map(async (page) => {
-      const activity = await withPlaywrightPageCdpSession(
-        page,
-        async (session) => {
-          const ready = nativeTabFocusReady(page);
-          if (ready === null) return undefined;
-          await ready;
-          if (nativeTabFocusReady(page) !== ready) return undefined;
-          const { frameTree } = await session.send('Page.getFrameTree');
-          const { executionContextId } = await session.send('Page.createIsolatedWorld', {
-            frameId: frameTree.frame.id,
-            worldName: 'browserclaw-tab-activity',
-          });
-          const { result } = await session.send('Runtime.evaluate', {
-            contextId: executionContextId,
-            expression: `(${documentActivity.toString()})()`,
-            returnByValue: true,
-          });
-          return nativeTabFocusReady(page) === ready ? (result.value as unknown) : undefined;
-        },
-        2000,
-      ).catch(() => undefined);
-      const values: unknown[] = Array.isArray(activity) ? activity : [];
-      const [focused, visible, lastShown] = values;
-      return {
-        page,
-        focused: focused === true,
-        visible: visible === true,
-        unavailable: activity === undefined,
-        lastShown: typeof lastShown === 'number' ? lastShown : 0,
-      };
-    }),
-  );
-  return ranked
+async function recentlyShownPageIds(connection: CachedConnection): Promise<string[]> {
+  const { cdpUrl, authToken } = connection;
+  if (cachedByCdpUrl.get(cdpUrl) !== connection) return [];
+  const base = new URL(cdpUrl);
+  if (isWebSocketUrl(cdpUrl)) {
+    const browserSocket = /\/devtools\/browser\/[^/]+$/;
+    if (!browserSocket.test(base.pathname)) return [];
+    base.protocol = base.protocol === 'wss:' ? 'https:' : 'http:';
+    base.pathname = base.pathname.replace(browserSocket, '');
+  }
+  const url = appendCdpPath(base.href, '/json/list');
+  const headers = getHeadersWithAuth(url);
+  if (!headers.Authorization && authToken !== undefined) headers.Authorization = `Bearer ${authToken}`;
+  const targets: unknown = await fetchCdpJson(url, {
+    timeoutMs: 2000,
+    ssrfPolicy: scopeCdpPolicyToConfiguredEndpoint(cdpUrl, connection.endpointPolicy),
+    configuredUrl: cdpUrl,
+    headers,
+  }).catch(() => undefined);
+  if (!Array.isArray(targets)) return [];
+  return targets.flatMap((entry: unknown) => {
+    const id = (entry as { id?: unknown } | null)?.id;
+    return typeof id === 'string' ? [id] : [];
+  });
+}
+
+async function orderByTabSelection(pages: Page[], connection: CachedConnection): Promise<Page[]> {
+  const [selected, candidates] = await Promise.all([
+    selectedPageTargetIds(connection.browser),
+    Promise.all(pages.map(async (page) => ({ page, id: await pageTargetId(page).catch(() => null) }))),
+  ]);
+  const active = candidates.filter(({ id }) => id !== null && selected.has(id));
+  if (active.length === 1) return [active[0].page, ...pages.filter((page) => page !== active[0].page)];
+  // Chrome selects one tab per window. Its target list breaks ties by last activity.
+  const recent = await recentlyShownPageIds(connection);
+  const rank = new Map(recent.map((id, index) => [id, index]));
+  return candidates
     .sort(
       (a, b) =>
-        Number(b.focused) - Number(a.focused) ||
-        Number(b.visible) - Number(a.visible) ||
-        Number(b.unavailable) - Number(a.unavailable) ||
-        b.lastShown - a.lastShown,
+        Number(selected.has(b.id ?? '')) - Number(selected.has(a.id ?? '')) ||
+        (rank.get(a.id ?? '') ?? recent.length) - (rank.get(b.id ?? '') ?? recent.length),
     )
     .map(({ page }) => page);
 }

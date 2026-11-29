@@ -263,7 +263,7 @@ await browser.focus(page.id); // switch back
 await browser.close(page2.id); // close a single tab
 ```
 
-`browser.currentPage()` prefers the focused content tab. If focus is unavailable, it uses visibility and last visible time. Blank and browser-internal tabs yield to content tabs.
+`browser.currentPage()` prefers the focused content tab. When several windows qualify or Chrome cannot report the selection, it uses the endpoint's recent tab order if available. Blank and browser-internal tabs yield to content tabs.
 
 A tab a click opened is in that click's receipt (`popups`, see [What an action reports](#what-an-action-reports)). For one a page timer opens later, `await browser.waitForTab({ urlContains: 'checkout' })` returns its page.
 

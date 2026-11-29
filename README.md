@@ -307,7 +307,7 @@ await page.refreshTargetId({ fallback: 'active' });
 await page.reacquire();
 ```
 
-> Recovery prefers the previous target ID, then the previous URL. Among the remaining candidates, content tabs take precedence over blank tabs. Chrome's document focus, visibility and last visible time break ties. If Chrome cannot distinguish the candidates, BrowserClaw uses their existing order. For a specific tab, keep the handle from `browser.open()` or `browser.waitForTab()`, or select its ID from `browser.tabs()`.
+> Recovery prefers the previous target ID, then the previous URL. Among the remaining candidates, content tabs take precedence over blank tabs. Chrome 150 and later report the selected tab in each window over CDP. When several windows qualify or the browser omits tab-selection metadata, BrowserClaw uses the endpoint’s recent tab order from `/json/list` if available, then the existing page order. For a specific tab, keep the handle from `browser.open()` or `browser.waitForTab()`, or select its ID from `browser.tabs()`.
 
 BrowserClaw exports structured errors so workflow code can tell apart the common failure modes:
 

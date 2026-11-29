@@ -2329,8 +2329,8 @@ export class BrowserClaw {
   /**
    * Get a handle to the focused content tab, when Chrome can identify it.
    *
-   * Content tabs take priority over blank and new-tab pages. When focus is
-   * unavailable, visibility and last visible time determine the choice.
+   * Content tabs take priority over blank and new-tab pages. Chrome reports the selected tab in each window.
+   * When several windows qualify or tab metadata is unavailable, BrowserClaw uses the endpoint's recent tab order.
    * Indistinguishable tabs keep their existing order. Call `page.goto(url)`
    * to navigate the selected tab, or `browser.open(url)` to add a tab.
    *
