@@ -38,7 +38,7 @@
     "test": "vitest run",
     "sync:agent-skills": "jiti scripts/sync-agent-skills.ts",
     "version": "jiti scripts/sync-agent-skills.ts --stage",
-    "prepare": "jiti scripts/install-git-hooks.ts"
+    "prepare": "node --input-type=module < scripts/install-git-hooks.ts"
   },
   "keywords": [
     "browser",
