@@ -17,23 +17,26 @@ function pendingFor(browser: Browser): Set<Reject> {
   return pending;
 }
 
-// Playwright never settles a CDPSession command that is in flight when the connection drops.
+// Playwright never settles a CDPSession call that is in flight when the connection drops.
+function rejectOnDisconnect<T>(browser: Browser, operation: Promise<T>): Promise<T> {
+  const pending = pendingFor(browser);
+  return new Promise<T>((resolve, reject) => {
+    pending.add(reject);
+    void operation.then(resolve, reject).finally(() => pending.delete(reject));
+  });
+}
+
 export function failPendingOnDisconnect(session: CDPSession, browser: Browser | null): CDPSession {
   if (browser === null) return session;
-  const pending = pendingFor(browser);
   const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
   session.send = ((method: string, params?: object) =>
-    new Promise<unknown>((resolve, reject) => {
-      pending.add(reject);
-      void send(method, params)
-        .then(resolve, reject)
-        .finally(() => pending.delete(reject));
-    })) as CDPSession['send'];
+    rejectOnDisconnect(browser, send(method, params))) as CDPSession['send'];
   return session;
 }
 
 export async function newPageCdpSession(page: Page, target: Page | Frame = page): Promise<CDPSession> {
   const context = page.context();
   const browser = typeof (context as Partial<BrowserContext>).browser === 'function' ? context.browser() : null;
-  return failPendingOnDisconnect(await context.newCDPSession(target), browser);
+  if (browser === null) return await context.newCDPSession(target);
+  return failPendingOnDisconnect(await rejectOnDisconnect(browser, context.newCDPSession(target)), browser);
 }

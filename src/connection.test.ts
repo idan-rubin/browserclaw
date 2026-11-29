@@ -8,7 +8,6 @@ import * as cdpNetwork from './cdp-network.js';
 import {
   BrowserTabNotFoundError,
   BlockedBrowserTargetError,
-  acquireBrowserConnectionLease,
   getHeadersWithAuth,
   stripUrlCredentials,
   getDirectAgentForCdp,
@@ -24,7 +23,7 @@ import {
   isBrowserInternalTargetUrl,
   tryTerminateExecutionViaCdp,
 } from './connection.js';
-import { BrowserCdpEndpointBlockedError, forgetCdpAuthToken, rememberCdpAuthToken } from './security.js';
+import { BrowserCdpEndpointBlockedError } from './security.js';
 
 describe('browser internal target filtering', () => {
   it.each([
@@ -74,60 +73,6 @@ describe('BlockedBrowserTargetError', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('getHeadersWithAuth', () => {
-  afterEach(() => {
-    forgetCdpAuthToken();
-  });
-
-  it('adds the remembered token for the same host and port, over HTTP and WebSocket', () => {
-    rememberCdpAuthToken('http://127.0.0.1:9333', 'secret');
-
-    expect(getHeadersWithAuth('http://127.0.0.1:9333/json/list')).toEqual({ Authorization: 'Bearer secret' });
-    expect(getHeadersWithAuth('ws://127.0.0.1:9333/devtools/browser/abc')).toEqual({ Authorization: 'Bearer secret' });
-  });
-
-  it('never sends the remembered token to another host or port', () => {
-    rememberCdpAuthToken('http://127.0.0.1:9333', 'secret');
-
-    expect(getHeadersWithAuth('http://127.0.0.1:9334/json/list')).toEqual({});
-    expect(getHeadersWithAuth('http://example.com:9333/json/list')).toEqual({});
-    expect(getHeadersWithAuth('http://example.com/json/list')).toEqual({});
-  });
-
-  it('keeps an explicit header or URL credentials ahead of the remembered token', () => {
-    rememberCdpAuthToken('http://127.0.0.1:9333', 'secret');
-
-    expect(getHeadersWithAuth('http://127.0.0.1:9333', { authorization: 'Bearer other' })).toEqual({
-      authorization: 'Bearer other',
-    });
-    expect(getHeadersWithAuth('http://user:pass@127.0.0.1:9333').Authorization).toMatch(/^Basic /);
-  });
-
-  it('prefers a token passed in over the remembered one, and URL credentials over both', () => {
-    rememberCdpAuthToken('http://127.0.0.1:9333', 'old');
-
-    expect(getHeadersWithAuth('http://127.0.0.1:9333/json/version', {}, 'new')).toEqual({
-      Authorization: 'Bearer new',
-    });
-    expect(getHeadersWithAuth('http://user:pass@127.0.0.1:9333', {}, 'new').Authorization).toMatch(/^Basic /);
-  });
-
-  it('forgets the token when the last handle on the endpoint is released', async () => {
-    const lease = acquireBrowserConnectionLease('http://127.0.0.1:9333');
-    lease.bind({} as Browser);
-    rememberCdpAuthToken('http://127.0.0.1:9333', 'secret');
-
-    await lease.release();
-
-    expect(getHeadersWithAuth('http://127.0.0.1:9333/json/list')).toEqual({});
-  });
-
-  it('stops sending the token once it is forgotten', () => {
-    rememberCdpAuthToken('http://127.0.0.1:9333', 'secret');
-    forgetCdpAuthToken('ws://127.0.0.1:9333');
-
-    expect(getHeadersWithAuth('http://127.0.0.1:9333/json/list')).toEqual({});
-  });
-
   it('returns empty headers for URL without credentials', () => {
     const headers = getHeadersWithAuth('http://localhost:9222');
     expect(headers).toEqual({});

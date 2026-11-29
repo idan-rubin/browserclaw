@@ -1,13 +1,50 @@
 import { EventEmitter } from 'node:events';
 
-import type { Browser, CDPSession } from 'playwright-core';
+import type { Browser, CDPSession, Page } from 'playwright-core';
 import { describe, expect, it } from 'vitest';
 
-import { failPendingOnDisconnect } from './cdp-session.js';
+import { failPendingOnDisconnect, newPageCdpSession } from './cdp-session.js';
 
 function fakeSession(send: (method: string) => Promise<unknown>): CDPSession {
   return { send } as unknown as CDPSession;
 }
+
+function fakePage(browser: EventEmitter | undefined, newCDPSession: () => Promise<CDPSession>): Page {
+  const context = browser ? { browser: () => browser, newCDPSession } : { newCDPSession };
+  return { context: () => context } as unknown as Page;
+}
+
+describe('newPageCdpSession', () => {
+  it('rejects a session that is still being created when the browser disconnects', async () => {
+    const browser = new EventEmitter();
+    const pending = newPageCdpSession(fakePage(browser, () => new Promise(() => undefined)));
+
+    browser.emit('disconnected');
+
+    await expect(pending).rejects.toThrow('Target page, context or browser has been closed');
+  });
+
+  it('returns a session whose commands fail on disconnect', async () => {
+    const browser = new EventEmitter();
+    const session = await newPageCdpSession(
+      fakePage(browser, () => Promise.resolve(fakeSession(() => new Promise(() => undefined)))),
+    );
+
+    const pending = session.send('Network.enable');
+    browser.emit('disconnected');
+
+    await expect(pending).rejects.toThrow('Target page, context or browser has been closed');
+  });
+
+  it('returns the plain session for a context that has no browser', async () => {
+    const plain = fakeSession(() => Promise.resolve('reply'));
+
+    const session = await newPageCdpSession(fakePage(undefined, () => Promise.resolve(plain)));
+
+    expect(session).toBe(plain);
+    await expect(session.send('Network.enable')).resolves.toBe('reply');
+  });
+});
 
 describe('failPendingOnDisconnect', () => {
   it('rejects a command that is in flight when the browser disconnects', async () => {

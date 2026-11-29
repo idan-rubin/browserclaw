@@ -17,6 +17,8 @@ const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.
 
 const TOKEN = 'test-token';
 const NEXT_TOKEN = 'next-token';
+const SECOND_PATH = '/second';
+const SECOND_TOKEN = 'second-token';
 const HTTP_PATHS = new Map([
   ['/json/version', '/json/version'],
   ['/json/version/', '/json/version'],
@@ -42,27 +44,37 @@ interface AuthProxy {
   close: () => Promise<void>;
 }
 
-// Stands in for a browser endpoint that requires a bearer token on every request.
+// Stands in for a browser endpoint that requires a bearer token on every request, with a second endpoint under a path.
 async function startAuthProxy(chromePort: number): Promise<AuthProxy> {
   const refused: string[] = [];
   const closers = new Set<() => void>();
   let dials = 0;
   let port = 0;
   let token = TOKEN;
+  const route = (req: IncomingMessage): { path: string; prefix: string; expected: string } => {
+    const url = req.url ?? '';
+    return url.startsWith(`${SECOND_PATH}/`)
+      ? { path: url.slice(SECOND_PATH.length), prefix: SECOND_PATH, expected: SECOND_TOKEN }
+      : { path: url, prefix: '', expected: token };
+  };
   const allowed = (req: IncomingMessage, kind: string): boolean => {
-    const ok = req.headers.authorization === `Bearer ${token}`;
+    const ok = req.headers.authorization === `Bearer ${route(req).expected}`;
     if (!ok) refused.push(kind);
     return ok;
   };
   const server = createServer((req, res) => {
-    const upstreamPath = HTTP_PATHS.get(req.url ?? '');
+    const { path: requestPath, prefix } = route(req);
+    const upstreamPath = HTTP_PATHS.get(requestPath);
     if (!allowed(req, 'http') || upstreamPath === undefined) {
       res.writeHead(upstreamPath === undefined ? 404 : 401).end();
       return;
     }
     fetch(`http://127.0.0.1:${String(chromePort)}${upstreamPath}`)
       .then(async (upstream) => {
-        const body = (await upstream.text()).replaceAll(`127.0.0.1:${String(chromePort)}`, `127.0.0.1:${String(port)}`);
+        const body = (await upstream.text()).replaceAll(
+          `127.0.0.1:${String(chromePort)}`,
+          `127.0.0.1:${String(port)}${prefix}`,
+        );
         res.writeHead(upstream.status, { 'content-type': 'application/json' }).end(body);
       })
       .catch((err: unknown) => {
@@ -72,7 +84,7 @@ async function startAuthProxy(chromePort: number): Promise<AuthProxy> {
   });
   const sockets = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
-    const socketPath = SOCKET_PATH.exec(req.url ?? '')?.[0];
+    const socketPath = SOCKET_PATH.exec(route(req).path)?.[0];
     if (!allowed(req, 'socket') || socketPath === undefined) {
       socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
       return;
@@ -194,6 +206,43 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     const page = await browser.currentPage();
 
     expect(await page.evaluate('() => 3 + 3')).toBe(6);
+    expect(proxy.refused).toEqual([]);
+  }, 60_000);
+
+  it('keeps each endpoint on one host and port on its own token', async () => {
+    const { browser, proxy } = await connect();
+    const second = await BrowserClaw.connect(`${proxy.url}${SECOND_PATH}`, { authToken: SECOND_TOKEN });
+    connected.push(second);
+    expect(await (await second.currentPage()).evaluate('() => 1 + 1')).toBe(2);
+
+    proxy.dropConnections();
+
+    await vi.waitFor(
+      async () => {
+        expect(await (await browser.currentPage()).evaluate('() => 2 + 2')).toBe(4);
+        expect(await (await second.currentPage()).evaluate('() => 3 + 3')).toBe(6);
+      },
+      { timeout: 20_000, interval: 250 },
+    );
+    expect(proxy.refused).toEqual([]);
+  }, 60_000);
+
+  it('refuses a second connect without the token while an authenticated handle is open', async () => {
+    const { proxy } = await connect();
+
+    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow('Cannot connect to Chrome');
+    expect(proxy.refused).not.toEqual([]);
+  }, 60_000);
+
+  it('retries a navigation the drop interrupted without an unauthenticated request', async () => {
+    const { browser, proxy } = await connect();
+    const page = await browser.currentPage();
+    const dialsBefore = proxy.dials();
+
+    proxy.dropConnections();
+    await page.goto('about:blank');
+
+    expect(proxy.dials()).toBeGreaterThan(dialsBefore);
     expect(proxy.refused).toEqual([]);
   }, 60_000);
 

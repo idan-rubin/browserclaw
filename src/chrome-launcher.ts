@@ -1178,7 +1178,9 @@ async function fetchChromeVersion(
   try {
     const httpBase = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
     const versionUrl = appendCdpPath(httpBase, versionPath);
-    const headers: Record<string, string> = getHeadersWithAuth(versionUrl, {}, authToken);
+    const headers: Record<string, string> = getHeadersWithAuth(versionUrl);
+    if (authToken !== undefined && authToken !== '' && !headers.Authorization)
+      headers.Authorization = `Bearer ${authToken}`;
     const data = await fetchCdpJson(stripUrlCredentials(versionUrl), {
       timeoutMs,
       headers,
@@ -1233,7 +1235,9 @@ export async function isChromeReachable(
   } catch {
     return false;
   }
-  const probeHeaders = getHeadersWithAuth(cdpUrl, {}, authToken);
+  const probeHeaders = getHeadersWithAuth(cdpUrl);
+  if (authToken !== undefined && authToken !== '' && !probeHeaders.Authorization)
+    probeHeaders.Authorization = `Bearer ${authToken}`;
   if (isDirectCdpWebSocketEndpoint(cdpUrl)) return await canOpenWebSocket(endpoint, timeoutMs, probeHeaders);
   const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
   const discoveryUrl = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;

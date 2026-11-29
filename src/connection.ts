@@ -34,9 +34,6 @@ import {
   assertCdpEndpointAllowed,
   resolveCdpEndpointPin,
   getHeadersWithAuth,
-  getCdpAuthToken,
-  rememberCdpAuthToken,
-  forgetCdpAuthToken,
   isPrivateNetworkAllowedByPolicy,
   scopeCdpPolicyToConfiguredEndpoint,
   stripUrlCredentials,
@@ -142,7 +139,8 @@ async function fetchJsonForCdp(
 ): Promise<unknown> {
   const fetchUrl = stripUrlCredentials(url);
   try {
-    return await fetchCdpJson(url, { timeoutMs, ssrfPolicy, configuredUrl });
+    const headers = configuredUrl !== undefined ? bearerHeadersFor(configuredUrl) : undefined;
+    return await fetchCdpJson(url, { timeoutMs, ssrfPolicy, configuredUrl, ...(headers ? { headers } : {}) });
   } catch (err) {
     if (process.env.DEBUG !== undefined && process.env.DEBUG !== '')
       console.warn(
@@ -376,6 +374,13 @@ const stealthByCdpUrl = new Map<string, boolean>();
 // the action function chain doesn't thread a policy through. Closes the
 // DNS-rebinding window between connect attempts.
 const lastPolicyByCdpUrl = new Map<string, SsrfPolicy>();
+const authTokenByCdpUrl = new Map<string, string>();
+
+function bearerHeadersFor(cdpUrl: string): Record<string, string> | undefined {
+  const token = authTokenByCdpUrl.get(normalizeCdpUrl(cdpUrl));
+  if (token === undefined || stripUrlCredentials(cdpUrl) !== cdpUrl) return undefined;
+  return { Authorization: `Bearer ${token}` };
+}
 interface ConnectionLeaseState {
   records: Set<{ browser?: Browser }>;
   transferable: Set<Browser>;
@@ -430,7 +435,7 @@ export function acquireBrowserConnectionLease(cdpUrl: string): {
           : state.records.size === 0);
       if (state.records.size === 0 && connectionLeasesByCdpUrl.get(normalized) === state) {
         connectionLeasesByCdpUrl.delete(normalized);
-        forgetCdpAuthToken(normalized);
+        authTokenByCdpUrl.delete(normalized);
       }
       if (!shouldRetire) return false;
       const retiring = closePlaywrightBrowserConnection({ cdpUrl: normalized });
@@ -782,8 +787,8 @@ export async function connectBrowser(
   };
 
   // Only return a cached connection once its initialization has completed.
-  rememberCdpAuthToken(normalized, authToken);
-  const effectiveToken = getCdpAuthToken(normalized);
+  if (authToken !== undefined && authToken !== '') authTokenByCdpUrl.set(normalized, authToken);
+  const effectiveToken = authTokenByCdpUrl.get(normalized);
   if (ssrfPolicy !== undefined) lastPolicyByCdpUrl.set(normalized, ssrfPolicy);
   const effectivePolicy = ssrfPolicy ?? lastPolicyByCdpUrl.get(normalized);
   const existing_cached = cachedByCdpUrl.get(normalized);
@@ -819,7 +824,9 @@ export async function connectBrowser(
         }
         const endpoint = discovered ?? { url: normalized, lookup: configuredPin?.lookup };
         const connectAt = async (target: CdpEndpoint) => {
-          const headers: Record<string, string> = getHeadersWithAuth(target.url, {}, effectiveToken);
+          const headers: Record<string, string> = getHeadersWithAuth(target.url);
+          if (effectiveToken !== undefined && !headers.Authorization)
+            headers.Authorization = `Bearer ${effectiveToken}`;
           // Credentials travel in the Authorization header; never in the dialed URL.
           const connectionUrl = stripUrlCredentials(target.url);
           // The custom transport only accepts an actual WebSocket endpoint; it
@@ -902,7 +909,7 @@ export async function disconnectBrowser(): Promise<void> {
   const urls = new Set([...cachedByCdpUrl.keys(), ...connectingByCdpUrl.keys(), ...retainedClosingByCdpUrl.keys()]);
   stealthByCdpUrl.clear();
   lastPolicyByCdpUrl.clear();
-  forgetCdpAuthToken();
+  authTokenByCdpUrl.clear();
   for (const state of connectionLeasesByCdpUrl.values()) state.transferable.clear();
   clearBlockedTargetsForCdpUrl();
   clearBlockedPageRefsForCdpUrl();
@@ -926,7 +933,7 @@ export async function closePlaywrightBrowserConnection(opts?: {
       clearBlockedPageRefsForCdpUrl(normalized);
       stealthByCdpUrl.delete(normalized);
       lastPolicyByCdpUrl.delete(normalized);
-      forgetCdpAuthToken(normalized);
+      authTokenByCdpUrl.delete(normalized);
     }
     await retireConnectionExact(normalized);
   } else {
@@ -978,7 +985,11 @@ async function tryTerminateExecutionViaCdp(
     configuredUrl: cdpUrl,
   });
   if (!isCurrent()) return;
-  const socket = await openPinnedCdpSocket({ url: wsUrl, lookup: pin?.lookup }, { timeoutMs: 2000 }).catch(() => null);
+  const headers = bearerHeadersFor(cdpUrl);
+  const socket = await openPinnedCdpSocket(
+    { url: wsUrl, lookup: pin?.lookup },
+    { timeoutMs: 2000, ...(headers ? { headers } : {}) },
+  ).catch(() => null);
   if (socket === null) return;
   let sessionId: string | undefined;
   try {

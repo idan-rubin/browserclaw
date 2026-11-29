@@ -62,52 +62,16 @@ export class BrowserCdpEndpointBlockedError extends Error {
   }
 }
 
-const cdpAuthTokens = new Map<string, string>();
-
-function cdpAuthKey(endpoint: string): string | undefined {
-  if (!URL.canParse(endpoint)) return undefined;
-  const url = new URL(endpoint);
-  const defaultPort = url.protocol === 'https:' || url.protocol === 'wss:' ? '443' : '80';
-  return `${url.hostname.toLowerCase()}:${url.port === '' ? defaultPort : url.port}`;
-}
-
-/** Keep a CDP endpoint's bearer token so later requests to the same host and port stay authenticated. */
-export function rememberCdpAuthToken(endpoint: string, token: string | undefined): void {
-  const key = cdpAuthKey(endpoint);
-  if (key !== undefined && token !== undefined && token !== '') cdpAuthTokens.set(key, token);
-}
-
-export function getCdpAuthToken(endpoint: string): string | undefined {
-  const key = cdpAuthKey(endpoint);
-  return key === undefined ? undefined : cdpAuthTokens.get(key);
-}
-
-export function forgetCdpAuthToken(endpoint?: string): void {
-  if (endpoint === undefined) {
-    cdpAuthTokens.clear();
-    return;
-  }
-  const key = cdpAuthKey(endpoint);
-  if (key !== undefined) cdpAuthTokens.delete(key);
-}
-
 /**
- * Build request headers with Basic auth derived from URL userinfo, else the bearer
- * token passed in, else the one remembered for the endpoint, unless an Authorization
- * header is already present. Percent-encoded credentials are decoded before
- * base64-encoding (RFC 7617).
+ * Build request headers with Basic auth derived from URL userinfo, unless an
+ * Authorization header is already present. Percent-encoded credentials are
+ * decoded before base64-encoding (RFC 7617).
  */
-export function getHeadersWithAuth(
-  endpoint: string,
-  baseHeaders: Record<string, string> = {},
-  authToken?: string,
-): Record<string, string> {
+export function getHeadersWithAuth(endpoint: string, baseHeaders: Record<string, string> = {}): Record<string, string> {
   const headers = { ...baseHeaders };
   try {
     const parsed = new URL(endpoint);
     if (Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')) return headers;
-    const token = authToken !== undefined && authToken !== '' ? authToken : getCdpAuthToken(endpoint);
-    if (!parsed.username && !parsed.password && token !== undefined) headers.Authorization = `Bearer ${token}`;
     if (parsed.username || parsed.password) {
       const decode = (value: string): string => {
         try {
