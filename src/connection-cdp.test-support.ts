@@ -8,6 +8,7 @@ import { cdpMessageText } from './cdp-network.js';
 /** Minimal real CDP transport for connection lifecycle tests; no browser process. */
 export async function startConnectionCdpServer(
   opts: {
+    httpBasePath?: string;
     listGate?: Promise<void>;
     onList?: () => void;
     contextlessTarget?: boolean | { sessionId?: string };
@@ -26,43 +27,58 @@ export async function startConnectionCdpServer(
     /** Never answer the announced page target's session, or the browser's auto-attach command. */
     unresponsive?: 'page-target' | 'browser';
     port?: number;
+    /** Advertise the listed target's socket on another port. */
+    listSocketPort?: number;
+    /** Advertise the listed target's socket with these URL credentials. */
+    listSocketUserinfo?: string;
   } = {},
 ) {
   const frames: Record<string, unknown>[] = [];
   const authSeen: string[] = [];
+  const httpPaths: string[] = [];
   let connections = 0;
   let handshakes = 0;
   let browserSessions = 0;
+  let browserSocketPort: number | undefined;
+  let requiredSocketAuthorization: string | undefined;
   const commandFailures = [...(opts.commandFailures ?? [])];
   const server = createServer((req, res) => {
     authSeen.push(req.headers.authorization ?? '');
     const port = (server.address() as AddressInfo).port;
     res.setHeader('content-type', 'application/json');
-    if (req.url?.startsWith('/json/list') === true) {
+    httpPaths.push(req.url ?? '');
+    if (req.url === `${opts.httpBasePath ?? ''}/json/list`) {
       opts.onList?.();
       void Promise.resolve(opts.listGate).then(() => {
         res.end(
           JSON.stringify([
             {
               id: 'T1',
-              webSocketDebuggerUrl: `ws://127.0.0.1:${String(port)}/devtools/${opts.targetSocket ?? 'page'}/T1`,
+              webSocketDebuggerUrl: `ws://${opts.listSocketUserinfo === undefined ? '' : `${opts.listSocketUserinfo}@`}127.0.0.1:${String(opts.listSocketPort ?? port)}/devtools/${opts.targetSocket ?? 'page'}/T1`,
             },
           ]),
         );
       });
       return;
     }
-    res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${String(port)}/devtools/browser/fake` }));
+    res.end(
+      JSON.stringify({
+        webSocketDebuggerUrl: `ws://127.0.0.1:${String(browserSocketPort ?? port)}/devtools/browser/fake`,
+      }),
+    );
   });
-  const verifyClient: VerifyClientCallbackAsync = (_info, done) => {
+  const verifyClient: VerifyClientCallbackAsync = (info, done) => {
     const status = opts.handshakeStatuses?.[handshakes];
     handshakes += 1;
+    const refused =
+      requiredSocketAuthorization !== undefined && info.req.headers.authorization !== requiredSocketAuthorization;
+    const answer = (): void => {
+      if (refused) done(false, 401);
+      else done(true);
+    };
     if (status !== undefined && status !== 101) done(false, status);
-    else if (opts.handshakeDelayMs === undefined) done(true);
-    else
-      setTimeout(() => {
-        done(true);
-      }, opts.handshakeDelayMs);
+    else if (opts.handshakeDelayMs === undefined) answer();
+    else setTimeout(answer, opts.handshakeDelayMs);
   };
   const sockets = new WebSocketServer({ server, verifyClient });
   sockets.on('connection', (socket, request) => {
@@ -169,8 +185,17 @@ export async function startConnectionCdpServer(
     httpUrl: `http://127.0.0.1:${String(port)}`,
     frames,
     authSeen,
+    httpPaths,
     queueCommandFailure(failure: { method: string; message: string; sessionOnly?: boolean }) {
       commandFailures.push(failure);
+    },
+    /** From now on, advertise the browser socket on another port. */
+    advertiseBrowserSocketOn(otherPort: number) {
+      browserSocketPort = otherPort;
+    },
+    /** From now on, refuse WebSocket upgrades that carry any other Authorization value. */
+    requireSocketAuthorization(value: string) {
+      requiredSocketAuthorization = value;
     },
     get connections() {
       return connections;

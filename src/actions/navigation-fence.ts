@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 
 import type { Browser, BrowserContext, Page } from 'playwright-core';
 
+import { newPageCdpSession } from '../cdp-session.js';
 import { assertBrowserNavigationAllowed, type BrowserNavigationPolicyOptions } from '../security.js';
 
 export const NAVIGATION_AUTHORITY_TIMEOUT_MS = 20_000;
@@ -1133,7 +1134,7 @@ async function tabFenceFor(page: Page): Promise<TabFence> {
   let fence = tabFences.get(page);
   if (!fence) {
     const registry = popupFenceRegistry(page);
-    const session = (await page.context().newCDPSession(page)) as unknown as FenceSession;
+    const session = (await newPageCdpSession(page)) as unknown as FenceSession;
     const targetId = registry?.hasBirthFences() === true ? await readTargetId(session) : undefined;
     fence = tabFences.get(page);
     const born = fence === undefined && targetId !== undefined ? registry?.takeBirthFence(targetId) : undefined;

@@ -1,5 +1,7 @@
 import type { CDPSession, Page } from 'playwright-core';
 
+import { newPageCdpSession } from './cdp-session.js';
+
 interface Viewport {
   width: number;
   height: number;
@@ -32,7 +34,7 @@ export function getPageEmulationState(page: Page): PageEmulationState {
 export function getPageEmulationSession(page: Page): Promise<CDPSession> {
   const state = getPageEmulationState(page);
   if (state.session) return state.session;
-  const pending = page.context().newCDPSession(page);
+  const pending = newPageCdpSession(page);
   state.session = pending;
   pending.catch(() => {
     if (state.session === pending) delete state.session;

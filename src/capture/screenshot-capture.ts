@@ -1,6 +1,7 @@
 import type { CDPSession, Locator, Page } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
+import { newPageCdpSession } from '../cdp-session.js';
 import { getPageEmulationState, runPageEmulationTransition } from '../page-emulation.js';
 import { isHeadlessContext } from '../page-utils.js';
 
@@ -32,10 +33,7 @@ export async function withScreenshotRendering<T>(
   }
 
   // A one-pixel screencast keeps Chrome producing frames for a background tab.
-  const pending = page
-    .context()
-    .newCDPSession(page)
-    .catch(() => undefined);
+  const pending = newPageCdpSession(page).catch(() => undefined);
   let session: CDPSession | undefined;
   let detached: Promise<void> | undefined;
   const detach = () => (detached ??= pending.then((cdp) => cdp?.detach()).catch(() => undefined));
