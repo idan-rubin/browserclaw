@@ -4,6 +4,7 @@ import https from 'node:https';
 import type { Browser, Page, Frame, CDPSession } from 'playwright-core';
 
 import { raceWithAbort } from './abort.js';
+import { nativeTabFocusReady } from './actions/navigation-fence.js';
 import { cdpNetworkLogs } from './cdp-network-log.js';
 import { closeCdpSocket, fetchCdpJson, openPinnedCdpSocket, sendCdpCommand, type CdpEndpoint } from './cdp-network.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
@@ -1416,6 +1417,10 @@ async function orderByPageActivity(pages: Page[]): Promise<Page[]> {
       const activity = await withPlaywrightPageCdpSession(
         page,
         async (session) => {
+          const ready = nativeTabFocusReady(page);
+          if (ready === null) return undefined;
+          await ready;
+          if (nativeTabFocusReady(page) !== ready) return undefined;
           const { frameTree } = await session.send('Page.getFrameTree');
           const { executionContextId } = await session.send('Page.createIsolatedWorld', {
             frameId: frameTree.frame.id,
@@ -1426,7 +1431,7 @@ async function orderByPageActivity(pages: Page[]): Promise<Page[]> {
             expression: `(${documentActivity.toString()})()`,
             returnByValue: true,
           });
-          return result.value as unknown;
+          return nativeTabFocusReady(page) === ready ? (result.value as unknown) : undefined;
         },
         2000,
       ).catch(() => undefined);
@@ -1436,6 +1441,7 @@ async function orderByPageActivity(pages: Page[]): Promise<Page[]> {
         page,
         focused: focused === true,
         visible: visible === true,
+        unavailable: activity === undefined,
         lastShown: typeof lastShown === 'number' ? lastShown : 0,
       };
     }),
@@ -1443,7 +1449,10 @@ async function orderByPageActivity(pages: Page[]): Promise<Page[]> {
   return ranked
     .sort(
       (a, b) =>
-        Number(b.focused) - Number(a.focused) || Number(b.visible) - Number(a.visible) || b.lastShown - a.lastShown,
+        Number(b.focused) - Number(a.focused) ||
+        Number(b.visible) - Number(a.visible) ||
+        Number(b.unavailable) - Number(a.unavailable) ||
+        b.lastShown - a.lastShown,
     )
     .map(({ page }) => page);
 }

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { aroundAll, describe, expect, it } from 'vitest';
 
+import { installNavigationAuthorityFence } from './actions/navigation-fence.js';
 import { BrowserClaw, type CrawlPage } from './browser.js';
 import { connectBrowser } from './connection.js';
 
@@ -166,6 +167,26 @@ describe.skipIf(executablePath === undefined)('currentPage returns the tab in fr
       expect(await page.title()).toBe('background');
       expect(await titleInFront()).toBe('one');
     });
+  }, 30_000);
+
+  it('ignores the focus emulated for an operation in a background tab', async () => {
+    await bringToFrontOutsideThisHandle(one);
+    const background = await three.playwrightPage();
+    const failures: unknown[] = [];
+    const release = await installNavigationAuthorityFence(
+      background,
+      { ssrfPolicy: { allowedHostnames: ['localhost'] } },
+      (error) => failures.push(error),
+    );
+    try {
+      expect(await background.evaluate(() => document.hasFocus())).toBe(true);
+      expect(await titleInFront()).toBe('one');
+      await bringToFrontOutsideThisHandle(three);
+      expect(await titleInFront()).toBe('three');
+    } finally {
+      await release();
+    }
+    expect(failures).toEqual([]);
   }, 30_000);
 
   it.skipIf(!headed)(
