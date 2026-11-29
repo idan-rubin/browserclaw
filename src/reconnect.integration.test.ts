@@ -4,12 +4,14 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { chromium } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { BrowserClaw } from './browser.js';
 import { cdpMessageText } from './cdp-network.js';
+import { newPageCdpSession } from './cdp-session.js';
+import { connectBrowser, hasCachedPlaywrightBrowserConnection } from './connection.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   (candidate) => candidate !== '' && existsSync(candidate),
@@ -41,16 +43,23 @@ interface AuthProxy {
   dials: () => number;
   setToken: (token: string) => void;
   dropConnections: () => void;
+  /** Withhold the next client command with this method and drop every connection instead. */
+  dropOnceClientSends: (method: string) => void;
   close: () => Promise<void>;
 }
 
 // Stands in for a browser endpoint that requires a bearer token on every request, with a second endpoint under a path.
-async function startAuthProxy(chromePort: number): Promise<AuthProxy> {
+// `openDiscovery` leaves the HTTP endpoints public and checks the token on socket upgrades only.
+async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolean } = {}): Promise<AuthProxy> {
   const refused: string[] = [];
   const closers = new Set<() => void>();
   let dials = 0;
   let port = 0;
   let token = TOKEN;
+  let dropOn: string | undefined;
+  const dropConnections = (): void => {
+    for (const close of [...closers]) close();
+  };
   const route = (req: IncomingMessage): { path: string; prefix: string; expected: string } => {
     const url = req.url ?? '';
     return url.startsWith(`${SECOND_PATH}/`)
@@ -65,7 +74,7 @@ async function startAuthProxy(chromePort: number): Promise<AuthProxy> {
   const server = createServer((req, res) => {
     const { path: requestPath, prefix } = route(req);
     const upstreamPath = HTTP_PATHS.get(requestPath);
-    if (!allowed(req, 'http') || upstreamPath === undefined) {
+    if ((opts.openDiscovery !== true && !allowed(req, 'http')) || upstreamPath === undefined) {
       res.writeHead(upstreamPath === undefined ? 404 : 401).end();
       return;
     }
@@ -101,6 +110,11 @@ async function startAuthProxy(chromePort: number): Promise<AuthProxy> {
       closers.add(close);
       client.on('message', (data) => {
         const text = cdpMessageText(data);
+        if (dropOn !== undefined && (JSON.parse(text) as { method?: string }).method === dropOn) {
+          dropOn = undefined;
+          dropConnections();
+          return;
+        }
         if (upstream.readyState === WebSocket.OPEN) upstream.send(text);
         else queued.push(text);
       });
@@ -121,11 +135,12 @@ async function startAuthProxy(chromePort: number): Promise<AuthProxy> {
     setToken: (next) => {
       token = next;
     },
-    dropConnections: () => {
-      for (const close of [...closers]) close();
+    dropConnections,
+    dropOnceClientSends: (method) => {
+      dropOn = method;
     },
     close: async () => {
-      for (const close of [...closers]) close();
+      dropConnections();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     },
@@ -234,6 +249,24 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     expect(proxy.refused).not.toEqual([]);
   }, 60_000);
 
+  it('makes a new client without a token authenticate for itself after the connection dropped', async () => {
+    const proxy = await startAuthProxy(chromePort, { openDiscovery: true });
+    proxies.push(proxy);
+    const first = await BrowserClaw.connect(proxy.url, { authToken: TOKEN });
+    connected.push(first);
+    const dialsBefore = proxy.dials();
+    proxy.dropConnections();
+    await vi.waitFor(() => {
+      expect(hasCachedPlaywrightBrowserConnection(proxy.url)).toBe(false);
+    });
+
+    await expect(BrowserClaw.connect(proxy.url)).rejects.toThrow();
+
+    expect(proxy.dials()).toBe(dialsBefore);
+    expect(proxy.refused).toContain('socket');
+    expect(await (await first.currentPage()).evaluate('() => 2 + 2')).toBe(4);
+  }, 60_000);
+
   it('retries a navigation the drop interrupted without an unauthenticated request', async () => {
     const { browser, proxy } = await connect();
     const page = await browser.currentPage();
@@ -268,4 +301,44 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
 
     expect(outcome).not.toBe('still pending');
   }, 60_000);
+
+  it.each<[string, string, (page: Page) => Promise<unknown>]>([
+    ['creating a session', 'Target.attachToTarget', async (page) => await newPageCdpSession(page)],
+    [
+      'a session command',
+      'Performance.getMetrics',
+      async (page) => await (await newPageCdpSession(page)).send('Performance.getMetrics'),
+    ],
+    [
+      'detaching a session',
+      'Target.detachFromTarget',
+      async (page) => {
+        await (await newPageCdpSession(page)).detach();
+      },
+    ],
+  ])(
+    'fails %s that is outstanding when the connection drops',
+    async (_name, method, run) => {
+      const { proxy } = await connect();
+      const page = (await connectBrowser(proxy.url)).browser.contexts()[0].pages()[0];
+
+      proxy.dropOnceClientSends(method);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        run(page).then(
+          () => 'answered',
+          () => 'failed',
+        ),
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => {
+            resolve('still pending');
+          }, 5000);
+        }),
+      ]);
+      clearTimeout(timer);
+
+      expect(outcome).toBe('failed');
+    },
+    60_000,
+  );
 });

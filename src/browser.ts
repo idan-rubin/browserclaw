@@ -2289,7 +2289,7 @@ export class BrowserClaw {
     }
     const lease = acquireBrowserConnectionLease(resolvedUrl);
     try {
-      const connected = await connectBrowser(resolvedUrl, opts?.authToken, ssrfPolicy, { stealth });
+      const connected = await connectBrowser(resolvedUrl, opts?.authToken, ssrfPolicy, { stealth }, undefined, 'own');
       lease.bind(connected.browser);
       const telemetry: RunTelemetry = {
         connectMs: Date.now() - connectT0,

@@ -140,7 +140,8 @@ async function fetchJsonForCdp(
 ): Promise<unknown> {
   const fetchUrl = stripUrlCredentials(url);
   try {
-    const headers = configuredUrl !== undefined ? bearerHeadersFor(configuredUrl, url) : undefined;
+    const headers =
+      configuredUrl !== undefined ? bearerHeadersFor(configuredUrl, url, savedTokenFor(configuredUrl)) : undefined;
     return await fetchCdpJson(url, { timeoutMs, ssrfPolicy, configuredUrl, ...(headers ? { headers } : {}) });
   } catch (err) {
     if (process.env.DEBUG !== undefined && process.env.DEBUG !== '')
@@ -363,6 +364,7 @@ interface PendingConnection {
   waiters: number;
   attempt: ConnectionAttempt;
   promise: Promise<CachedConnection>;
+  authToken: string | undefined;
 }
 
 const cachedByCdpUrl = new Map<string, CachedConnection>();
@@ -376,11 +378,16 @@ const stealthByCdpUrl = new Map<string, boolean>();
 // DNS-rebinding window between connect attempts.
 const lastPolicyByCdpUrl = new Map<string, SsrfPolicy>();
 const authTokenByCdpUrl = new Map<string, string>();
+const savedTokenFor = (cdpUrl: string): string | undefined => authTokenByCdpUrl.get(normalizeCdpUrl(cdpUrl));
 
-// The token goes only to the configured endpoint's own authority, never to another address it advertises.
-function bearerHeadersFor(cdpUrl: string, dialUrl: string): Record<string, string> | undefined {
-  const token = authTokenByCdpUrl.get(normalizeCdpUrl(cdpUrl));
-  if (token === undefined || stripUrlCredentials(cdpUrl) !== cdpUrl) return undefined;
+// A saved token goes only to the configured endpoint's own authority, and never over credentials a URL carries.
+function bearerHeadersFor(
+  cdpUrl: string,
+  dialUrl: string,
+  token: string | undefined,
+): Record<string, string> | undefined {
+  if (token === undefined) return undefined;
+  if (stripUrlCredentials(cdpUrl) !== cdpUrl || stripUrlCredentials(dialUrl) !== dialUrl) return undefined;
   if (!URL.canParse(cdpUrl) || !URL.canParse(dialUrl)) return undefined;
   if (cdpEndpointAuthority(dialUrl) !== cdpEndpointAuthority(cdpUrl)) return undefined;
   return { Authorization: `Bearer ${token}` };
@@ -777,6 +784,7 @@ export async function connectBrowser(
   ssrfPolicy?: SsrfPolicy,
   observeOptions?: ObserveOptions,
   signal?: AbortSignal,
+  credentials: 'saved' | 'own' = 'saved',
 ): Promise<CachedConnection> {
   signal?.throwIfAborted();
   const normalized = normalizeCdpUrl(cdpUrl);
@@ -791,8 +799,10 @@ export async function connectBrowser(
   };
 
   // Only return a cached connection once its initialization has completed.
-  if (authToken !== undefined && authToken !== '') authTokenByCdpUrl.set(normalized, authToken);
-  const effectiveToken = authTokenByCdpUrl.get(normalized);
+  const ownToken = authToken !== undefined && authToken !== '' ? authToken : undefined;
+  if (ownToken !== undefined) authTokenByCdpUrl.set(normalized, ownToken);
+  // A new client presents only its own token; a re-dial for an open handle reuses the saved one.
+  const dialToken = ownToken ?? (credentials === 'own' ? undefined : authTokenByCdpUrl.get(normalized));
   if (ssrfPolicy !== undefined) lastPolicyByCdpUrl.set(normalized, ssrfPolicy);
   const effectivePolicy = ssrfPolicy ?? lastPolicyByCdpUrl.get(normalized);
   const existing_cached = cachedByCdpUrl.get(normalized);
@@ -801,7 +811,14 @@ export async function connectBrowser(
   signal?.throwIfAborted();
 
   const existing = connectingByCdpUrl.get(normalized);
-  if (existing) return await observeCached(await awaitPendingConnection(normalized, existing, signal));
+  // An attempt still dialing with another token is retired, so a replaced token is not retried on the caller's behalf.
+  const outdated =
+    existing !== undefined &&
+    dialToken !== undefined &&
+    dialToken !== existing.authToken &&
+    existing.attempt.browser === undefined;
+  if (existing && !outdated) return await observeCached(await awaitPendingConnection(normalized, existing, signal));
+  if (existing) existing.attempt.cancelled = true;
 
   const connectionAttempt: ConnectionAttempt = { cancelled: false };
   const isCancelled = (): boolean => connectionAttempt.cancelled;
@@ -815,7 +832,7 @@ export async function connectBrowser(
         const timeout = 5000 + attempt * 2000;
         let discovered: CdpEndpoint | null;
         try {
-          discovered = await getChromeWebSocketEndpoint(normalized, timeout, effectiveToken, effectivePolicy);
+          discovered = await getChromeWebSocketEndpoint(normalized, timeout, dialToken, effectivePolicy);
         } catch (discoveryErr) {
           if (isPolicyError(discoveryErr)) throw discoveryErr;
           discovered = null;
@@ -829,8 +846,11 @@ export async function connectBrowser(
         const endpoint = discovered ?? { url: normalized, lookup: configuredPin?.lookup };
         const connectAt = async (target: CdpEndpoint) => {
           const headers: Record<string, string> = getHeadersWithAuth(target.url);
-          if (effectiveToken !== undefined && !headers.Authorization)
-            headers.Authorization = `Bearer ${effectiveToken}`;
+          const bearer =
+            ownToken !== undefined
+              ? { Authorization: `Bearer ${ownToken}` }
+              : bearerHeadersFor(normalized, target.url, dialToken);
+          if (bearer !== undefined && !headers.Authorization) headers.Authorization = bearer.Authorization;
           // Credentials travel in the Authorization header; never in the dialed URL.
           const connectionUrl = stripUrlCredentials(target.url);
           // The custom transport only accepts an actual WebSocket endpoint; it
@@ -904,7 +924,7 @@ export async function connectBrowser(
   }).finally(() => {
     if (connectingByCdpUrl.get(normalized)?.attempt === connectionAttempt) connectingByCdpUrl.delete(normalized);
   });
-  const pending = { attempt: connectionAttempt, promise, waiters: 0 };
+  const pending = { attempt: connectionAttempt, promise, waiters: 0, authToken: dialToken };
   connectingByCdpUrl.set(normalized, pending);
   return await awaitPendingConnection(normalized, pending, signal);
 }
@@ -989,7 +1009,7 @@ async function tryTerminateExecutionViaCdp(
     configuredUrl: cdpUrl,
   });
   if (!isCurrent()) return;
-  const headers = bearerHeadersFor(cdpUrl, wsUrl);
+  const headers = bearerHeadersFor(cdpUrl, wsUrl, savedTokenFor(cdpUrl));
   const socket = await openPinnedCdpSocket(
     { url: wsUrl, lookup: pin?.lookup },
     { timeoutMs: 2000, ...(headers ? { headers } : {}) },

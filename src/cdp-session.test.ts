@@ -5,8 +5,11 @@ import { describe, expect, it } from 'vitest';
 
 import { failPendingOnDisconnect, newPageCdpSession } from './cdp-session.js';
 
-function fakeSession(send: (method: string) => Promise<unknown>): CDPSession {
-  return { send } as unknown as CDPSession;
+function fakeSession(
+  send: (method: string) => Promise<unknown>,
+  detach: () => Promise<void> = () => Promise.resolve(),
+): CDPSession {
+  return { send, detach } as unknown as CDPSession;
 }
 
 function fakePage(browser: EventEmitter | undefined, newCDPSession: () => Promise<CDPSession>): Page {
@@ -47,6 +50,22 @@ describe('newPageCdpSession', () => {
 });
 
 describe('failPendingOnDisconnect', () => {
+  it('rejects a detach that is in flight when the browser disconnects', async () => {
+    const browser = new EventEmitter();
+    const session = failPendingOnDisconnect(
+      fakeSession(
+        () => Promise.resolve('reply'),
+        () => new Promise(() => undefined),
+      ),
+      browser as unknown as Browser,
+    );
+
+    const pending = session.detach();
+    browser.emit('disconnected');
+
+    await expect(pending).rejects.toThrow('Target page, context or browser has been closed');
+  });
+
   it('rejects a command that is in flight when the browser disconnects', async () => {
     const browser = new EventEmitter();
     const session = failPendingOnDisconnect(

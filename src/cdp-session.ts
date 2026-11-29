@@ -29,8 +29,10 @@ function rejectOnDisconnect<T>(browser: Browser, operation: Promise<T>): Promise
 export function failPendingOnDisconnect(session: CDPSession, browser: Browser | null): CDPSession {
   if (browser === null) return session;
   const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+  const detach = session.detach.bind(session);
   session.send = ((method: string, params?: object) =>
     rejectOnDisconnect(browser, send(method, params))) as CDPSession['send'];
+  session.detach = () => rejectOnDisconnect(browser, detach());
   return session;
 }
 
