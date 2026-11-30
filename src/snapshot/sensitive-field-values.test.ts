@@ -201,21 +201,21 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(hint).toHaveBeenCalledOnce();
   });
 
-  it('rechecks nested documents on every sample at the same URL', async () => {
+  it('rechecks nine visible field-free frames on every sample at the same URL', async () => {
     const childProbe = vi.fn(() => Promise.resolve({ populated: false, frames: 0 }));
-    const child = { locator: () => ({ evaluateAll: childProbe }) };
+    const children = Array.from({ length: 9 }, () => ({ locator: () => ({ evaluateAll: childProbe }) }));
     const page = {
       url: () => 'about:blank',
       locator: () => ({
-        evaluateAll: () => Promise.resolve({ populated: false, frames: 1 }),
-        nth: () => ({ contentFrame: () => child }),
+        evaluateAll: () => Promise.resolve({ populated: false, frames: children.length }),
+        nth: (i: number) => ({ contentFrame: () => children[i] }),
       }),
-      frames: () => [child],
+      frames: () => children,
       ariaSnapshot: () => Promise.resolve('- heading "Feed"'),
     } as unknown as Page;
     expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
     expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
-    expect(childProbe).toHaveBeenCalledTimes(2);
+    expect(childProbe).toHaveBeenCalledTimes(2 * children.length);
   });
 
   it('keeps only a field positively identified as ordinary', async () => {

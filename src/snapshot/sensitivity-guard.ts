@@ -195,6 +195,7 @@ async function observeFieldSensitivity<T>(
   timeoutMs: number,
   capture: () => Promise<T>,
   cache?: TopologyCache,
+  mainDocumentOnly = false,
 ): Promise<T> {
   const group = 'browserclaw-field-observers';
   const observers: string[] = [];
@@ -256,6 +257,7 @@ async function observeFieldSensitivity<T>(
     const { roots, mainFrame } = topology;
     const rootsByFrame = new Map<string, typeof roots>();
     for (const root of roots) {
+      if (mainDocumentOnly && root.frame !== mainFrame) continue;
       const frameRoots = rootsByFrame.get(root.frame) ?? [];
       frameRoots.push(root);
       rootsByFrame.set(root.frame, frameRoots);
@@ -313,7 +315,10 @@ async function observeFieldSensitivity<T>(
       // A shadow tree may have been attached to a subtree before that subtree entered the document.
       const current = await session.send('DOM.getDocument', { depth: -1, pierce: true });
       const initial = new Set(roots.map(({ id }) => id));
-      if (observationTree(current.root, mainFrame).roots.some(({ id }) => !initial.has(id))) state.treeChanged = true;
+      const addedRoot = observationTree(current.root, mainFrame).roots.some(
+        ({ id, frame }) => !initial.has(id) && (!mainDocumentOnly || frame === mainFrame),
+      );
+      if (addedRoot) state.treeChanged = true;
     }
     if (state.treeChanged) throw new SnapshotTreeChangedError();
     return result;
@@ -344,6 +349,7 @@ export async function withPageFieldSensitivity<T>(
   const deadline = performance.now() + timeoutMs;
   return await retryChangedTree(async (sensitivity) => {
     const frames = covered ? [...covered] : page.frames();
+    const mainDocumentOnly = covered?.size === 1 && covered.has(page.mainFrame());
     let finishCapture!: () => void;
     const capturing = new Promise<void>((resolve) => {
       finishCapture = resolve;
@@ -357,7 +363,7 @@ export async function withPageFieldSensitivity<T>(
         };
         const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
         const run = (session: CDPSession, cache?: TopologyCache) =>
-          observeFieldSensitivity(session, sensitivity, remaining, waitForCapture, cache);
+          observeFieldSensitivity(session, sensitivity, remaining, waitForCapture, cache, mainDocumentOnly);
         const check =
           frame === page.mainFrame()
             ? withMainFrameTopology(page, remaining, run)

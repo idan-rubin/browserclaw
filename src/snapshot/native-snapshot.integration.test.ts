@@ -486,6 +486,46 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       },
     );
 
+    it('arms only the main document when shared-renderer children have no visible fields', async () => {
+      await page.setContent(
+        '<label>From<input value="Dublin"></label>' +
+          '<iframe hidden srcdoc="<input value=Kyoto>"></iframe>'.repeat(12),
+      );
+      const context = page.context();
+      const connect = context.newCDPSession.bind(context);
+      const worlds = new Set<string>();
+      vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+        const session = await connect(target);
+        const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+        session.send = (async (method: string, params?: { frameId?: string; worldName?: string }) => {
+          if (
+            method === 'Page.createIsolatedWorld' &&
+            params?.worldName === 'browserclaw-field-observer' &&
+            params.frameId !== undefined
+          )
+            worlds.add(params.frameId);
+          return await send(method, params);
+        }) as typeof session.send;
+        return session;
+      });
+      expect(page.frames()).toHaveLength(13);
+      const capture = page.ariaSnapshot.bind(page);
+      vi.spyOn(page, 'ariaSnapshot').mockImplementationOnce(async (opts) => {
+        await page
+          .locator('iframe')
+          .first()
+          .evaluate((element) => {
+            element.removeAttribute('hidden');
+          });
+        return await capture(opts);
+      });
+      const text = await takeRedactedAiSnapshotText(page, 5_000);
+      expect(text).toContain('Dublin');
+      expect(text).toContain('[redacted]');
+      expect(text).not.toContain('Kyoto');
+      expect(worlds.size).toBe(1);
+    });
+
     it('guards populated frames and masks a field made visible after the frame check', async () => {
       await page.route('https://trip-main.test/', (route) =>
         route.fulfill({

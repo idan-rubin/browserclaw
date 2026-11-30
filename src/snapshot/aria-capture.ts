@@ -123,7 +123,7 @@ function boxesMatch(box: Rect, rect: Rect): boolean {
   );
 }
 
-const childFramesByDocument = new WeakMap<JSHandle<Document>, Map<string, Frame>>();
+const childFramesByDocument = new WeakMap<JSHandle<Document>, Map<string, WeakRef<Frame>>>();
 
 /** Map each line to the frame that owns it, following iframe lines into their content frames. */
 async function mapFrames(
@@ -153,14 +153,14 @@ async function mapFrames(
     if (scope.children.length === 0) return;
     const { doc } = await refRegistryFor(page).documentEpoch(frame, race);
     const previous = childFramesByDocument.get(doc);
-    const current = new Map<string, Frame>();
+    const current = new Map<string, WeakRef<Frame>>();
     childFramesByDocument.set(doc, current);
     await Promise.all(
       scope.children.map(async (child) => {
         if (child.ref === undefined) return;
-        const cached = previous?.get(child.ref);
+        const cached = previous?.get(child.ref)?.deref();
         if (cached && !cached.isDetached() && cached.parentFrame() === frame) {
-          current.set(child.ref, cached);
+          current.set(child.ref, new WeakRef(cached));
           await bind(child, cached);
           return;
         }
@@ -179,7 +179,7 @@ async function mapFrames(
           });
         }
         if (content) {
-          current.set(child.ref, content);
+          current.set(child.ref, new WeakRef(content));
           await bind(child, content);
         }
       }),
