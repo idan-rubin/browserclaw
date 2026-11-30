@@ -149,7 +149,7 @@ describe('agent skill copies and plugin manifests', () => {
       expect(run('git', ['show', `v${version}:${file}`])).toContain(`"version": "${version}"`);
     }
     expect(run('git', ['status', '--porcelain'])).toBe('');
-  });
+  }, 30_000);
 
   it('all plugin and marketplace manifests parse and use the name browserclaw', () => {
     for (const file of [...PLUGIN_MANIFESTS, ...MARKETPLACES]) expect(readJson(file).name, file).toBe('browserclaw');

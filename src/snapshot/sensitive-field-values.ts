@@ -5,6 +5,7 @@ import { takeAiSnapshotText } from '../connection.js';
 
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
+import { SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
 
 export const REDACTED_FIELD_VALUE = '[redacted]';
 
@@ -196,31 +197,42 @@ export async function takeRedactedAiSnapshotText(
 ): Promise<string> {
   const deadline = performance.now() + timeoutMs;
   let warned = false;
-  return await redactAiSnapshotFieldValues(await takeAiSnapshotText(page, timeoutMs, opts), async (ref) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const ordinary = await Promise.race([
-        // Scoped to the referenced element; intersecting with a page-wide locator rescans the document per field.
-        page.locator(`aria-ref=${ref}`).locator(`:scope${ORDINARY_FIELD_SELECTOR}`).count(),
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(
-            () => {
-              reject(new Error('Sensitive field check timed out'));
-            },
-            Math.max(1, Math.ceil(deadline - performance.now())),
-          );
-        }),
-      ]);
-      return ordinary !== 1;
-    } catch (error) {
-      if (!warned)
-        console.warn(
-          `[browserclaw] masked a field value that could not be checked (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
-        );
-      warned = true;
-      return true;
-    } finally {
-      clearTimeout(timer);
-    }
-  });
+  let raw: string | undefined;
+  try {
+    return await withPageFieldSensitivity(page, timeoutMs, async () => {
+      raw = await takeAiSnapshotText(page, Math.max(1, Math.ceil(deadline - performance.now())), opts);
+      return await redactAiSnapshotFieldValues(raw, async (ref) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const ordinary = await Promise.race([
+            // Scoped to the referenced element; intersecting with a page-wide locator rescans the document per field.
+            page.locator(`aria-ref=${ref}`).locator(`:scope${ORDINARY_FIELD_SELECTOR}`).count(),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(
+                () => {
+                  reject(new Error('Sensitive field check timed out'));
+                },
+                Math.max(1, Math.ceil(deadline - performance.now() - Math.min(25, timeoutMs / 4))),
+              );
+            }),
+          ]);
+          return ordinary !== 1;
+        } catch (error) {
+          if (!warned)
+            console.warn(
+              `[browserclaw] masked a field value that could not be checked (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
+            );
+          warned = true;
+          return true;
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+    });
+  } catch (error) {
+    opts.signal?.throwIfAborted();
+    if (raw === undefined || !(error instanceof SnapshotFormChangedError)) throw error;
+    console.warn('[browserclaw] masked form values because their capture could not be verified');
+    return await redactAiSnapshotFieldValues(raw, () => Promise.resolve(true));
+  }
 }

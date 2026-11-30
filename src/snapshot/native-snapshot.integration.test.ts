@@ -69,6 +69,22 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
     await expect(locate(entry?.[0] ?? '')).rejects.toMatchObject({ name: 'StaleRefError', reason: 'frame-detached' });
   });
 
+  it('admits the selected frame and all frames used by a whole-page AI capture', async () => {
+    const opts = { cdpUrl: 'test', ssrfPolicy: { requireAllowlistedHostnames: true } };
+    await page.route('https://fixture.test/**', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<button>Fixture</button>' }),
+    );
+    await page.setContent(
+      '<iframe id="external" src="https://fixture.test/"></iframe><iframe id="inline" srcdoc="<button>Inline</button>"></iframe>',
+    );
+    await page.frameLocator('#external').getByRole('button').waitFor();
+    await expect(snapshotRole({ ...opts, frameSelector: '#external' })).rejects.toMatchObject({
+      name: 'InvalidBrowserNavigationUrlError',
+    });
+    await expect(snapshotAi(opts)).rejects.toMatchObject({ name: 'InvalidBrowserNavigationUrlError' });
+    expect((await snapshotRole({ ...opts, frameSelector: '#inline' })).snapshot).toContain('Inline');
+  });
+
   it('returns a selector no-match promptly and does not capture unrelated controls', async () => {
     await page.setContent('<button>Outside</button>');
     const start = Date.now();
@@ -79,7 +95,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
   });
 
   it('resolves raw ARIA refs and invalidates them on same-URL document replacement', async () => {
-    await page.goto('data:text/html,<button>Native</button>');
+    await page.setContent('<button>Native</button>');
     const result = await snapshotAria({ cdpUrl: 'test' });
     const node = result.nodes.find((entry) => entry.name === 'Native' && entry.role === 'button');
     expect(node).toBeDefined();
@@ -117,6 +133,58 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       role: async () => (await snapshotRole({ cdpUrl: 'test' })).snapshot,
       'aria tree': async () => JSON.stringify((await snapshotAria({ cdpUrl: 'test' })).nodes),
     };
+
+    describe.each(['earlier-sample', 'later-sample'])('when the next form step holds %s', (nextValue) => {
+      it.each(['ai', 'role', 'aria tree'] as const)(
+        'discards a field from an earlier form step in %s',
+        async (mode) => {
+          await page.setContent(
+            '<input id="step" aria-label="Step" autocomplete="one-time-code" value="earlier-sample">',
+          );
+          let advanced = false;
+          const advanceStep = async () => {
+            if (advanced) return;
+            advanced = true;
+            await page.locator('input').evaluate((field, value) => {
+              if (!(field instanceof HTMLInputElement)) throw new Error('Expected the form input');
+              field.value = value;
+              field.removeAttribute('autocomplete');
+            }, nextValue);
+          };
+          if (mode === 'ai') {
+            const capture = page.ariaSnapshot.bind(page);
+            vi.spyOn(page, 'ariaSnapshot').mockImplementation(async (opts) => {
+              const snapshot = await capture(opts);
+              await advanceStep();
+              return snapshot;
+            });
+          } else {
+            const context = page.context();
+            const attach = context.newCDPSession.bind(context);
+            vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+              const session = await attach(target);
+              const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+              session.send = (async (method: string, params?: object) => {
+                const result = await send(method, params);
+                if (method === 'Accessibility.queryAXTree' || method === 'Accessibility.getFullAXTree')
+                  await advanceStep();
+                return result;
+              }) as typeof session.send;
+              return session;
+            });
+          }
+          if (mode === 'ai') {
+            const result = await captures[mode]();
+            expect(result).toContain('[redacted]');
+            expect(result).not.toContain('earlier-sample');
+          } else {
+            await expect(captures[mode]()).rejects.toThrow('Field sensitivity changed');
+          }
+          expect(advanced).toBe(true);
+          expect(await captures[mode]()).toContain(nextValue);
+        },
+      );
+    });
 
     it.each(Object.keys(captures) as (keyof typeof captures)[])(
       'masks them in a %s snapshot and keeps ordinary values',

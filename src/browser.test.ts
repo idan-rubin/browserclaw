@@ -78,6 +78,42 @@ vi.mock('./chrome-launcher.js', async (importOriginal) => ({
 
 const { CrawlPage, BrowserClaw } = await import('./browser.js');
 
+it('installs HTTP credentials for the selected web origin and accepts an explicit origin on a blank tab', async () => {
+  let currentUrl = 'https://example.test:8443/settings?view=summary';
+  const setHTTPCredentials = vi.fn().mockResolvedValue(undefined);
+  const page = { on: vi.fn(), url: () => currentUrl, context: () => ({ setHTTPCredentials }) } as unknown as Page;
+  mockGetPageForTargetId.mockResolvedValue(page);
+  const handle = new CrawlPage('http://localhost:9222', 'T1');
+  const credentials = { username: 'test', password: 'fixture' };
+
+  await handle.setHttpCredentials(credentials);
+  expect(setHTTPCredentials).toHaveBeenLastCalledWith({ ...credentials, origin: 'https://example.test:8443' });
+  currentUrl = 'about:blank';
+  await expect(handle.setHttpCredentials(credentials)).rejects.toThrow('HTTP(S) origin');
+  for (const origin of ['', 'file:///tmp/example', 'https://user@example.test', 'https://example.test/private']) {
+    await expect(handle.setHttpCredentials({ ...credentials, origin })).rejects.toThrow('HTTP(S) origin');
+  }
+  expect(setHTTPCredentials).toHaveBeenCalledTimes(1);
+  await handle.setHttpCredentials({ ...credentials, origin: 'https://EXAMPLE.test:443/' });
+  expect(setHTTPCredentials).toHaveBeenLastCalledWith({ ...credentials, origin: 'https://example.test' });
+  await handle.setHttpCredentials({ clear: true });
+  expect(setHTTPCredentials).toHaveBeenLastCalledWith(null);
+});
+
+it('shows only the CDP origin when an endpoint is unreachable', async () => {
+  const chrome = await import('./chrome-launcher.js');
+  const probe = vi.spyOn(chrome, 'isChromeReachable').mockResolvedValue(false);
+  try {
+    await expect(
+      BrowserClaw.connect('https://test:fixture@cdp.example.test/provider-key?q=fixture#fragment'),
+    ).rejects.toThrow(
+      /^Cannot connect to Chrome at https:\/\/cdp\.example\.test\. Is Chrome running with --remote-debugging-port\?$/,
+    );
+  } finally {
+    probe.mockRestore();
+  }
+});
+
 it('preserves a permissive handle policy through storage, activity, and emulation lookups', async () => {
   const policy = { dangerouslyAllowPrivateNetwork: true };
   const context = {

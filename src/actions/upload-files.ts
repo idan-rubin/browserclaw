@@ -2,7 +2,8 @@ import { constants } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { basename } from 'node:path';
 
-import { DEFAULT_UPLOAD_DIR, resolveStrictExistingPathsWithinRoot } from '../security.js';
+import { DEFAULT_BROWSER_TMP_DIR, DEFAULT_UPLOAD_DIR, resolveStrictExistingPathsWithinRoot } from '../security.js';
+import { ensureBrowserStagingDirectory } from '../staging-directory.js';
 
 import { detectUploadMime } from './upload-mime.js';
 
@@ -73,6 +74,7 @@ export async function resolveUploadFiles(
 ): Promise<string[] | UploadFilePayload[]> {
   opts.signal?.throwIfAborted();
   const operation = (async () => {
+    ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'uploads');
     const resolved = await resolveStrictExistingPathsWithinRoot({
       rootDir: DEFAULT_UPLOAD_DIR,
       requestedPaths: opts.paths,

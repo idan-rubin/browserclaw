@@ -83,7 +83,7 @@ function makeSession(opts: { hang?: boolean }): { session: CDPSession; detach: R
           ? Promise.resolve({ object: { objectId: 'document' } })
           : Promise.resolve({}),
   );
-  return { session: { send, detach } as unknown as CDPSession, detach };
+  return { session: Object.assign(new EventEmitter(), { send, detach }) as unknown as CDPSession, detach };
 }
 
 describe('snapshotAria timeout', () => {

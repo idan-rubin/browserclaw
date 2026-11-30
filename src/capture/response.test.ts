@@ -16,16 +16,21 @@ describe('response body completion budget', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function fixture(body: () => Promise<Buffer>) {
+  function fixture(body: () => Promise<Buffer>, completion = 'requestfinished') {
+    const request = { method: () => 'GET', postData: () => null };
     const response = {
       body: vi.fn(body),
+      ok: () => true,
+      request: () => request,
       url: () => 'https://example.com/data',
       status: () => 200,
       headers: () => ({}),
     };
-    const page = Object.assign(new EventEmitter(), {
+    const events = new EventEmitter();
+    const page = Object.assign(events, {
       waitForResponse: vi.fn((predicate: (value: typeof response) => boolean) => {
         if (!predicate(response)) return Promise.reject(new Error('Response did not match'));
+        events.emit(completion, request);
         return Promise.resolve(response);
       }),
     });
@@ -33,20 +38,56 @@ describe('response body completion budget', () => {
     return { page, response };
   }
 
-  it('times out after headers when a body never completes', async () => {
-    const { page, response } = fixture(
-      () =>
-        new Promise(() => {
-          /* deliberately stalled */
-        }),
-    );
-    const result = responseBodyViaPlaywright({ cdpUrl: 'http://localhost:9222', url: '/data', timeoutMs: 50 });
+  it.each([responseBodyViaPlaywright, waitForRequestViaPlaywright])(
+    'times out after headers when a body read stalls',
+    async (capture) => {
+      const { page, response } = fixture(
+        () =>
+          new Promise(() => {
+            /* deliberately stalled */
+          }),
+      );
+      const result = capture({ cdpUrl: 'http://localhost:9222', url: '/data', timeoutMs: 50 });
+      const rejected = expect(result).rejects.toThrow('Response body timed out after 50ms');
+      await vi.advanceTimersByTimeAsync(50);
+      await rejected;
+      expect(response.body).toHaveBeenCalledOnce();
+      expect(page.listenerCount('close')).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('uses the original deadline after a late match and never reads a stream that finishes after timeout', async () => {
+    const { page, response } = fixture(() => Promise.resolve(Buffer.from('late')));
+    page.waitForResponse.mockImplementation(async (predicate) => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(predicate(response)).toBe(true);
+      return response;
+    });
+    const result = waitForRequestViaPlaywright({ cdpUrl: 'http://localhost:9222', url: '/data', timeoutMs: 50 });
     const rejected = expect(result).rejects.toThrow('Response body timed out after 50ms');
     await vi.advanceTimersByTimeAsync(50);
     await rejected;
-    expect(response.body).toHaveBeenCalledOnce();
+    expect(page.listenerCount('requestfinished')).toBe(0);
+    expect(page.listenerCount('requestfailed')).toBe(0);
+    page.emit('requestfinished', response.request());
+    await vi.advanceTimersByTimeAsync(1);
+    expect(response.body).not.toHaveBeenCalled();
     expect(page.listenerCount('close')).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('preserves request metadata when an ordinary body read fails', async () => {
+    fixture(() => Promise.reject(new Error('unavailable')), 'requestfailed');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(
+        waitForRequestViaPlaywright({ cdpUrl: 'http://localhost:9222', url: '/data', method: 'get' }),
+      ).resolves.toMatchObject({ method: 'GET', status: 200, responseBody: undefined, truncated: false });
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('accepts a body which completes inside the same budget (control)', async () => {
@@ -70,14 +111,11 @@ describe('response body completion budget', () => {
     async (capture) => {
       const { page, response } = fixture(() => Promise.resolve(Buffer.from('ready')));
       const responseUrl = 'https://example.com/api/nested/items';
-      Object.assign(response, {
-        url: () => responseUrl,
-        request: () => ({ method: () => 'GET', postData: () => null }),
-        ok: () => true,
-      });
+      Object.assign(response, { url: () => responseUrl });
       page.waitForResponse.mockImplementation((predicate: (value: typeof response) => boolean) => {
         expect(predicate(response)).toBe(true);
         expect(predicate({ ...response, url: () => responseUrl + '/suffix' })).toBe(false);
+        page.emit('requestfinished', response.request());
         return Promise.resolve(response);
       });
       await expect(capture({ cdpUrl: 'http://localhost:9222', url: '  */api/*/items  ' })).resolves.toMatchObject({

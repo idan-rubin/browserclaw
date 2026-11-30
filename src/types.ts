@@ -745,6 +745,8 @@ export interface HttpCredentials {
   username?: string;
   /** Password for HTTP authentication */
   password?: string;
+  /** HTTP(S) origin allowed to receive the credentials. Defaults to the current page's web origin. */
+  origin?: string;
   /** Clear HTTP credentials */
   clear?: boolean;
 }

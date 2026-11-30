@@ -68,6 +68,7 @@ function makeMockPage(urls: string[]): Page {
   return Object.assign(new EventEmitter(), {
     url: () => urls[Math.min(i++, urls.length - 1)] ?? '',
     mainFrame: () => main,
+    frames: () => [main],
   }) as unknown as Page;
 }
 

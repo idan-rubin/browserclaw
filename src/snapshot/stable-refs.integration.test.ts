@@ -120,9 +120,9 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
 
   it('ids are not reused after page navigation and old ones are document-replaced', async () => {
     await page.goto(`${base}/a`);
-    const first = await snapshotAi({ cdpUrl: 'test' });
+    const first = await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     await page.goto(`${base}/b`);
-    const second = await snapshotAi({ cdpUrl: 'test' });
+    const second = await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     const firstIds = new Set(Object.keys(first.refs));
     expect(Object.keys(second.refs).some((ref) => firstIds.has(ref))).toBe(false);
     expect(await staleReason(refOf(first, 'Next'))).toBe('document-replaced');
@@ -132,14 +132,14 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
 
   it('refs after reload are document-replaced', async () => {
     await page.goto(`${base}/a`);
-    const before = await snapshotAi({ cdpUrl: 'test' });
+    const before = await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     await page.reload();
     expect(await staleReason(refOf(before, 'Next'))).toBe('document-replaced');
   });
 
   it('refs survive history.pushState', async () => {
     await page.goto(`${base}/a`);
-    const before = await snapshotAi({ cdpUrl: 'test' });
+    const before = await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     await page.evaluate(() => {
       history.pushState({}, '', '/a?step=2');
     });
@@ -153,7 +153,7 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
       `<button onclick="document.title='main'">Main</button><iframe id="ad" src="${base}/a"></iframe><iframe id="w" src="${base}/widget"></iframe>`,
     );
     await page.frameLocator('#w').getByRole('button').waitFor();
-    const snap = await snapshotAi({ cdpUrl: 'test' });
+    const snap = await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     expect(Object.keys(snap.refs).every((ref) => /^e\d+$/.test(ref))).toBe(true);
     await page.locator('#ad').evaluate((frame: HTMLIFrameElement, url) => {
       frame.src = url;
@@ -168,12 +168,12 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
   it('refs inside a navigated iframe are document-replaced and never click the new content', async () => {
     await page.setContent(`<iframe id="w" src="${base}/widget"></iframe>`);
     await page.frameLocator('#w').getByRole('button').waitFor();
-    const before = await snapshotAi({ cdpUrl: 'test' });
+    const before = await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     await page.locator('#w').evaluate((frame: HTMLIFrameElement, url) => {
       frame.src = url;
     }, `${base}/danger`);
     await page.frameLocator('#w').getByRole('button', { name: 'Delete account' }).waitFor();
-    await snapshotAi({ cdpUrl: 'test' });
+    await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     await page.evaluate(() => {
       document.title = 'untouched';
     });
@@ -184,7 +184,7 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
   it('refs in a removed iframe are frame-detached', async () => {
     await page.setContent(`<iframe id="w" src="${base}/widget"></iframe>`);
     await page.frameLocator('#w').getByRole('button').waitFor();
-    const before = await snapshotAi({ cdpUrl: 'test' });
+    const before = await snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
     await page.locator('#w').evaluate((frame) => {
       frame.remove();
     });
@@ -352,7 +352,7 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
           },
           [x, y],
         );
-        await snapshotAi({ cdpUrl: 'test', timeoutMs: 5000 }).catch((error: unknown) => {
+        await snapshotAi({ cdpUrl: 'test', timeoutMs: 5000, ssrfPolicy: ALLOW_LOCAL }).catch((error: unknown) => {
           expect(error).toBeInstanceOf(Error);
         });
       }

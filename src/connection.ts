@@ -35,6 +35,7 @@ import {
   assertCdpEndpointAllowed,
   resolveCdpEndpointPin,
   cdpEndpointAuthority,
+  describeCdpEndpointForError,
   getHeadersWithAuth,
   isPrivateNetworkAllowedByPolicy,
   scopeCdpPolicyToConfiguredEndpoint,
@@ -140,15 +141,12 @@ async function fetchJsonForCdp(
   configuredUrl: string,
   token: string | undefined,
 ): Promise<unknown> {
-  const fetchUrl = stripUrlCredentials(url);
   try {
     const headers = bearerHeadersFor(configuredUrl, url, token);
     return await fetchCdpJson(url, { timeoutMs, ssrfPolicy, configuredUrl, ...(headers ? { headers } : {}) });
-  } catch (err) {
+  } catch {
     if (process.env.DEBUG !== undefined && process.env.DEBUG !== '')
-      console.warn(
-        `[browserclaw] fetchJsonForCdp ${fetchUrl} failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      console.warn(`[browserclaw] CDP discovery request to ${describeCdpEndpointForError(url)} failed`);
     return null;
   }
 }
@@ -866,10 +864,7 @@ export async function connectBrowser(
 
   const dialHeaders = (targetUrl: string): Record<string, string> => {
     const headers: Record<string, string> = getHeadersWithAuth(targetUrl);
-    const bearer =
-      ownToken !== undefined
-        ? { Authorization: `Bearer ${ownToken}` }
-        : bearerHeadersFor(normalized, targetUrl, dialToken);
+    const bearer = bearerHeadersFor(normalized, targetUrl, dialToken);
     if (bearer !== undefined && !headers.Authorization) headers.Authorization = bearer.Authorization;
     return headers;
   };

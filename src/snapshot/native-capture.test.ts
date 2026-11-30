@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+
 import type { CDPSession, Locator, Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -49,7 +51,7 @@ function captureFixture(attach?: Promise<CDPSession>, documentRead?: Promise<unk
     return Promise.resolve({});
   });
   const detach = vi.fn().mockResolvedValue(undefined);
-  const session = { send, detach } as unknown as CDPSession;
+  const session = Object.assign(new EventEmitter(), { send, detach }) as unknown as CDPSession;
   const page = { context: () => ({ newCDPSession: () => attach ?? Promise.resolve(session) }) } as unknown as Page;
   const locator = { elementHandle: () => Promise.resolve({ evaluate, dispose }) } as unknown as Locator;
   const capture = () =>

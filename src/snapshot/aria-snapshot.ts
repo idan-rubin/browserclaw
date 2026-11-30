@@ -1,6 +1,5 @@
 import type { ElementHandle, Frame, Page } from 'playwright-core';
 
-import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
 import {
   getPageForTargetId,
   ensurePageState,
@@ -24,12 +23,14 @@ import type {
 
 import { captureAriaSnapshot } from './aria-capture.js';
 import { withSnapshotFrameGuard, withSnapshotNavigationRetry } from './capture-guard.js';
+import { withAllowedCapture } from './capture-policy.js';
 import { enrichSnapshotFromDom, mergeSnapshotWithEnrichment } from './dom-enrichment.js';
 import { finalizeSnapshot } from './finalize.js';
 import { captureNativeRoleSnapshot } from './native-capture.js';
 import { markNativeRefs } from './native-markers.js';
 import { axValue, type AXNode } from './native-tree.js';
 import { redactSensitiveAXNodeValues } from './sensitive-field-values.js';
+import { withStableFieldSensitivity } from './sensitivity-guard.js';
 
 interface SnapshotPageOptions {
   cdpUrl: string;
@@ -50,7 +51,6 @@ async function prepareSnapshotPage(opts: SnapshotPageOptions): Promise<Page> {
   const page = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: opts.ssrfPolicy });
   ensurePageState(page);
   opts.signal?.throwIfAborted();
-  if (opts.ssrfPolicy) await assertPageNavigationCompletedSafely({ ...opts, page, response: null });
   return page;
 }
 
@@ -174,10 +174,10 @@ export async function snapshotRole(
       opts.refsMode !== 'aria' && rootEntry?.info.role === 'iframe'
         ? await resolveRootContentFrame(page, rootEntry, Math.max(1, deadline - Date.now()), opts.signal)
         : undefined;
-    return await withSnapshotFrameGuard({
+    return await withAllowedCapture({
+      ...opts,
       page,
       frame: opts.refsMode === 'aria' ? undefined : (rootContent ?? frame ?? page.mainFrame()),
-      signal: opts.signal,
       timeoutMs: Math.max(1, deadline - Date.now()),
       run: async (assertCurrent, captureSignal) => {
         const sourceUrl = page.url();
@@ -315,10 +315,10 @@ export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number 
   return await withSnapshotAttempts(opts, timeoutMs, async (page, remainingMs) => {
     const registry = refRegistryFor(page);
     const frame = page.mainFrame();
-    return await withSnapshotFrameGuard({
+    return await withAllowedCapture({
+      ...opts,
       page,
       frame,
-      signal: opts.signal,
       timeoutMs: remainingMs,
       run: async (assertCurrent, captureSignal) => {
         const sourceUrl = page.url();
@@ -332,8 +332,12 @@ export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number 
             page,
             async (session) => {
               await session.send('Accessibility.enable');
-              const response = await session.send('Accessibility.getFullAXTree');
-              await redactSensitiveAXNodeValues(session, response.nodes);
+              assertCurrent();
+              const response = await withStableFieldSensitivity(session, async () => {
+                const response = await session.send('Accessibility.getFullAXTree');
+                await redactSensitiveAXNodeValues(session, response.nodes);
+                return response;
+              });
               assertCurrent();
               const nodes = formatAriaNodes(response.nodes, limit);
               const markable = nodes.flatMap((node) =>
