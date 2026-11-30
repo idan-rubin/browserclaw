@@ -1307,7 +1307,7 @@ export async function getChromeWebSocketEndpoint(
     );
     const filePathStyle = version?.['File-Path-Style'];
     if (filePathStyle === 'windows' || filePathStyle === 'posix') discovery.filePathStyle = filePathStyle;
-    return { url: normalized, lookup: pin?.lookup, ...discovery };
+    return { url: normalized, advertisedUrl: wsUrl, lookup: pin?.lookup, ...discovery };
   } finally {
     clearTimeout(timer);
   }

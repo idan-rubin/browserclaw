@@ -4,6 +4,7 @@ import os from 'node:os';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { BrowserClaw } from './browser.js';
 import { failPendingOnDisconnect } from './cdp-session.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
@@ -58,9 +59,12 @@ describe('WSL2 download paths', () => {
     expect(isLocalWsl2Browser('http://localhost:9222', socket)).toBe(true);
     expect(isLocalWsl2Browser(socket, socket)).toBe(true);
     expect(isLocalWsl2Browser('http://localhost:9222/team/cdp', socket)).toBe(false);
+    expect(isLocalWsl2Browser('http://localhost:9222/devtools/browser', socket)).toBe(false);
     expect(isLocalWsl2Browser('http://remote.example:9222', socket)).toBe(false);
     expect(isLocalWsl2Browser(socket, 'ws://remote.example:9222' + socketPath)).toBe(false);
     expect(isLocalWsl2Browser(socket, 'ws://localhost:9222/cdp')).toBe(false);
+    expect(isLocalWsl2Browser(socket, 'ws://localhost:9222/devtools/browser-gateway')).toBe(false);
+    expect(isLocalWsl2Browser(socket, 'ws://localhost:9222/devtools/browser/id/relay')).toBe(false);
     vi.spyOn(os, 'release').mockReturnValue('4.4.0-19041-Microsoft');
     expect(isLocalWsl2Browser(socket, socket)).toBe(false);
     vi.spyOn(os, 'version').mockReturnValue('Microsoft-standard');
@@ -248,6 +252,55 @@ describe('WSL2 download paths', () => {
       await cdp.close();
     }
   });
+
+  it.each([
+    {
+      label: 'a gateway that omits the port in its advertised browser URL',
+      opts: { advertisedBrowserUrl: 'ws://127.0.0.1' + socketPath, filePathStyle: 'windows' },
+      bareSocket: false,
+      expectWindows: false,
+    },
+    {
+      label: 'the bare browser WebSocket used by Chrome approval mode',
+      opts: { advertisedBrowserUrl: null },
+      bareSocket: true,
+      expectWindows: true,
+    },
+    {
+      label: 'a gateway that rejects the discovered socket and accepts the configured browser socket',
+      opts: { advertisedBrowserUrl: 'ws://127.0.0.1' + socketPath, handshakeStatuses: [404, 101] },
+      bareSocket: true,
+      expectWindows: false,
+    },
+  ])(
+    'uses the expected startup download path through BrowserClaw.connect for $label',
+    async ({ opts, bareSocket, expectWindows }) => {
+      wsl2();
+      convert.mockResolvedValue(windowsPath + '\n');
+      const cdp = await startConnectionCdpServer({ ...opts, gpuDevices: windowsGpu });
+      let browser: BrowserClaw | undefined;
+      try {
+        browser = await BrowserClaw.connect(
+          bareSocket ? cdp.httpUrl.replace('http:', 'ws:') + '/devtools/browser' : cdp.httpUrl,
+        );
+        const probed = cdp.frames.some(
+          (frame) => frame.method === 'SystemInfo.getInfo' && frame.sessionId === undefined,
+        );
+        expect(probed).toBe(expectWindows);
+        const startup = cdp.frames.find((frame) => frame.method === 'Browser.setDownloadBehavior');
+        const translated = expectWindows && process.platform !== 'win32';
+        expect(startup?.params).toHaveProperty('behavior', 'allowAndName');
+        expect(startup?.params).toHaveProperty(
+          'downloadPath',
+          translated ? windowsPath : expect.stringMatching(/[/\\]playwright-artifacts-[^/\\]+$/u),
+        );
+        expect(convert).toHaveBeenCalledTimes(translated ? 1 : 0);
+      } finally {
+        await browser?.stop();
+        await cdp.close();
+      }
+    },
+  );
 
   it('keeps the original path when Windows GPU metadata arrives after startup', async () => {
     wsl2();

@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import os from 'node:os';
 
-import { isLoopbackHost } from './chrome-launcher.js';
+import { isLoopbackHost, isWebSocketUrl } from './chrome-launcher.js';
 
-const chromeSocket = /^\/devtools\/browser\/[^/]+$/u;
+const chromeSocket = /^\/devtools\/browser(?:\/[^/]+)?$/u;
 const windowsAbsolutePath = /^(?:[a-z]:\\|\\\\)/iu;
 
 export function isLocalWsl2Browser(
@@ -21,7 +21,10 @@ export function isLocalWsl2Browser(
     return false;
   }
   const configured = new URL(configuredUrl);
-  if (!isLoopbackHost(configured.hostname) || (configured.pathname !== '/' && !chromeSocket.test(configured.pathname)))
+  if (
+    !isLoopbackHost(configured.hostname) ||
+    (configured.pathname !== '/' && !(isWebSocketUrl(configuredUrl) && chromeSocket.test(configured.pathname)))
+  )
     return false;
   const socketProtocol = configured.protocol.replace(/^http/u, 'ws');
   return [advertisedUrl, connectedUrl].every((url) => {

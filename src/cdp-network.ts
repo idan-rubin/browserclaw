@@ -11,6 +11,7 @@ const JSON_MAX_BYTES = 16 * 1024 * 1024;
 
 export interface CdpEndpoint {
   url: string;
+  advertisedUrl?: string;
   lookup?: PinnedHostname['lookup'];
   discoveryRedirected?: boolean;
   filePathStyle?: 'posix' | 'windows';

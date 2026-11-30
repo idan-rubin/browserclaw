@@ -19,6 +19,8 @@ export async function startConnectionCdpServer(
     gpuDevices?: { subSysId?: number }[];
     userAgent?: string;
     filePathStyle?: string;
+    /** A null URL models Chrome's approval mode, which disables HTTP discovery. */
+    advertisedBrowserUrl?: string | null;
     versionRedirect?: string;
     browserSocketRedirect?: string;
     browserAttachGate?: Promise<void>;
@@ -53,6 +55,11 @@ export async function startConnectionCdpServer(
     const port = (server.address() as AddressInfo).port;
     res.setHeader('content-type', 'application/json');
     httpPaths.push(req.url ?? '');
+    if (opts.advertisedBrowserUrl === null) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     if (opts.versionRedirect !== undefined && req.url === `${opts.httpBasePath ?? ''}/json/version`) {
       res.writeHead(302, { Location: opts.versionRedirect });
       res.end();
@@ -75,7 +82,8 @@ export async function startConnectionCdpServer(
     res.end(
       JSON.stringify({
         'File-Path-Style': opts.filePathStyle,
-        webSocketDebuggerUrl: `ws://127.0.0.1:${String(browserSocketPort ?? port)}/devtools/browser/fake`,
+        webSocketDebuggerUrl:
+          opts.advertisedBrowserUrl ?? `ws://127.0.0.1:${String(browserSocketPort ?? port)}/devtools/browser/fake`,
       }),
     );
   });

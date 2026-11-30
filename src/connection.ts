@@ -947,6 +947,7 @@ export async function connectBrowser(
           browser = await connectAt({
             url: normalized,
             lookup: configuredPin?.lookup,
+            advertisedUrl: endpoint.advertisedUrl,
             discoveryRedirected: endpoint.discoveryRedirected,
           });
         }

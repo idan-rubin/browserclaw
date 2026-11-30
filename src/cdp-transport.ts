@@ -41,7 +41,9 @@ export async function connectOverPinnedCdp(
     },
   });
   const networkLog = createCdpNetworkLog();
-  const directWsl = !redirected && isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.url, socket.url);
+  const directWsl =
+    !redirected &&
+    isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.advertisedUrl ?? endpoint.url, socket.url);
   let windowsBrowser = directWsl && endpoint.filePathStyle === 'windows';
   let queuedSend: Promise<void> | undefined;
   let onMessage: ConnectOverCDPTransport['onmessage'];
