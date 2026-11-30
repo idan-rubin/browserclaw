@@ -56,19 +56,24 @@ describe.each(captures)('%s document admission', (_name, capture) => {
     await expect(capture()).resolves.toMatchObject({ buffer: Buffer.from('fixture') });
   });
 
-  it('admits visible child frames before rendering', async () => {
-    const { page, frame, render } = fixture();
-    vi.spyOn(page, 'frames').mockReturnValue([frame, { ...frame, url: () => 'http://127.0.0.1/' }]);
-    await expect(capture()).rejects.toMatchObject({ name: 'InvalidBrowserNavigationUrlError' });
-    expect(render).not.toHaveBeenCalled();
-  });
+  it.each(['http://127.0.0.1/', 'blob:http://127.0.0.1/fixture'])(
+    'checks the network origin of %s before rendering',
+    async (url) => {
+      const { page, frame, render } = fixture();
+      vi.spyOn(page, 'frames').mockReturnValue([frame, { ...frame, url: () => url }]);
+      await expect(capture()).rejects.toMatchObject({ name: 'InvalidBrowserNavigationUrlError' });
+      expect(render).not.toHaveBeenCalled();
+    },
+  );
 });
 
-it('removes the original label overlay when an extension frame attaches during capture', async () => {
+it('removes the original label overlay when an extension and its blob frame attach during capture', async () => {
   const { page, render, overlay } = fixture();
   mocks.bounds.mockResolvedValue({ x: 5, y: 5, width: 20, height: 20 });
   render.mockImplementationOnce(() => {
-    page.emit('frameattached', { url: () => 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/panel.html' });
+    const origin = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+    page.emit('frameattached', { url: () => `${origin}/panel.html` });
+    page.emit('framenavigated', { url: () => `blob:${origin}/fixture` });
     return Promise.resolve(Buffer.from('changed'));
   });
   await expect(screenshotWithLabelsViaPlaywright({ cdpUrl, refs: ['e1'] })).resolves.toMatchObject({

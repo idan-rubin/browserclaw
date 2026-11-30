@@ -24,18 +24,10 @@ export async function assertCaptureFrameUrlAllowed(
   opts: { cdpUrl: string; ssrfPolicy?: SsrfPolicy; signal: AbortSignal },
 ): Promise<void> {
   opts.signal.throwIfAborted();
-  // Inline documents, extension resources and Chromium error pages have no network destination of their own.
-  if (
-    url === '' ||
-    /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(url) ||
-    url.startsWith('data:') ||
-    url.startsWith('blob:null/') ||
-    url.startsWith('chrome-extension://') ||
-    url.startsWith('chrome-error://chromewebdata/')
-  )
-    return;
+  const documentUrl = url.startsWith('blob:') ? url.slice('blob:'.length) : url;
+  if (!documentUrl.startsWith('http://') && !documentUrl.startsWith('https://')) return;
   await assertBrowserNavigationAllowed({
-    url: url.startsWith('blob:') ? url.slice('blob:'.length) : url,
+    url: documentUrl,
     ...withBrowserNavigationPolicy(opts.ssrfPolicy, {
       browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
     }),
