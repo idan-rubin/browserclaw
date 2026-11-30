@@ -64,11 +64,11 @@ describe.each(captures)('%s document admission', (_name, capture) => {
   });
 });
 
-it('removes the original label overlay when a child frame attaches during capture', async () => {
+it('removes the original label overlay when an extension frame attaches during capture', async () => {
   const { page, render, overlay } = fixture();
   mocks.bounds.mockResolvedValue({ x: 5, y: 5, width: 20, height: 20 });
   render.mockImplementationOnce(() => {
-    page.emit('frameattached', { url: () => 'about:blank' });
+    page.emit('frameattached', { url: () => 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/panel.html' });
     return Promise.resolve(Buffer.from('changed'));
   });
   await expect(screenshotWithLabelsViaPlaywright({ cdpUrl, refs: ['e1'] })).resolves.toMatchObject({

@@ -64,6 +64,31 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
     expect((await target.pdf()).subarray(0, 5).toString()).toBe('%PDF-');
   });
 
+  it('captures a page with an embedded Chromium PDF viewer', async () => {
+    await page.setContent('<p>Embedded document</p>');
+    const pdf = await page.pdf();
+    const documentUrl = 'https://localhost/document.pdf';
+    await page.route(documentUrl, (route) => route.fulfill({ contentType: 'application/pdf', body: pdf }));
+    await page.route('https://localhost/embedded', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<h1>Document preview</h1><iframe src="/document.pdf"></iframe>',
+      }),
+    );
+    await page.goto('https://localhost/embedded');
+    await expect
+      .poll(() =>
+        page
+          .frames()
+          .find((frame) => frame.parentFrame()?.url().startsWith('chrome-extension://'))
+          ?.url(),
+      )
+      .toBe(documentUrl);
+    const target = new CrawlPage('test', 'target', { allowedHostnames: ['localhost'] });
+    expect((await target.snapshot()).snapshot).toContain('Document preview');
+    expect((await target.screenshot()).subarray(1, 4).toString()).toBe('PNG');
+  });
+
   it('checks a network frame nested inside an inline document', async () => {
     await page.route('https://fixture.test/**', (route) =>
       route.fulfill({ contentType: 'text/html', body: '<p>Nested document</p>' }),

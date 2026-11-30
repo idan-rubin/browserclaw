@@ -24,12 +24,13 @@ export async function assertCaptureFrameUrlAllowed(
   opts: { cdpUrl: string; ssrfPolicy?: SsrfPolicy; signal: AbortSignal },
 ): Promise<void> {
   opts.signal.throwIfAborted();
-  // Inline and Chromium error documents have no network destination of their own.
+  // Inline documents, extension resources and Chromium error pages have no network destination of their own.
   if (
     url === '' ||
     /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(url) ||
     url.startsWith('data:') ||
     url.startsWith('blob:null/') ||
+    url.startsWith('chrome-extension://') ||
     url.startsWith('chrome-error://chromewebdata/')
   )
     return;

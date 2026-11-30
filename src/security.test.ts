@@ -630,6 +630,12 @@ describe('security.ts', () => {
       );
     });
 
+    it('rejects direct navigation to a Chromium extension resource', async () => {
+      await expect(
+        assertBrowserNavigationAllowed({ url: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/panel.html' }),
+      ).rejects.toThrow(InvalidBrowserNavigationUrlError);
+    });
+
     it('should reject ftp: protocol', async () => {
       await expect(assertBrowserNavigationAllowed({ url: 'ftp://ftp.playwright.dev' })).rejects.toThrow(
         'unsupported protocol',
