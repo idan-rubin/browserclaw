@@ -42,6 +42,8 @@ function wsl2(): void {
 const socketPath = '/devtools/browser/fake';
 const linuxPath = '/mnt/c/Q A/downloads';
 const windowsPath = 'C:\\Q A\\downloads';
+const linuxChrome = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/150.0.0.0';
+const windowsGpu = [{ subSysId: 0 }];
 const windowsChrome = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150.0.0.0';
 
 afterEach(() => {
@@ -71,6 +73,20 @@ describe('WSL2 download paths', () => {
     expect(isLocalWsl2Browser(socket, socket)).toBe(false);
   });
 
+  it('requires the same effective port and TLS at discovery and connection', () => {
+    wsl2();
+    const local = 'http://localhost:9222';
+    const socket = 'ws://127.0.0.1:9222' + socketPath;
+    const otherPort = 'ws://127.0.0.1:9223' + socketPath;
+    const tlsSocket = 'wss://127.0.0.1:9222' + socketPath;
+    expect(isLocalWsl2Browser(local, otherPort)).toBe(false);
+    expect(isLocalWsl2Browser(local, socket, otherPort)).toBe(false);
+    expect(isLocalWsl2Browser(local, tlsSocket)).toBe(false);
+    expect(isLocalWsl2Browser('https://localhost:9222', tlsSocket, socket)).toBe(false);
+    expect(isLocalWsl2Browser('https://localhost:443', 'wss://[::1]' + socketPath)).toBe(true);
+    expect(isLocalWsl2Browser('ws://localhost', 'ws://127.0.0.1:80' + socketPath)).toBe(true);
+  });
+
   it('keeps the original on a failed or empty conversion and preserves spaces', async () => {
     convert
       .mockImplementationOnce(() => {
@@ -86,70 +102,167 @@ describe('WSL2 download paths', () => {
   });
 
   it.each([
-    { label: 'local Windows Chrome', userAgent: windowsChrome, basePath: '', expected: windowsPath },
     {
-      label: 'local Windows Chrome through a root WebSocket URL',
-      userAgent: windowsChrome,
-      basePath: '',
-      ws: true,
+      label: 'Windows path style with a Linux user agent',
+      opts: { filePathStyle: 'windows', userAgent: linuxChrome },
       expected: windowsPath,
     },
     {
-      label: 'Windows Chrome behind a socket redirect',
-      userAgent: windowsChrome,
-      basePath: '',
-      redirect: '/gateway/socket',
+      label: 'POSIX path style with a Windows user agent',
+      opts: { filePathStyle: 'posix', userAgent: windowsChrome },
       expected: linuxPath,
     },
-    { label: 'local Linux Chrome', userAgent: 'HeadlessChrome/150.0.0.0', basePath: '', expected: linuxPath },
-    { label: 'Windows Chrome behind a gateway', userAgent: windowsChrome, basePath: '/team/cdp', expected: linuxPath },
-  ])(
-    'sends the download path through discovery for $label',
-    async ({ userAgent, basePath, ws, redirect, expected }) => {
-      wsl2();
-      convert.mockResolvedValue(windowsPath + '\n');
-      const cdp = await startConnectionCdpServer({
-        userAgent,
-        httpBasePath: basePath,
-        browserSocketRedirect: redirect,
-      });
-      try {
-        const endpoint = ws === true ? cdp.httpUrl.replace('http:', 'ws:') : cdp.httpUrl;
-        const { browser } = await connectBrowser(endpoint + basePath);
-        const startup = cdp.frames.filter((frame) => frame.method === 'Browser.setDownloadBehavior');
-        expect(startup).toHaveLength(1);
-        const settings = startup[0]?.params as { downloadPath?: string } | undefined;
-        const startupTranslated = expected === windowsPath && process.platform !== 'win32';
-        const localArtifacts = startupTranslated ? convert.mock.calls[0]?.[0] : settings?.downloadPath;
-        expect(localArtifacts).toMatch(/[/\\]playwright-artifacts-[^/\\]+$/u);
-        expect(typeof localArtifacts === 'string' && existsSync(localArtifacts)).toBe(true);
-        expect(settings).toMatchObject({
-          behavior: 'allowAndName',
-          downloadPath: startupTranslated ? windowsPath : localArtifacts,
-          eventsEnabled: true,
-        });
-        expect(convert).toHaveBeenCalledTimes(startupTranslated ? 1 : 0);
-        const session = await browser.newBrowserCDPSession();
-        convert.mockClear();
-        await session.send('Browser.setDownloadBehavior', {
-          behavior: 'allow',
-          downloadPath: linuxPath,
-          eventsEnabled: true,
-        });
-        const command = cdp.frames.filter((frame) => frame.method === 'Browser.setDownloadBehavior').at(-1);
-        expect(command?.params).toEqual({ behavior: 'allow', eventsEnabled: true, downloadPath: expected });
-        expect(convert).toHaveBeenCalledTimes(expected === windowsPath ? 1 : 0);
-      } finally {
-        await disconnectBrowser();
-        await cdp.close();
-      }
+    {
+      label: 'root WebSocket URL with Windows path style',
+      ws: 'root',
+      opts: { filePathStyle: 'windows' },
+      expected: windowsPath,
     },
-  );
+    {
+      label: 'discovery redirected to a gateway advertising a canonical browser socket',
+      opts: { versionRedirect: '/gateway/version', filePathStyle: 'windows', userAgent: windowsChrome },
+      expected: linuxPath,
+    },
+    {
+      label: 'WebSocket upgrade redirected to another canonical browser socket',
+      opts: { browserSocketRedirect: '/devtools/browser/other', filePathStyle: 'windows', userAgent: windowsChrome },
+      expected: linuxPath,
+    },
+    {
+      label: 'raw WebSocket redirected to a canonical socket with Windows GPU metadata',
+      ws: 'direct',
+      opts: { browserSocketRedirect: '/devtools/browser/other', gpuDevices: windowsGpu, userAgent: windowsChrome },
+      expected: linuxPath,
+    },
+    {
+      label: 'WebSocket upgrade redirected to a gateway socket',
+      opts: { browserSocketRedirect: '/gateway/socket', filePathStyle: 'windows', userAgent: windowsChrome },
+      expected: linuxPath,
+    },
+    {
+      label: 'gateway discovery with Windows path style',
+      opts: { httpBasePath: '/team/cdp', filePathStyle: 'windows', userAgent: windowsChrome },
+      expected: linuxPath,
+    },
+    {
+      label: 'raw browser socket with Windows GPU metadata and a Linux user agent',
+      ws: 'direct',
+      opts: { gpuDevices: windowsGpu, userAgent: linuxChrome },
+      expected: windowsPath,
+    },
+    {
+      label: 'raw browser socket with Linux GPU metadata and a Windows user agent',
+      ws: 'direct',
+      opts: { gpuDevices: [{}], userAgent: windowsChrome },
+      expected: linuxPath,
+    },
+    {
+      label: 'raw browser socket without platform metadata',
+      ws: 'direct',
+      opts: { userAgent: windowsChrome },
+      expected: linuxPath,
+    },
+    {
+      label: 'raw browser socket with unsupported SystemInfo',
+      ws: 'direct',
+      opts: {
+        userAgent: windowsChrome,
+        commandFailures: [{ method: 'SystemInfo.getInfo', message: 'Method not found' }],
+      },
+      expected: linuxPath,
+    },
+    {
+      label: 'older discovery response with only Windows GPU metadata',
+      opts: { gpuDevices: windowsGpu, userAgent: linuxChrome },
+      expected: windowsPath,
+    },
+    {
+      label: 'unsupported path style with Windows GPU metadata',
+      opts: { filePathStyle: 'unknown', gpuDevices: windowsGpu, userAgent: linuxChrome },
+      expected: windowsPath,
+    },
+  ])('sends the expected startup and session download paths for $label', async ({ opts, ws, expected }) => {
+    wsl2();
+    convert.mockResolvedValue(windowsPath + '\n');
+    const cdp = await startConnectionCdpServer(opts);
+    try {
+      const endpoint = ws === undefined ? cdp.httpUrl : cdp.httpUrl.replace('http:', 'ws:');
+      const { browser } = await connectBrowser(endpoint + (ws === 'direct' ? socketPath : (opts.httpBasePath ?? '')));
+      if (ws === 'direct') expect(cdp.httpPaths).not.toContain('/json/version');
+      if (opts.versionRedirect !== undefined) expect(cdp.httpPaths).toContain(opts.versionRedirect);
+      if (opts.browserSocketRedirect !== undefined) expect(cdp.handshakes).toBe(2);
+      const startup = cdp.frames.filter((frame) => frame.method === 'Browser.setDownloadBehavior');
+      expect(startup).toHaveLength(1);
+      if (opts.versionRedirect !== undefined || opts.browserSocketRedirect !== undefined) {
+        const beforeStartup = cdp.frames.slice(0, cdp.frames.indexOf(startup[0]));
+        expect(beforeStartup.some((frame) => frame.method === 'SystemInfo.getInfo')).toBe(false);
+      }
+      const settings = startup[0]?.params as { downloadPath?: string } | undefined;
+      const startupTranslated = expected === windowsPath && process.platform !== 'win32';
+      expect(convert).toHaveBeenCalledTimes(startupTranslated ? 1 : 0);
+      const localArtifacts = startupTranslated ? convert.mock.calls[0]?.[0] : settings?.downloadPath;
+      expect(localArtifacts).toMatch(/[/\\]playwright-artifacts-[^/\\]+$/u);
+      expect(typeof localArtifacts === 'string' && existsSync(localArtifacts)).toBe(true);
+      expect(settings).toEqual({
+        behavior: 'allowAndName',
+        downloadPath: startupTranslated ? windowsPath : localArtifacts,
+        eventsEnabled: true,
+      });
+      const session = await browser.newBrowserCDPSession();
+      convert.mockClear();
+      await session.send('Browser.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath: linuxPath,
+        eventsEnabled: true,
+      });
+      const command = cdp.frames.filter((frame) => frame.method === 'Browser.setDownloadBehavior').at(-1);
+      expect(command?.params).toEqual({ behavior: 'allow', eventsEnabled: true, downloadPath: expected });
+      expect(convert).toHaveBeenCalledTimes(expected === windowsPath ? 1 : 0);
+    } finally {
+      await disconnectBrowser();
+      await cdp.close();
+    }
+  });
+
+  it('keeps the original path when Windows GPU metadata arrives after startup', async () => {
+    wsl2();
+    convert.mockResolvedValue(windowsPath + '\n');
+    let release!: () => void;
+    const rootBrowserInfoGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cdp = await startConnectionCdpServer({
+      rootBrowserInfoGate,
+      gpuDevices: windowsGpu,
+      userAgent: windowsChrome,
+    });
+    try {
+      const { browser } = await connectBrowser(cdp.httpUrl.replace('http:', 'ws:') + socketPath);
+      expect(cdp.frames.some((frame) => frame.method === 'SystemInfo.getInfo' && frame.sessionId === undefined)).toBe(
+        true,
+      );
+      const startup = cdp.frames.find((frame) => frame.method === 'Browser.setDownloadBehavior');
+      const settings = startup?.params as { behavior?: string; downloadPath?: string } | undefined;
+      expect(settings?.behavior).toBe('allowAndName');
+      expect(settings?.downloadPath).toMatch(/[/\\]playwright-artifacts-[^/\\]+$/u);
+      release();
+      const session = await browser.newBrowserCDPSession();
+      await session.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: linuxPath });
+      const commands = cdp.frames.filter((frame) => frame.method === 'Browser.setDownloadBehavior');
+      expect(commands).toHaveLength(2);
+      expect(commands[1]?.params).toEqual({ behavior: 'allow', downloadPath: linuxPath });
+      expect(convert).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await disconnectBrowser();
+      await cdp.close();
+    }
+  }, 10_000);
 
   it.each([false, true])('preserves queued command order and honors disconnect=%s', async (disconnect) => {
     wsl2();
     convert.mockResolvedValue(windowsPath + '\n');
-    const cdp = await startConnectionCdpServer({ userAgent: windowsChrome });
+    const cdp = await startConnectionCdpServer({ gpuDevices: windowsGpu });
     try {
       const browser = await connectOverPinnedCdp(
         { url: cdp.httpUrl.replace('http:', 'ws:') + socketPath },

@@ -27,11 +27,17 @@ export async function connectOverPinnedCdp(
   opts: { timeoutMs: number; headers?: Record<string, string>; configuredUrl?: string },
 ): Promise<Browser> {
   const deadline = Date.now() + Math.max(1, opts.timeoutMs);
-  const socket = await openPinnedCdpSocket(endpoint, { ...opts, playwrightDefaults: true });
+  let redirected = endpoint.discoveryRedirected === true;
+  const socket = await openPinnedCdpSocket(endpoint, {
+    ...opts,
+    playwrightDefaults: true,
+    onRedirect: () => {
+      redirected = true;
+    },
+  });
   const networkLog = createCdpNetworkLog();
-  let checkBrowserVersion = isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.url, socket.url);
-  let versionCommandId: number | undefined;
-  let windowsBrowser = false;
+  const directWsl = !redirected && isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.url, socket.url);
+  let windowsBrowser = directWsl && endpoint.filePathStyle === 'windows';
   let queuedSend: Promise<void> | undefined;
   let onMessage: ConnectOverCDPTransport['onmessage'];
   let onClose: ConnectOverCDPTransport['onclose'];
@@ -120,13 +126,6 @@ export async function connectOverPinnedCdp(
   };
   const forward = (message: object): void => {
     const command = record(message);
-    if (
-      checkBrowserVersion &&
-      command?.method === 'Browser.getVersion' &&
-      command.sessionId === undefined &&
-      typeof command.id === 'number'
-    )
-      versionCommandId ??= command.id;
     const params =
       windowsBrowser && command?.method === 'Browser.setDownloadBehavior' ? record(command.params) : undefined;
     const path = params?.downloadPath;
@@ -196,10 +195,11 @@ export async function connectOverPinnedCdp(
     params?: object,
     sessionId?: string,
     onReply?: (message: Record<string, unknown>) => void,
-  ): void => {
+  ): number => {
     const id = nextInternalId--;
     socket.send(JSON.stringify({ id, method, ...(sessionId !== undefined ? { sessionId } : {}), params }));
     if (onReply) internalReplies.set(id, onReply);
+    return id;
   };
   const popupFence = createPopupFence({
     send: (method, params, sessionId) =>
@@ -232,12 +232,6 @@ export async function connectOverPinnedCdp(
         internalReplies.delete(message.id);
         reply?.(message);
         return;
-      }
-      if (versionCommandId !== undefined && message.id === versionCommandId && message.sessionId === undefined) {
-        const userAgent = record(message.result)?.userAgent;
-        windowsBrowser = typeof userAgent === 'string' && userAgent.includes('Windows NT');
-        checkBrowserVersion = false;
-        versionCommandId = undefined;
       }
       if (typeof message.id === 'number') pendingSessionCommands.delete(message.id);
       if (initializing && message.method === 'Target.attachedToTarget') {
@@ -302,6 +296,25 @@ export async function connectOverPinnedCdp(
     notifyClose(error.message);
   });
   try {
+    if (directWsl && endpoint.filePathStyle === undefined) {
+      windowsBrowser = await new Promise<boolean>((resolve) => {
+        const id = sendInternal('SystemInfo.getInfo', undefined, undefined, (reply) => {
+          clearTimeout(timer);
+          const devices = record(record(reply.result)?.gpu)?.devices;
+          // CDP exposes GPU subsystem IDs only on Windows, including on software adapters.
+          resolve(
+            Array.isArray(devices) && devices.some((device: unknown) => typeof record(device)?.subSysId === 'number'),
+          );
+        });
+        const timer = setTimeout(
+          () => {
+            internalReplies.delete(id);
+            resolve(false);
+          },
+          Math.max(1, Math.min(1000, Math.floor((deadline - Date.now()) / 2))),
+        );
+      });
+    }
     const browser = await chromium.connectOverCDP(transport, { timeout: Math.max(1, deadline - Date.now()) });
     cdpNetworkLogs.set(browser, networkLog);
     popupFence.bind(browser);

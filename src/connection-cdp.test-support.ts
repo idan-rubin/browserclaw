@@ -16,11 +16,15 @@ export async function startConnectionCdpServer(
     attachGate?: Promise<void>;
     onAttach?: () => void;
     browserCommandLine?: string;
+    gpuDevices?: { subSysId?: number }[];
     userAgent?: string;
+    filePathStyle?: string;
+    versionRedirect?: string;
     browserSocketRedirect?: string;
     browserAttachGate?: Promise<void>;
     onBrowserAttach?: () => void;
     onBrowserInfo?: () => void;
+    rootBrowserInfoGate?: Promise<void>;
     disconnectOnBrowserInfo?: boolean;
     handshakeStatuses?: readonly number[];
     /** Hold every WebSocket upgrade this long, as a browser that starts on connect does. */
@@ -49,6 +53,11 @@ export async function startConnectionCdpServer(
     const port = (server.address() as AddressInfo).port;
     res.setHeader('content-type', 'application/json');
     httpPaths.push(req.url ?? '');
+    if (opts.versionRedirect !== undefined && req.url === `${opts.httpBasePath ?? ''}/json/version`) {
+      res.writeHead(302, { Location: opts.versionRedirect });
+      res.end();
+      return;
+    }
     if (req.url === `${opts.httpBasePath ?? ''}/json/list`) {
       opts.onList?.();
       void Promise.resolve(opts.listGate).then(() => {
@@ -65,6 +74,7 @@ export async function startConnectionCdpServer(
     }
     res.end(
       JSON.stringify({
+        'File-Path-Style': opts.filePathStyle,
         webSocketDebuggerUrl: `ws://127.0.0.1:${String(browserSocketPort ?? port)}/devtools/browser/fake`,
       }),
     );
@@ -176,13 +186,18 @@ export async function startConnectionCdpServer(
               protocolVersion: '1.3',
             }
           : message.method === 'SystemInfo.getInfo'
-            ? { commandLine: opts.browserCommandLine ?? '/test/chrome' }
+            ? { commandLine: opts.browserCommandLine ?? '/test/chrome', gpu: { devices: opts.gpuDevices } }
             : message.method === 'Target.attachToBrowserTarget'
               ? { sessionId: `metadata-session-${String(++browserSessions)}` }
               : message.method === 'Target.getTargetInfo'
                 ? { targetInfo: { targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.com/' } }
                 : {};
-      socket.send(JSON.stringify({ id: message.id, sessionId: message.sessionId, result }));
+      const reply = JSON.stringify({ id: message.id, sessionId: message.sessionId, result });
+      if (message.method === 'SystemInfo.getInfo' && message.sessionId === undefined && opts.rootBrowserInfoGate) {
+        void opts.rootBrowserInfoGate.then(() => {
+          socket.send(reply);
+        });
+      } else socket.send(reply);
     });
   });
   await new Promise<void>((resolve) => server.listen(opts.port ?? 0, '127.0.0.1', resolve));

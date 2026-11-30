@@ -25,7 +25,9 @@ describe('headless passkey guard through a real CDP connection', () => {
     const cdp = await startConnectionCdpServer({ browserCommandLine });
     try {
       const { browser } = await connectBrowser(cdp.httpUrl);
-      expect(cdp.frames.some((frame) => frame.method === 'SystemInfo.getInfo')).toBe(true);
+      expect(
+        cdp.frames.some((frame) => frame.method === 'SystemInfo.getInfo' && typeof frame.sessionId === 'string'),
+      ).toBe(true);
       const get = vi.fn(() => Promise.resolve('native get'));
       const create = vi.fn(() => Promise.resolve('native create'));
       class Credentials {
@@ -122,7 +124,9 @@ describe('headless passkey guard through a real CDP connection', () => {
 
   it('keeps credentials from a failed CDP mode probe out of its warning', async () => {
     const cdp = await startConnectionCdpServer({
-      commandFailures: [{ method: 'SystemInfo.getInfo', message: 'failed for http://user:secret@localhost/' }],
+      commandFailures: [
+        { method: 'SystemInfo.getInfo', message: 'failed for http://user:secret@localhost/', sessionOnly: true },
+      ],
     });
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
@@ -157,7 +161,9 @@ describe('headless passkey guard through a real CDP connection', () => {
       await vi.waitFor(() => {
         expect(cdp.frames.some((frame) => frame.method === 'Target.detachFromTarget')).toBe(true);
       });
-      expect(cdp.frames.some((frame) => frame.method === 'SystemInfo.getInfo')).toBe(false);
+      expect(
+        cdp.frames.some((frame) => frame.method === 'SystemInfo.getInfo' && typeof frame.sessionId === 'string'),
+      ).toBe(false);
     } finally {
       release();
       await cdp.close();
@@ -165,7 +171,7 @@ describe('headless passkey guard through a real CDP connection', () => {
   }, 10_000);
 
   it('rejects a browser that disconnects during initialization instead of returning the dead adapter', async () => {
-    const cdp = await startConnectionCdpServer({ disconnectOnBrowserInfo: true });
+    const cdp = await startConnectionCdpServer({ filePathStyle: 'posix', disconnectOnBrowserInfo: true });
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       await expect(connectBrowser(cdp.httpUrl)).rejects.toThrow('Browser disconnected while connecting.');

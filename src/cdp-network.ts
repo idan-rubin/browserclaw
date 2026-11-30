@@ -12,6 +12,8 @@ const JSON_MAX_BYTES = 16 * 1024 * 1024;
 export interface CdpEndpoint {
   url: string;
   lookup?: PinnedHostname['lookup'];
+  discoveryRedirected?: boolean;
+  filePathStyle?: 'posix' | 'windows';
 }
 
 export function cdpMessageText(raw: RawData): string {
@@ -77,6 +79,7 @@ interface CdpRequestOptions {
   ssrfPolicy?: SsrfPolicy;
   configuredUrl?: string;
   lookup?: PinnedHostname['lookup'];
+  onRedirect?: () => void;
 }
 
 function authority(url: string): string {
@@ -170,6 +173,7 @@ export async function fetchCdpJson(url: string, opts: CdpRequestOptions): Promis
         request.end();
       });
       if ('data' in result) return result.data;
+      opts.onRedirect?.();
       current = checkedRedirect(current, result.location);
     }
     throw new Error('CDP HTTP redirect limit exceeded');
@@ -189,7 +193,7 @@ export function closeCdpSocket(socket: WebSocket): void {
 /** Follow only same-authority redirects, checking before constructing the next socket. */
 export async function openPinnedCdpSocket(
   endpoint: CdpEndpoint,
-  opts: { timeoutMs: number; headers?: Record<string, string>; playwrightDefaults?: boolean },
+  opts: { timeoutMs: number; headers?: Record<string, string>; playwrightDefaults?: boolean; onRedirect?: () => void },
 ): Promise<WebSocket> {
   const deadline = Date.now() + Math.max(1, opts.timeoutMs);
   let current = endpoint.url;
@@ -234,6 +238,7 @@ export async function openPinnedCdpSocket(
       });
     });
     if (result instanceof WebSocket) return result;
+    opts.onRedirect?.();
     current = checkedRedirect(current, result.location);
   }
   throw new Error('CDP WebSocket redirect limit exceeded');

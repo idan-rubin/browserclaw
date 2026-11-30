@@ -944,7 +944,11 @@ export async function connectBrowser(
             endpoint.url === normalized
           )
             throw connectErr;
-          browser = await connectAt({ url: normalized, lookup: configuredPin?.lookup });
+          browser = await connectAt({
+            url: normalized,
+            lookup: configuredPin?.lookup,
+            discoveryRedirected: endpoint.discoveryRedirected,
+          });
         }
         if (isCancelled()) {
           connectionAttempt.retired = { browser, cdpUrl: normalized };

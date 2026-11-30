@@ -720,7 +720,7 @@ await page.storageClear('session');
 
 ### Downloads
 
-When BrowserClaw runs in WSL2 and connects directly to Windows Chrome over loopback, it uses `wslpath` to translate Playwright’s temporary download directory for Chrome. Pass your usual WSL paths to `download` and `waitForDownload`.
+When BrowserClaw runs in WSL2 and connects directly to Windows Chrome over loopback, it uses `wslpath` to translate Playwright’s temporary download directory for Chrome. Pass your usual WSL paths to `download` and `waitForDownload`. BrowserClaw keeps the original path if CDP discovery or the WebSocket connection redirects, or if Chromium’s native metadata cannot identify Windows.
 
 ```typescript
 // Click a download link and save the file

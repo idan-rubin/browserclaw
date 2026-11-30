@@ -19,9 +19,15 @@ export function isLocalWsl2Browser(
   const configured = new URL(configuredUrl);
   if (!isLoopbackHost(configured.hostname) || (configured.pathname !== '/' && !chromeSocket.test(configured.pathname)))
     return false;
+  const socketProtocol = configured.protocol.replace(/^http/u, 'ws');
   return [advertisedUrl, connectedUrl].every((url) => {
     const socket = new URL(url);
-    return isLoopbackHost(socket.hostname) && chromeSocket.test(socket.pathname);
+    return (
+      socket.protocol === socketProtocol &&
+      socket.port === configured.port &&
+      isLoopbackHost(socket.hostname) &&
+      chromeSocket.test(socket.pathname)
+    );
   });
 }
 
