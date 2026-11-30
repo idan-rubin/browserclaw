@@ -1,4 +1,3 @@
-import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
 import {
   getPageForTargetId,
   ensurePageState,
@@ -10,7 +9,8 @@ import { NavigationRaceError, SnapshotHydrationError } from '../errors.js';
 import type { SnapshotResult, SnapshotOptions, SsrfPolicy } from '../types.js';
 
 import { captureAriaSnapshot } from './aria-capture.js';
-import { withSnapshotFrameGuard, withSnapshotNavigationRetry } from './capture-guard.js';
+import { withSnapshotNavigationRetry } from './capture-guard.js';
+import { withAllowedCapture } from './capture-policy.js';
 
 const DEFAULT_HYDRATION_BUDGET_MS = 5000;
 const HYDRATION_POLL_INTERVAL_MS = 250;
@@ -44,15 +44,6 @@ export async function snapshotAi(opts: {
     });
     ensurePageState(page);
     opts.signal?.throwIfAborted();
-    if (opts.ssrfPolicy) {
-      await assertPageNavigationCompletedSafely({
-        cdpUrl: opts.cdpUrl,
-        page,
-        response: null,
-        ssrfPolicy: opts.ssrfPolicy,
-        targetId: opts.targetId,
-      });
-    }
     return page;
   };
   const firstPage = await getPageForTargetId({
@@ -81,10 +72,10 @@ export async function snapshotAi(opts: {
         // Checked after the lock wait, so the check covers the document this attempt captures.
         const page = await preparePage();
         const initialUrl = page.url();
-        return await withSnapshotFrameGuard({
+        return await withAllowedCapture({
+          ...opts,
           page,
           sourceUrl: initialUrl,
-          signal: opts.signal,
           timeoutMs: Math.max(1, deadline - Date.now()),
           run: async (assertCurrent, captureSignal) => {
             for (;;) {

@@ -3,7 +3,13 @@ import https from 'node:https';
 
 import WebSocket, { type RawData } from 'ws';
 
-import { getHeadersWithAuth, resolveCdpEndpointPin, stripUrlCredentials } from './security.js';
+import {
+  cdpEndpointAuthority,
+  getHeadersWithAuth,
+  parseCdpUrl,
+  resolveCdpEndpointPin,
+  stripUrlCredentials,
+} from './security.js';
 import type { PinnedHostname, SsrfPolicy } from './types.js';
 
 const MAX_REDIRECTS = 10;
@@ -83,15 +89,10 @@ interface CdpRequestOptions {
   onRedirect?: () => void;
 }
 
-function authority(url: string): string {
-  const parsed = new URL(url);
-  const secure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
-  return `${secure ? 'tls' : 'plain'}://${parsed.hostname}:${parsed.port || (secure ? '443' : '80')}`;
-}
-
 function checkedRedirect(original: string, location: string): string {
-  const redirected = new URL(location, original).toString();
-  if (authority(original) !== authority(redirected)) throw new Error('CDP redirect changed authority');
+  const redirected = parseCdpUrl(location, original).href;
+  if (cdpEndpointAuthority(original) !== cdpEndpointAuthority(redirected))
+    throw new Error('CDP redirect changed authority');
   return redirected;
 }
 
@@ -120,7 +121,7 @@ export async function fetchCdpJson(url: string, opts: CdpRequestOptions): Promis
           )
         )?.lookup;
       controller.signal.throwIfAborted();
-      const parsed = new URL(stripUrlCredentials(current));
+      const parsed = parseCdpUrl(stripUrlCredentials(current));
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
         throw new Error('CDP HTTP endpoint requires HTTP(S)');
       const result = await new Promise<{ location: string } | { data: unknown }>((resolve, reject) => {
@@ -202,7 +203,7 @@ export async function openPinnedCdpSocket(
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('CDP WebSocket handshake timed out');
-    const parsed = new URL(current);
+    const parsed = parseCdpUrl(current);
     if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') throw new Error('CDP socket requires WS(S)');
     const result = await new Promise<WebSocket | { location: string }>((resolve, reject) => {
       const socket = new WebSocket(stripUrlCredentials(current), {

@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import type { Page, Download } from 'playwright-core';
@@ -15,6 +14,7 @@ import {
   bumpDownloadArmId,
 } from '../connection.js';
 import {
+  DEFAULT_BROWSER_TMP_DIR,
   DEFAULT_DOWNLOAD_DIR,
   assertBrowserNavigationResultAllowed,
   assertSafeOutputPath,
@@ -22,6 +22,7 @@ import {
   writeViaSiblingTempPath,
   sanitizeUntrustedFileName,
 } from '../security.js';
+import { ensureBrowserStagingDirectory } from '../staging-directory.js';
 import type { DownloadResult, PageState, SsrfPolicy } from '../types.js';
 
 import { assertInteractionNavigationCompletedSafely, withPageNavigationRequestGuard } from './navigation.js';
@@ -250,7 +251,7 @@ export function armNavigationDownloadCapture(
         grace.clear();
       }
       await assertNavigationDownloadUrlAllowed(download, navigationUrl, ssrfPolicy, cdpUrl);
-      await mkdir(DEFAULT_DOWNLOAD_DIR, { recursive: true });
+      ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'downloads');
       return await saveDownloadPayload(
         download,
         buildManagedDownloadPath(download.suggestedFilename() || 'download.bin'),
@@ -389,7 +390,7 @@ export async function waitForDownloadViaPlaywright(opts: {
         // never the process CWD with a page-controlled filename (overwrite risk).
         let savePath: string;
         if (opts.path === undefined) {
-          await mkdir(DEFAULT_DOWNLOAD_DIR, { recursive: true });
+          ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'downloads');
           savePath = buildManagedDownloadPath(download.suggestedFilename() || 'download.bin');
         } else {
           savePath = opts.path;

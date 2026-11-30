@@ -1,5 +1,5 @@
 // Adapted from ego lite (MIT): src/page-model.ts
-import type { ElementHandle, Frame, Page } from 'playwright-core';
+import type { ElementHandle, Frame, JSHandle, Page } from 'playwright-core';
 
 import type { RefCapture, RefRegistry } from '../ref-registry.js';
 import {
@@ -123,36 +123,69 @@ function boxesMatch(box: Rect, rect: Rect): boolean {
   );
 }
 
+const childFramesByDocument = new WeakMap<JSHandle<Document>, Map<string, WeakRef<Frame>>>();
+
 /** Map each line to the frame that owns it, following iframe lines into their content frames. */
 async function mapFrames(
   page: Page,
   lines: CaptureLine[],
   race: <T>(work: Promise<T>, onLate?: (value: T) => void) => Promise<T>,
 ): Promise<void> {
-  const stack: { indent: number; frame?: Frame }[] = [];
-  for (const line of lines) {
-    while (stack.length > 0 && stack[stack.length - 1].indent >= line.indent) stack.pop();
-    line.frame = stack.length > 0 ? stack[stack.length - 1].frame : page.mainFrame();
-    if (line.parsed?.role !== 'iframe') continue;
-    let child: Frame | undefined;
-    const owner = line.frame;
-    const pwRef = line.pwRef;
-    if (owner && pwRef !== undefined) {
-      const handle = await race(owner.$(`:root >> aria-ref=${pwRef}`), (late) => {
-        void late?.dispose();
-      });
-      try {
-        child = (await race(handle?.contentFrame() ?? Promise.resolve(null))) ?? undefined;
-      } finally {
-        await handle?.dispose().catch((error: unknown) => {
-          console.warn(
-            `[browserclaw] could not release an iframe handle (${error instanceof Error ? error.name : 'error'})`,
-          );
-        });
-      }
-    }
-    stack.push({ indent: line.indent, frame: child });
+  interface FrameLines {
+    indent: number;
+    ref?: string;
+    lines: CaptureLine[];
+    children: FrameLines[];
   }
+  const root: FrameLines = { indent: -1, lines: [], children: [] };
+  const stack = [root];
+  for (const [index, line] of lines.entries()) {
+    while (stack.length > 1 && stack[stack.length - 1].indent >= line.indent) stack.pop();
+    const owner = stack[stack.length - 1];
+    owner.lines.push(line);
+    if (line.parsed?.role !== 'iframe' || (lines[index + 1]?.indent ?? -1) <= line.indent) continue;
+    const child: FrameLines = { indent: line.indent, ref: line.pwRef, lines: [], children: [] };
+    owner.children.push(child);
+    stack.push(child);
+  }
+  const bind = async (scope: FrameLines, frame: Frame): Promise<void> => {
+    for (const line of scope.lines) line.frame = frame;
+    if (scope.children.length === 0) return;
+    const { doc } = await refRegistryFor(page).documentEpoch(frame, race);
+    const previous = childFramesByDocument.get(doc);
+    const current = new Map<string, WeakRef<Frame>>();
+    childFramesByDocument.set(doc, current);
+    await Promise.all(
+      scope.children.map(async (child) => {
+        if (child.ref === undefined) return;
+        const cached = previous?.get(child.ref)?.deref();
+        if (cached && !cached.isDetached() && cached.parentFrame() === frame) {
+          current.set(child.ref, new WeakRef(cached));
+          await bind(child, cached);
+          return;
+        }
+        const handle = await race(frame.$(`:root >> aria-ref=${child.ref}`), (late) => {
+          void late?.dispose();
+        });
+        if (!handle) return;
+        let content: Frame | null;
+        try {
+          content = await race(handle.contentFrame());
+        } finally {
+          await handle.dispose().catch((error: unknown) => {
+            console.warn(
+              `[browserclaw] could not release an iframe handle (${error instanceof Error ? error.name : 'error'})`,
+            );
+          });
+        }
+        if (content) {
+          current.set(child.ref, new WeakRef(content));
+          await bind(child, content);
+        }
+      }),
+    );
+  };
+  await bind(root, page.mainFrame());
 }
 
 /** Give each line a registry id: Playwright refs as `aria` entries, ref-less interactive lines as `role` entries. */
@@ -163,10 +196,13 @@ async function registerLines(
   race: <T>(work: Promise<T>, onLate?: (value: T) => void) => Promise<T>,
 ): Promise<void> {
   const epochs = new Map<Frame, number>();
-  for (const line of lines) {
-    if (line.frame && !epochs.has(line.frame))
-      epochs.set(line.frame, (await registry.documentEpoch(line.frame, race)).epoch);
-  }
+  const frames = new Set<Frame>();
+  for (const { frame } of lines) if (frame) frames.add(frame);
+  await Promise.all(
+    Array.from(frames, async (frame) => {
+      epochs.set(frame, (await registry.documentEpoch(frame, race)).epoch);
+    }),
+  );
   const groups = new Map<string, { frame: Frame; role: string; name?: string; lines: CaptureLine[] }>();
   const frameIds = new Map<Frame, number>();
   const ancestors: CaptureLine[] = [];

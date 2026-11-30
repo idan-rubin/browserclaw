@@ -370,7 +370,7 @@ export const OPTION_SPECS = {
   },
   'page.setHttpCredentials': {
     call: 'page.setHttpCredentials(options)',
-    args: [keys<HttpCredentials>({ username: '?', password: '?', clear: '?' })],
+    args: [keys<HttpCredentials>({ username: '?', password: '?', origin: '?', clear: '?' })],
   },
   'page.setGeolocation': {
     call: 'page.setGeolocation(options)',

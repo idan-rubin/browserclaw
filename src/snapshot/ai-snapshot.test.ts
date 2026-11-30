@@ -68,6 +68,7 @@ function makeMockPage(urls: string[]): Page {
   return Object.assign(new EventEmitter(), {
     url: () => urls[Math.min(i++, urls.length - 1)] ?? '',
     mainFrame: () => main,
+    frames: () => [main],
   }) as unknown as Page;
 }
 
@@ -88,7 +89,7 @@ describe('snapshotAi hydration retry', () => {
     expect(result.refs).toEqual({});
   });
 
-  it('captures once more after a same-URL navigation and gives up when the second capture races too', async () => {
+  it('retries a child frame change and identifies it if it happens during both attempts', async () => {
     const page = makeMockPage(['https://example.test/']);
     mockGetPageForTargetId.mockResolvedValue(page);
     mockTakeAiSnapshotText.mockImplementationOnce(() => {
@@ -106,7 +107,10 @@ describe('snapshotAi hydration retry', () => {
       (page as unknown as EventEmitter).emit('framenavigated', {});
       return Promise.resolve('- button "Old" [ref=e1]');
     });
-    await expect(snapshotAi({ cdpUrl: 'http://localhost:9222' })).rejects.toBeInstanceOf(NavigationRaceError);
+    await expect(snapshotAi({ cdpUrl: 'http://localhost:9222' })).rejects.toMatchObject({
+      name: 'NavigationRaceError',
+      message: 'A child frame changed during capture. Retry to capture the updated frames.',
+    });
     expect(mockTakeAiSnapshotText).toHaveBeenCalledTimes(2);
     expect(commits()).toBe(0);
   });

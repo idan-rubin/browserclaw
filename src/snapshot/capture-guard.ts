@@ -10,6 +10,7 @@ const COMMIT_RACE = /Execution context was destroyed|Frame was detached|Cannot f
 export async function withSnapshotFrameGuard<T>(opts: {
   page: Page;
   frame?: Frame;
+  abortOnNavigation?: boolean;
   timeoutMs?: number;
   sourceUrl?: string;
   signal?: AbortSignal;
@@ -18,22 +19,33 @@ export async function withSnapshotFrameGuard<T>(opts: {
   const sourceUrl = opts.sourceUrl ?? opts.page.url();
   const deadline = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
   let current = true;
+  let changedFrame: Frame | undefined;
   const documentChanged = new AbortController();
   const captureSignal = opts.signal ? AbortSignal.any([opts.signal, documentChanged.signal]) : documentChanged.signal;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: () => void = () => undefined;
-  const raceError = (cause?: unknown) =>
-    new NavigationRaceError({ fromUrl: sourceUrl, toUrl: opts.page.url(), ...(cause === undefined ? {} : { cause }) });
+  const raceError = (cause?: unknown) => {
+    const toUrl = opts.page.url();
+    let message: string | undefined;
+    if (changedFrame && changedFrame !== opts.page.mainFrame())
+      message = 'A child frame changed during capture. Retry to capture the updated frames.';
+    else if (changedFrame && sourceUrl === toUrl)
+      message = 'The main document changed at the same URL during capture. Retry the capture.';
+    return new NavigationRaceError({ fromUrl: sourceUrl, toUrl, message, cause });
+  };
   const onFrameChanged = (frame: Frame) => {
-    if (opts.frame && frame !== opts.frame && frame !== opts.page.mainFrame()) return;
+    const main = opts.page.mainFrame();
+    if (opts.frame && frame !== opts.frame && frame !== main) return;
+    if (!changedFrame || frame === main) changedFrame = frame;
     current = false;
-    documentChanged.abort(raceError());
+    if (opts.abortOnNavigation !== false) documentChanged.abort(raceError());
   };
   const assertCurrent = () => {
     opts.signal?.throwIfAborted();
     if (!current || opts.frame?.isDetached() === true) throw raceError();
     if (deadline !== undefined && Date.now() >= deadline) throw new Error('Browser snapshot capture timed out.');
   };
+  if (!opts.frame) opts.page.on('frameattached', onFrameChanged);
   opts.page.on('framenavigated', onFrameChanged);
   opts.page.on('framedetached', onFrameChanged);
   try {
@@ -54,10 +66,12 @@ export async function withSnapshotFrameGuard<T>(opts: {
       Promise.resolve().then(async () => {
         assertCurrent();
         try {
-          return await opts.run(assertCurrent, captureSignal);
+          const result = await opts.run(assertCurrent, captureSignal);
+          assertCurrent();
+          return result;
         } catch (error) {
           if (opts.signal?.aborted === true || error instanceof NavigationRaceError) throw error;
-          if (documentChanged.signal.aborted) throw raceError(error);
+          if (!current) throw raceError(error);
           throw error;
         }
       }),
@@ -67,7 +81,9 @@ export async function withSnapshotFrameGuard<T>(opts: {
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             current = false;
-            reject(new Error('Browser snapshot capture timed out.'));
+            const error = new Error('Browser snapshot capture timed out.');
+            documentChanged.abort(error);
+            reject(error);
           }, opts.timeoutMs);
         }),
       );
@@ -77,6 +93,7 @@ export async function withSnapshotFrameGuard<T>(opts: {
     current = false;
     clearTimeout(timer);
     opts.signal?.removeEventListener('abort', onAbort);
+    if (!opts.frame) opts.page.off('frameattached', onFrameChanged);
     opts.page.off('framenavigated', onFrameChanged);
     opts.page.off('framedetached', onFrameChanged);
   }

@@ -3,7 +3,6 @@ import { lookup as dnsLookupCb } from 'node:dns';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { lstat, realpath, rename, rm } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { tmpdir } from 'node:os';
 import { resolve, normalize, dirname, basename, join, sep, relative, isAbsolute as pathIsAbsolute } from 'node:path';
 
 import * as ipaddr from 'ipaddr.js';
@@ -18,24 +17,14 @@ import {
   sanitizeUntrustedFileName,
 } from './file-safety.js';
 import { assertConfinedFilePath } from './path-confinement.js';
+import { resolveBrowserStagingRoot } from './staging-directory.js';
 import type { SsrfPolicy, PinnedHostname } from './types.js';
 
 export { sanitizeUntrustedFileName } from './file-safety.js';
 
 // ── Default temp directories for downloads/uploads ──
 
-function resolveDefaultBrowserTmpDir(): string {
-  try {
-    if (process.platform === 'linux' || process.platform === 'darwin') {
-      return '/tmp/browserclaw';
-    }
-  } catch {
-    /* fallback below */
-  }
-  return join(tmpdir(), 'browserclaw');
-}
-
-export const DEFAULT_BROWSER_TMP_DIR = resolveDefaultBrowserTmpDir();
+export const DEFAULT_BROWSER_TMP_DIR = resolveBrowserStagingRoot();
 export const DEFAULT_DOWNLOAD_DIR = join(DEFAULT_BROWSER_TMP_DIR, 'downloads');
 export const DEFAULT_UPLOAD_DIR = join(DEFAULT_BROWSER_TMP_DIR, 'uploads');
 
@@ -119,6 +108,19 @@ export function describeUrlForError(url: string): string {
   } catch {
     return '<invalid url>';
   }
+}
+
+/** CDP provider paths can carry credentials, so only expose the endpoint origin in diagnostics. */
+export function describeCdpEndpointForError(url: string): string {
+  if (!URL.canParse(url)) return '<invalid endpoint>';
+  const parsed = new URL(url);
+  return ['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol) ? parsed.origin : '<invalid endpoint>';
+}
+
+/** Node's invalid-URL error retains the original input and base, which can include credentials. */
+export function parseCdpUrl(url: string, base?: string): URL {
+  if (!URL.canParse(url, base)) throw new Error('Invalid CDP endpoint URL');
+  return new URL(url, base);
 }
 
 function isCdpLoopbackHostname(hostname: string): boolean {
@@ -229,13 +231,11 @@ export async function resolveCdpEndpointPin(
   try {
     parsed = new URL(cdpUrl);
   } catch {
-    throw new BrowserCdpEndpointBlockedError(`CDP endpoint blocked: invalid URL "${cdpUrl}"`);
+    throw new BrowserCdpEndpointBlockedError('CDP endpoint blocked: invalid URL');
   }
   const allowedProtocols = new Set(['http:', 'https:', 'ws:', 'wss:']);
   if (!allowedProtocols.has(parsed.protocol)) {
-    throw new BrowserCdpEndpointBlockedError(
-      `CDP endpoint blocked: protocol "${parsed.protocol.replace(':', '')}" is not allowed (use http/https/ws/wss)`,
-    );
+    throw new BrowserCdpEndpointBlockedError('CDP endpoint blocked: unsupported protocol (use http/https/ws/wss)');
   }
   const isLoopback = isCdpLoopbackHostname(parsed.hostname.replace(/\.+$/, ''));
   const hasExplicitAllowlist = hasExplicitCdpAllowlist(ssrfPolicy);

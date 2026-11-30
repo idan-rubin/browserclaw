@@ -1,0 +1,62 @@
+import type { Frame, Page } from 'playwright-core';
+
+import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
+import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
+import { assertBrowserNavigationAllowed, withBrowserNavigationPolicy } from '../security.js';
+import type { SsrfPolicy } from '../types.js';
+
+import { withSnapshotFrameGuard } from './capture-guard.js';
+
+export interface CaptureOptions<T> {
+  page: Page;
+  cdpUrl: string;
+  targetId?: string;
+  ssrfPolicy?: SsrfPolicy;
+  frame?: Frame;
+  signal?: AbortSignal;
+  sourceUrl?: string;
+  timeoutMs?: number;
+  run: (assertCurrent: () => void, signal: AbortSignal) => Promise<T>;
+}
+
+export async function assertCaptureFrameUrlAllowed(
+  url: string,
+  opts: { cdpUrl: string; ssrfPolicy?: SsrfPolicy; signal: AbortSignal },
+): Promise<void> {
+  opts.signal.throwIfAborted();
+  const documentUrl = url.startsWith('blob:') ? url.slice('blob:'.length) : url;
+  if (!documentUrl.startsWith('http://') && !documentUrl.startsWith('https://')) return;
+  await assertBrowserNavigationAllowed({
+    url: documentUrl,
+    ...withBrowserNavigationPolicy(opts.ssrfPolicy, {
+      browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
+    }),
+    signal: opts.signal,
+  });
+}
+
+/** Admit the documents the capture reads while their navigation listeners are active. */
+export async function withAllowedCapture<T>(opts: CaptureOptions<T>): Promise<T> {
+  return await withSnapshotFrameGuard({
+    ...opts,
+    run: async (assertCurrent, signal) => {
+      await assertPageNavigationCompletedSafely({ ...opts, response: null, signal });
+      const main = opts.page.mainFrame();
+      const frames: Frame[] = [];
+      if (opts.frame) {
+        for (let frame: Frame | null = opts.frame; frame && frame !== main; frame = frame.parentFrame()) {
+          frames.push(frame);
+        }
+      } else {
+        frames.push(...opts.page.frames().filter((frame) => frame !== main));
+      }
+      const urls = [...new Set(frames.map((frame) => frame.url()))];
+      for (let i = 0; i < urls.length; i += 8) {
+        assertCurrent();
+        await Promise.all(urls.slice(i, i + 8).map((url) => assertCaptureFrameUrlAllowed(url, { ...opts, signal })));
+      }
+      assertCurrent();
+      return await opts.run(assertCurrent, signal);
+    },
+  });
+}

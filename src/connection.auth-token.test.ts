@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as cdpNetwork from './cdp-network.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import {
   acquireBrowserConnectionLease,
@@ -110,6 +111,33 @@ describe('CDP bearer token after the first connect', () => {
     } finally {
       await cdp.close();
       await elsewhere.close();
+    }
+  });
+
+  it('sends the initial bearer to discovery only when the advertised browser socket is on another port', async () => {
+    const elsewhere = await startConnectionCdpServer();
+    const cdp = await startConnectionCdpServer();
+    try {
+      cdp.advertiseBrowserSocketOn(Number(new URL(elsewhere.httpUrl).port));
+      const { browser } = await asNewClient(cdp.httpUrl, 'tok3n');
+      expect(browser.isConnected()).toBe(true);
+      expect(cdp.authSeen).toContain(BEARER);
+      expect(elsewhere.authSeen).toEqual(['']);
+    } finally {
+      await cdp.close();
+      await elsewhere.close();
+    }
+  });
+
+  it('limits failed discovery diagnostics to the configured origin', async () => {
+    vi.stubEnv('DEBUG', '1');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(cdpNetwork, 'fetchCdpJson').mockRejectedValue(new Error('private upstream diagnostic'));
+    try {
+      await tryTerminateExecutionViaCdp('https://test:fixture@cdp.example.test/fixture-path?q=fixture', 'T1');
+      expect(warn.mock.calls).toEqual([['[browserclaw] CDP discovery request to https://cdp.example.test failed']]);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

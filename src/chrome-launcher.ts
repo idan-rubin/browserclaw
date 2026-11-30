@@ -23,8 +23,10 @@ import {
 } from './cdp-network.js';
 import { readProfileJson, writeProfileJson } from './profile-json.js';
 import {
+  cdpEndpointAuthority,
   resolveCdpEndpointPin,
   getHeadersWithAuth,
+  parseCdpUrl,
   scopeCdpPolicyToConfiguredEndpoint,
   stripUrlCredentials,
 } from './security.js';
@@ -1054,19 +1056,20 @@ function hasExplicitPort(rawUrl: string): boolean {
 }
 
 export function normalizeCdpWsUrl(wsUrl: string, cdpUrl: string): string {
-  const ws = new URL(wsUrl);
-  const cdp = new URL(cdpUrl);
+  const ws = parseCdpUrl(wsUrl);
+  const cdp = parseCdpUrl(cdpUrl);
   const isWildcardBind = ws.hostname === '0.0.0.0' || ws.hostname === '[::]';
   if ((isLoopbackHost(ws.hostname) || isWildcardBind) && !isLoopbackHost(cdp.hostname)) {
     ws.hostname = cdp.hostname;
     const cdpPort = cdp.port || (cdp.protocol === 'https:' ? '443' : '80');
-    if (cdpPort) ws.port = cdpPort;
     ws.protocol = cdp.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws.port = cdpPort;
   } else if (isLoopbackHost(ws.hostname) && isLoopbackHost(cdp.hostname)) {
     ws.hostname = cdp.hostname;
     if (!ws.port && !hasExplicitPort(wsUrl) && cdp.port) ws.port = cdp.port;
   }
   if (cdp.protocol === 'https:' && ws.protocol === 'ws:') ws.protocol = 'wss:';
+  if (cdpEndpointAuthority(ws.href) !== cdpEndpointAuthority(cdp.href)) return ws.href;
   if (!ws.username && !ws.password && (cdp.username || cdp.password)) {
     ws.username = cdp.username;
     ws.password = cdp.password;

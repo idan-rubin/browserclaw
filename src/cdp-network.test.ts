@@ -59,6 +59,24 @@ describe('pinned CDP network', () => {
     }
   });
 
+  it('drops the private base and location from malformed redirect errors', async () => {
+    const http = await httpFixture((_req, res) => {
+      res.writeHead(302, { Location: 'http://[fixture-query' });
+      res.end();
+    });
+    try {
+      const failure = await fetchCdpJson(`${http.url}/fixture-path?key=fixture`, { timeoutMs: 500 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).toHaveProperty('message', 'Invalid CDP endpoint URL');
+      expect(failure).not.toHaveProperty('input');
+      expect(failure).not.toHaveProperty('base');
+    } finally {
+      await http.close();
+    }
+  });
+
   it('control: accepts multibyte UTF-8 split across response chunks', async () => {
     const bytes = Buffer.from('{"title":"頁面🙂"}');
     const http = await httpFixture((_req, res) => {

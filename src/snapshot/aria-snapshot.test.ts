@@ -39,6 +39,11 @@ describe('snapshot empty/degenerate input handling', () => {
 // snapshotAria timeout + CDP session detach
 // ─────────────────────────────────────────────────────────────────────────────
 
+vi.mock(import('./sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withStableFieldSensitivity: (_session, _timeout, capture) => capture(),
+}));
+
 vi.mock('../actions/navigation.js', () => ({
   assertPageNavigationCompletedSafely: () => Promise.resolve(),
 }));
@@ -83,7 +88,7 @@ function makeSession(opts: { hang?: boolean }): { session: CDPSession; detach: R
           ? Promise.resolve({ object: { objectId: 'document' } })
           : Promise.resolve({}),
   );
-  return { session: { send, detach } as unknown as CDPSession, detach };
+  return { session: Object.assign(new EventEmitter(), { send, detach }) as unknown as CDPSession, detach };
 }
 
 describe('snapshotAria timeout', () => {

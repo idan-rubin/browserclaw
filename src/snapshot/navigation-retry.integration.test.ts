@@ -21,6 +21,7 @@ const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.
   existsSync,
 );
 
+const localFixture = { cdpUrl: 'test', ssrfPolicy: { allowedHostnames: ['127.0.0.1'] } };
 const rows = Array.from({ length: 400 }, (_, i) => `<li><button>Item ${String(i)}</button></li>`).join('');
 
 describe.skipIf(executablePath === undefined)('snapshot retry across navigation (real Chromium)', () => {
@@ -65,7 +66,7 @@ describe.skipIf(executablePath === undefined)('snapshot retry across navigation 
   it('a snapshot taken while the page navigates describes one whole document', async () => {
     for (let round = 0; round < 10; round++) {
       await navigateSoon();
-      const result = await snapshotAi({ cdpUrl: 'test', timeoutMs: 5000 });
+      const result = await snapshotAi({ ...localFixture, timeoutMs: 5000 });
       const landed = result.contentMeta?.sourceUrl === `${base}/b`;
       expect(result.snapshot).toContain(landed ? '"Landed"' : '"Leaving"');
       expect(result.snapshot).not.toContain(landed ? '"Leaving"' : '"Landed"');
@@ -75,10 +76,10 @@ describe.skipIf(executablePath === undefined)('snapshot retry across navigation 
   it('role and raw aria snapshots retry the same way', async () => {
     for (let round = 0; round < 5; round++) {
       await navigateSoon();
-      const role = await snapshotRole({ cdpUrl: 'test', timeoutMs: 5000 });
+      const role = await snapshotRole({ ...localFixture, timeoutMs: 5000 });
       expect(role.snapshot).toMatch(/"(?:Landed|Leaving)"/);
       await navigateSoon();
-      const raw = await snapshotAria({ cdpUrl: 'test', timeoutMs: 5000 });
+      const raw = await snapshotAria({ ...localFixture, timeoutMs: 5000 });
       expect(raw.nodes.some((node) => node.name === 'Landed' || node.name === 'Leaving')).toBe(true);
     }
   }, 60_000);
@@ -87,7 +88,7 @@ describe.skipIf(executablePath === undefined)('snapshot retry across navigation 
     await page.goto(`${base}/loop`);
     const outcomes: string[] = [];
     for (let round = 0; round < 5; round++) {
-      const outcome = await snapshotAi({ cdpUrl: 'test', timeoutMs: 3000 }).then(
+      const outcome = await snapshotAi({ ...localFixture, timeoutMs: 3000 }).then(
         () => 'ok',
         (error: unknown) => (error instanceof NavigationRaceError ? 'race' : String(error)),
       );

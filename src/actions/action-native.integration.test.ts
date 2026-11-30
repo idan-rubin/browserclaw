@@ -38,6 +38,69 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
     await browser.close();
   });
 
+  it('captures inline, blob and failed-load frames through the public APIs', async () => {
+    await page.route('http://localhost/embedded', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<button>Outer</button>' }),
+    );
+    await page.route('http://localhost/missing', (route) => route.abort('connectionrefused'));
+    await page.goto('http://localhost/embedded');
+    await page.evaluate(() => {
+      const blob = new Blob(['<button>Blob frame</button>'], { type: 'text/html' });
+      for (const url of ['data:text/html,<button>Data frame</button>', URL.createObjectURL(blob), '/missing']) {
+        const frame = document.createElement('iframe');
+        frame.src = url;
+        document.body.appendChild(frame);
+      }
+    });
+    await expect
+      .poll(() => page.frames().map((frame) => new URL(frame.url() || 'about:blank').protocol))
+      .toEqual(expect.arrayContaining(['data:', 'blob:', 'chrome-error:']));
+    const target = new CrawlPage('test', 'target', { allowedHostnames: ['localhost'] });
+    const result = await target.snapshot({ interactive: true, compact: true });
+    expect(result.snapshot).toContain('Outer');
+    expect(result.snapshot).toContain('Data frame');
+    expect(result.snapshot).toContain('Blob frame');
+    expect((await target.screenshot()).subarray(1, 4).toString()).toBe('PNG');
+    expect((await target.pdf()).subarray(0, 5).toString()).toBe('%PDF-');
+  });
+
+  it('captures a page with an embedded Chromium PDF viewer', async () => {
+    await page.setContent('<p>Embedded document</p>');
+    const pdf = await page.pdf();
+    const documentUrl = 'https://localhost/document.pdf';
+    await page.route(documentUrl, (route) => route.fulfill({ contentType: 'application/pdf', body: pdf }));
+    await page.route('https://localhost/embedded', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<h1>Document preview</h1><iframe src="/document.pdf"></iframe>',
+      }),
+    );
+    await page.goto('https://localhost/embedded');
+    await expect
+      .poll(() =>
+        page
+          .frames()
+          .find((frame) => frame.parentFrame()?.url().startsWith('chrome-extension://') === true)
+          ?.url(),
+      )
+      .toBe(documentUrl);
+    const target = new CrawlPage('test', 'target', { allowedHostnames: ['localhost'] });
+    expect((await target.snapshot()).snapshot).toContain('Document preview');
+    expect((await target.screenshot()).subarray(1, 4).toString()).toBe('PNG');
+  });
+
+  it('checks a network frame nested inside an inline document', async () => {
+    await page.route('https://fixture.test/**', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<p>Nested document</p>' }),
+    );
+    await page.setContent('<iframe srcdoc="<iframe src=https://fixture.test/child></iframe>"></iframe>');
+    await page.frameLocator('iframe').frameLocator('iframe').getByText('Nested document').waitFor();
+    const target = new CrawlPage('test', 'target', { requireAllowlistedHostnames: true });
+    for (const capture of [() => target.snapshot(), () => target.screenshot(), () => target.pdf()]) {
+      await expect(capture()).rejects.toMatchObject({ name: 'InvalidBrowserNavigationUrlError' });
+    }
+  });
+
   it('cancels a waiting click without disconnecting another tab', async () => {
     const other = await browser.newPage();
     try {

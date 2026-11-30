@@ -261,6 +261,13 @@ describe('normalizeCdpWsUrl', () => {
     expect(result).toContain('my-host.com');
   });
 
+  it.each([
+    ['https://gateway.example.test:80', 'ws://0.0.0.0:9222/path', 'wss://gateway.example.test:80/path'],
+    ['http://gateway.example.test:443', 'wss://[::]:9222/path', 'ws://gateway.example.test:443/path'],
+  ])('preserves the port of %s when rewriting a wildcard discovery address', (gateway, advertised, expected) => {
+    expect(normalizeCdpWsUrl(advertised, gateway)).toBe(expected);
+  });
+
   it('upgrades ws to wss when CDP is https', () => {
     const result = normalizeCdpWsUrl('ws://127.0.0.1:9222/path', 'https://remote.com');
     expect(result.startsWith('wss://')).toBe(true);
@@ -320,6 +327,14 @@ describe('normalizeCdpWsUrl', () => {
     const parsed = new URL(result);
     expect(parsed.searchParams.get('token')).toBe('ws');
   });
+
+  it.each(['wss://other.example.test/socket', 'wss://gateway.example.test:8443/socket'])(
+    'keeps gateway userinfo and query credentials out of a separate socket authority %s',
+    (advertised) => {
+      const gateway = 'https://test:fixture@gateway.example.test/prefix?gateway-key=fixture';
+      expect(normalizeCdpWsUrl(`${advertised}?provider=local`, gateway)).toBe(`${advertised}?provider=local`);
+    },
+  );
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

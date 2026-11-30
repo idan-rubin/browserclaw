@@ -198,6 +198,7 @@ export async function setHttpCredentialsViaPlaywright(opts: {
   targetId?: string;
   username?: string;
   password?: string;
+  origin?: string;
   clear?: boolean;
   ssrfPolicy?: SsrfPolicy;
 }): Promise<void> {
@@ -213,7 +214,16 @@ export async function setHttpCredentialsViaPlaywright(opts: {
   const password = opts.password ?? '';
   if (!username) throw new Error('username is required (or set clear=true)');
 
-  await page.context().setHTTPCredentials({ username, password });
+  const candidate = opts.origin ?? page.url();
+  const url = URL.canParse(candidate) ? new URL(candidate) : undefined;
+  if (
+    !url ||
+    (url.protocol !== 'https:' && url.protocol !== 'http:') ||
+    (opts.origin !== undefined && !/^https?:\/\/[^\s/\\?#@]+\/?$/i.test(opts.origin))
+  ) {
+    throw new Error('HTTP credentials require an HTTP(S) origin. Pass origin explicitly before navigating.');
+  }
+  await page.context().setHTTPCredentials({ origin: url.origin, username, password });
 }
 
 export async function setLocaleViaPlaywright(opts: {

@@ -80,7 +80,7 @@ import {
   resolveActiveTargetId,
 } from './connection.js';
 import { assertKnownOptions } from './option-keys.js';
-import { assertCdpEndpointAllowed } from './security.js';
+import { assertCdpEndpointAllowed, describeCdpEndpointForError } from './security.js';
 import { snapshotAi } from './snapshot/ai-snapshot.js';
 import { snapshotRole, snapshotAria } from './snapshot/aria-snapshot.js';
 import {
@@ -1729,9 +1729,9 @@ export class CrawlPage {
   }
 
   /**
-   * Set HTTP authentication credentials.
+   * Set HTTP authentication credentials for one HTTP(S) origin in this browser context.
    *
-   * @param opts - Credentials (username, password) or `{ clear: true }` to remove
+   * @param opts - Username and password, optionally with an explicit origin. On a blank tab, supply the origin. Use `{ clear: true }` to remove the context credentials.
    */
   async setHttpCredentials(opts: HttpCredentials): Promise<void> {
     assertKnownOptions('page.setHttpCredentials', opts);
@@ -1740,6 +1740,7 @@ export class CrawlPage {
       targetId: this._targetId,
       username: opts.username,
       password: opts.password,
+      origin: opts.origin,
       clear: opts.clear,
       ssrfPolicy: this.ssrfPolicy,
     });
@@ -2276,7 +2277,9 @@ export class BrowserClaw {
       // Check the policy before the reachability probe can mask a policy denial.
       await assertCdpEndpointAllowed(resolvedUrl, ssrfPolicy);
       if (!(await isChromeReachable(resolvedUrl, 3000, opts?.authToken, ssrfPolicy))) {
-        throw new Error(`Cannot connect to Chrome at ${resolvedUrl}. Is Chrome running with --remote-debugging-port?`);
+        throw new Error(
+          `Cannot connect to Chrome at ${describeCdpEndpointForError(resolvedUrl)}. Is Chrome running with --remote-debugging-port?`,
+        );
       }
       const connected = await connectBrowser(resolvedUrl, opts?.authToken, ssrfPolicy, { stealth }, undefined, 'own');
       lease.bind(connected.browser);

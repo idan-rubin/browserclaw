@@ -199,12 +199,11 @@ describe.skipIf(executablePath === undefined)('snapshot scope (real Chromium)', 
   });
 
   it('a role-mode root ref after navigation to a document carrying the same marker is document-replaced', async () => {
-    await page.goto('data:text/html,<section aria-label="Panel"><button>In panel</button></section>');
+    await page.setContent('<section aria-label="Panel"><button>In panel</button></section>');
     const full = await snapshotRole({ cdpUrl: 'test' });
     const panel = refOf(full, 'Panel');
-    await page.goto(
-      `data:text/html,<div data-browserclaw-ref="${panel}"><button>B only: Delete account</button></div>`,
-    );
+    await page.reload();
+    await page.setContent(`<div data-browserclaw-ref="${panel}"><button>B only: Delete account</button></div>`);
     await expect(snapshotRole({ cdpUrl: 'test', root: panel })).rejects.toMatchObject({
       name: 'StaleRefError',
       reason: 'document-replaced',

@@ -1,6 +1,7 @@
-import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
 import { getPageForTargetId, ensurePageState } from '../connection.js';
 import type { SsrfPolicy } from '../types.js';
+
+import { withAllowedVisualCapture } from './visual-policy.js';
 
 export async function pdfViaPlaywright(opts: {
   cdpUrl: string;
@@ -14,15 +15,9 @@ export async function pdfViaPlaywright(opts: {
   });
   ensurePageState(page);
 
-  if (opts.ssrfPolicy) {
-    await assertPageNavigationCompletedSafely({
-      cdpUrl: opts.cdpUrl,
-      page,
-      response: null,
-      ssrfPolicy: opts.ssrfPolicy,
-      targetId: opts.targetId,
-    });
-  }
-
-  return { buffer: await page.pdf({ printBackground: true }) };
+  return await withAllowedVisualCapture({
+    ...opts,
+    page,
+    run: async () => ({ buffer: await page.pdf({ printBackground: true }) }),
+  });
 }
