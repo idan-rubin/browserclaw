@@ -16,6 +16,8 @@ export async function startConnectionCdpServer(
     attachGate?: Promise<void>;
     onAttach?: () => void;
     browserCommandLine?: string;
+    userAgent?: string;
+    browserSocketRedirect?: string;
     browserAttachGate?: Promise<void>;
     onBrowserAttach?: () => void;
     onBrowserInfo?: () => void;
@@ -70,6 +72,10 @@ export async function startConnectionCdpServer(
   const verifyClient: VerifyClientCallbackAsync = (info, done) => {
     const status = opts.handshakeStatuses?.[handshakes];
     handshakes += 1;
+    if (opts.browserSocketRedirect !== undefined && info.req.url === '/devtools/browser/fake') {
+      done(false, 302, 'Found', { Location: opts.browserSocketRedirect });
+      return;
+    }
     const refused =
       requiredSocketAuthorization !== undefined && info.req.headers.authorization !== requiredSocketAuthorization;
     const answer = (): void => {
@@ -165,7 +171,7 @@ export async function startConnectionCdpServer(
         message.method === 'Browser.getVersion'
           ? {
               product: 'Chrome/150.0.0.0',
-              userAgent: 'HeadlessChrome/150.0.0.0',
+              userAgent: opts.userAgent ?? 'HeadlessChrome/150.0.0.0',
               revision: 'test',
               protocolVersion: '1.3',
             }
@@ -196,6 +202,9 @@ export async function startConnectionCdpServer(
     /** From now on, refuse WebSocket upgrades that carry any other Authorization value. */
     requireSocketAuthorization(value: string) {
       requiredSocketAuthorization = value;
+    },
+    dropConnections() {
+      for (const socket of sockets.clients) socket.terminate();
     },
     get connections() {
       return connections;

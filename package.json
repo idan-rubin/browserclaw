@@ -73,7 +73,7 @@
   },
   "dependencies": {
     "file-type": "^22.3.0",
-    "ipaddr.js": "^2.3.0",
+    "ipaddr.js": "^2.5.0",
     "playwright-core": "^1.63.0",
     "ws": "^8.21.3"
   },

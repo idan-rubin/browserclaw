@@ -408,6 +408,26 @@ describe('security.ts', () => {
       });
     });
 
+    it.each([
+      ['automatic multicast tunneling', '2001:3::1'],
+      ['AS112', '2620:4f:8000::1'],
+      ['deprecated ORCHID', '2001:10::1'],
+      ['drone remote identification', '2001:30::1'],
+      ['segment routing', '5f00::1'],
+    ])('blocks the %s special-use IPv6 range', (_, address) => {
+      expect(isInternalUrl(`https://[${address}]/`)).toBe(true);
+    });
+
+    it.each([
+      ['IPv4-mapped', '::ffff:808:808'],
+      ['IPv4-translatable', '::ffff:0:808:808'],
+      ['well-known NAT64', '64:ff9b::808:808'],
+      ['6to4', '2002:808:808::1'],
+      ['Teredo', '2001:0::f7f7:f7f7'],
+    ])('allows %s with a public embedded IPv4 address', (_, address) => {
+      expect(isInternalUrl(`https://[${address}]/`)).toBe(false);
+    });
+
     describe('IPv6 IPv4-mapped addresses (::ffff:x.x.x.x)', () => {
       it('should block ::ffff:127.0.0.1 (mapped loopback)', () => {
         expect(isInternalUrl('http://[::ffff:127.0.0.1]')).toBe(true);

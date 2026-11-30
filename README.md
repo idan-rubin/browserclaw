@@ -25,16 +25,18 @@ browserclaw is just the eyes and hands. Call `snapshot()` and get an AI-readable
 import { BrowserClaw } from 'browserclaw';
 
 const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
-const page = await browser.currentPage(); // reuse the tab opened by launch; open() adds a tab
-
-// Snapshot — the core feature
-const { snapshot, refs } = await page.snapshot();
-// snapshot: AI-readable text tree
-// refs: { "e1": { role: "textbox", name: "What needs to be done?" }, "e2": { role: "link", name: "Playwright" } }
-
-await page.type('e1', 'Buy groceries', { submit: true }); // Type by ref
-await page.click('e2'); // Click by ref
-await browser.stop();
+try {
+  const page = await browser.currentPage();
+  await page.waitFor({ selector: '.new-todo' });
+  const { refs } = await page.snapshot({ interactive: true });
+  const input = Object.entries(refs).find(
+    ([, element]) => element.role === 'textbox' && element.name === 'What needs to be done?',
+  );
+  if (!input) throw new Error('Could not find the new to-do textbox');
+  await page.type(input[0], 'Buy groceries', { submit: true });
+} finally {
+  await browser.stop();
+}
 ```
 
 ### Use it from your coding agent
@@ -430,7 +432,7 @@ Actions that accept an abort `signal` stop waiting during page selection and bef
 
 > **Default timeouts:** 8000 ms for actions (click, type, fill, select, drag), 20000 ms for waits and navigation.
 
-Actions return as soon as the browser has handled the input: there is no fixed pause after a click, and a click that starts a navigation returns once the new page commits. A selector, text or role that matches nothing fails in about a second with `TargetNotFoundError` once the page is idle (no DOM changes, no requests in flight) instead of waiting out the timeout; `waitFor` an element a timer or a slow response adds later. When a click is covered, the error names the covering element by tag, `id`, `role`, `aria-label`, `aria-modal` and `title`, never its text or other attributes.
+After a click, BrowserClaw checks whether the input requested navigation. If it did, BrowserClaw waits up to 250 ms for that navigation to settle. When your next action needs the destination, use `await page.waitFor({ url: '**/dashboard' })` with the expected URL. A selector, text or role that matches nothing fails in about a second with `TargetNotFoundError` once the page is idle (no DOM changes, no requests in flight) instead of waiting out the timeout; `waitFor` an element a timer or a slow response adds later. When a click is covered, the error names the covering element by tag, `id`, `role`, `aria-label`, `aria-modal` and `title`, never its text or other attributes.
 
 Input actions resolve to an `ActionReceipt` of what the browser showed while they ran: tabs they opened (`popups`, including those an iframe opened), JavaScript `dialogs` and how they were answered, and file choosers opened with no upload armed (`fileChoosers`; nothing is uploaded and no system dialog appears). A receipt is `{}` when nothing happened:
 
@@ -718,6 +720,8 @@ await page.storageClear('session');
 
 ### Downloads
 
+When BrowserClaw runs in WSL2 and connects directly to Windows Chrome over loopback, it uses `wslpath` to translate Playwright’s temporary download directory for Chrome. Pass your usual WSL paths to `download` and `waitForDownload`.
+
 ```typescript
 // Click a download link and save the file
 const result = await page.download('e7', '/tmp/report.pdf');
@@ -834,7 +838,7 @@ console.log(browser.telemetry());
 
 See the [`examples/`](./examples) directory for runnable demos:
 
-- **[basic.ts](./examples/basic.ts)** — Navigate, snapshot, click a ref
+- **[basic.ts](./examples/basic.ts)** — Navigate, snapshot, and add a to-do by ref
 - **[form-fill.ts](./examples/form-fill.ts)** — Fill a multi-field form using refs
 - **[ai-agent.ts](./examples/ai-agent.ts)** — AI agent loop pattern with Claude/GPT
 

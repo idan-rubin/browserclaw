@@ -929,7 +929,10 @@ export async function connectBrowser(
           const connectionUrl = stripUrlCredentials(target.url);
           // The custom transport only accepts an actual WebSocket endpoint; it
           // never delegates unvalidated HTTP discovery to a dependency.
-          return await connectOverPinnedCdp({ ...target, url: connectionUrl }, { timeoutMs: timeout, headers });
+          return await connectOverPinnedCdp(
+            { ...target, url: connectionUrl },
+            { timeoutMs: timeout, headers, configuredUrl: normalized },
+          );
         };
         let browser: Browser;
         try {

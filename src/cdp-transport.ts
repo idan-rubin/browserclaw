@@ -4,6 +4,7 @@ import { createPopupFence } from './actions/popup-fence.js';
 import { cdpNetworkLogs, createCdpNetworkLog } from './cdp-network-log.js';
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
+import { isLocalWsl2Browser, windowsDownloadPath } from './wsl-downloads.js';
 
 const MAX_DIAGNOSTIC_TARGETS = 3;
 const MAX_DIAGNOSTIC_TARGET_ID_CHARS = 128;
@@ -23,11 +24,15 @@ function isConnectTimeout(error: unknown): boolean {
 /** Public Playwright transport API: our validated DNS pin owns the actual socket. */
 export async function connectOverPinnedCdp(
   endpoint: CdpEndpoint,
-  opts: { timeoutMs: number; headers?: Record<string, string> },
+  opts: { timeoutMs: number; headers?: Record<string, string>; configuredUrl?: string },
 ): Promise<Browser> {
   const deadline = Date.now() + Math.max(1, opts.timeoutMs);
   const socket = await openPinnedCdpSocket(endpoint, { ...opts, playwrightDefaults: true });
   const networkLog = createCdpNetworkLog();
+  let checkBrowserVersion = isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.url, socket.url);
+  let versionCommandId: number | undefined;
+  let windowsBrowser = false;
+  let queuedSend: Promise<void> | undefined;
   let onMessage: ConnectOverCDPTransport['onmessage'];
   let onClose: ConnectOverCDPTransport['onclose'];
   const pending: object[] = [];
@@ -99,7 +104,7 @@ export async function connectOverPinnedCdp(
         : undefined,
     );
   };
-  const forward = (message: object): void => {
+  const write = (message: object): void => {
     const command = record(message);
     const id = command?.id;
     const sessionId = command?.sessionId;
@@ -112,6 +117,42 @@ export async function connectOverPinnedCdp(
       close();
       throw error;
     }
+  };
+  const forward = (message: object): void => {
+    const command = record(message);
+    if (
+      checkBrowserVersion &&
+      command?.method === 'Browser.getVersion' &&
+      command.sessionId === undefined &&
+      typeof command.id === 'number'
+    )
+      versionCommandId ??= command.id;
+    const params =
+      windowsBrowser && command?.method === 'Browser.setDownloadBehavior' ? record(command.params) : undefined;
+    const path = params?.downloadPath;
+    const translate =
+      typeof path === 'string' && path.startsWith('/') && !path.startsWith('//') && !path.includes('\0');
+    if (!translate && queuedSend === undefined) {
+      write(message);
+      return;
+    }
+    // Preserve the order of Playwright commands while wslpath runs. The popup fence's
+    // own CDP replies and resumes stay independent of this queue.
+    const isClosed = (): boolean => closeReason !== undefined || socket.readyState !== socket.OPEN;
+    const next = (queuedSend ?? Promise.resolve())
+      .then(async () => {
+        if (isClosed()) return;
+        const translated = translate ? await windowsDownloadPath(path) : undefined;
+        if (!isClosed())
+          write(translated === undefined ? message : { ...message, params: { ...params, downloadPath: translated } });
+      })
+      .catch((error: unknown) => {
+        close(error instanceof Error ? error.message : String(error));
+      });
+    queuedSend = next;
+    void next.then(() => {
+      if (queuedSend === next) queuedSend = undefined;
+    });
   };
   const transport: ConnectOverCDPTransport = {
     send(message) {
@@ -193,6 +234,12 @@ export async function connectOverPinnedCdp(
         internalReplies.delete(message.id);
         reply?.(message);
         return;
+      }
+      if (versionCommandId !== undefined && message.id === versionCommandId && message.sessionId === undefined) {
+        const userAgent = record(message.result)?.userAgent;
+        windowsBrowser = typeof userAgent === 'string' && userAgent.includes('Windows NT');
+        checkBrowserVersion = false;
+        versionCommandId = undefined;
       }
       if (typeof message.id === 'number') pendingSessionCommands.delete(message.id);
       if (initializing && message.method === 'Target.attachedToTarget') {
