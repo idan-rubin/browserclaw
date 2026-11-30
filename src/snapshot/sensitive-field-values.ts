@@ -188,7 +188,7 @@ function fieldHint(
       return true;
     if (element instanceof HTMLTextAreaElement) return element.value !== '';
     if (!(element instanceof HTMLInputElement)) return true;
-    if (['text', 'email', 'url', 'tel', 'search', 'password', 'number'].includes(element.type))
+    if (!['button', 'checkbox', 'file', 'image', 'radio', 'range', 'reset', 'submit'].includes(element.type))
       return element.value !== '';
     const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/);
     return roles.some((role) => valueRoles.includes(role));
