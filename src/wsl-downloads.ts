@@ -25,7 +25,6 @@ export function isLocalWsl2Browser(
   });
 }
 
-/** Keep Playwright's local path on failure. Only the CDP command gets a Windows path. */
 export function windowsDownloadPath(path: string): Promise<string> {
   return new Promise<string>((resolve) => {
     execFile('wslpath', ['-w', path], { timeout: 1000, killSignal: 'SIGKILL', encoding: 'utf8' }, (error, stdout) => {

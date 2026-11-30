@@ -45,4 +45,4 @@ The code originates in OpenClaw's browser tool. Mirrored low-level functions (`*
 
 ## Releases
 
-Version bumps and npm publishing are done by the maintainer. Do not change the `package.json` version.
+OpenClaw sync PRs that change shipped code or runtime dependencies include the BrowserClaw version bump. Follow the [sync checklist](CONTRIBUTING.md#openclaw-sync-code-docs-and-skills). The maintainer handles other version bumps and npm publishing.

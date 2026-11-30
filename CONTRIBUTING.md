@@ -14,8 +14,10 @@ The pre-push hook runs `format:check` and `lint`; `git push --no-verify` skips i
 
 ## OpenClaw sync: code, docs, and skills
 
-Documentation review is part of every OpenClaw sync. Include any needed updates in the same sync PR:
+Use this definition of done for each OpenClaw sync PR.
 
+- When the sync changes shipped code or runtime dependencies, include one BrowserClaw version bump in the PR. For compatible fixes, run `npm version patch --no-git-tag-version`. Verify the package, lockfile and versioned plugin manifests agree, and state the old and new BrowserClaw versions in the PR description.
+- Review newly added code comments. Keep a short explanation where the reason for the code would otherwise be unclear.
 - Check `README.md`, `PATTERNS.md`, and `examples/` against the resulting Browserclaw API and behavior: signatures, defaults, timeouts, cancellation, security policy, resource ownership, and requirements.
 - Edit `docs/agent-guide.md` for the guide and `.claude/skills/browserclaw/SKILL.md` for the entry skill, then run `npm run sync:agent-skills`. `npm version` runs the same sync through the `version` script, so manifests follow every bump. Never edit the generated copies; `src/agent-docs.test.ts` fails on drift.
 - Verify affected snippets against the implementation and exported types. Check skill frontmatter, local links, and `git diff --check`. Code changes still require the full verification commands above.

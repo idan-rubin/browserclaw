@@ -116,7 +116,6 @@ describe('WSL2 download paths', () => {
       try {
         const endpoint = ws === true ? cdp.httpUrl.replace('http:', 'ws:') : cdp.httpUrl;
         const { browser } = await connectBrowser(endpoint + basePath);
-        // Playwright sets the default context's download directory during connect, before any user command.
         const startup = cdp.frames.filter((frame) => frame.method === 'Browser.setDownloadBehavior');
         expect(startup).toHaveLength(1);
         const settings = startup[0]?.params as { downloadPath?: string } | undefined;

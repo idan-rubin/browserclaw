@@ -136,8 +136,6 @@ export async function connectOverPinnedCdp(
       write(message);
       return;
     }
-    // Preserve the order of Playwright commands while wslpath runs. The popup fence's
-    // own CDP replies and resumes stay independent of this queue.
     const isClosed = (): boolean => closeReason !== undefined || socket.readyState !== socket.OPEN;
     const next = (queuedSend ?? Promise.resolve())
       .then(async () => {
