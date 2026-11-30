@@ -594,6 +594,28 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(attach).toHaveBeenCalled();
     });
 
+    it.each([
+      ['color', '#ff8800'],
+      ['date', '2026-12-24'],
+      ['datetime-local', '2026-12-24T09:30'],
+      ['month', '2026-12'],
+      ['time', '09:30'],
+      ['week', '2026-W52'],
+    ])('reads a %s field in the first sample of a page', async (type, value) => {
+      await page.setContent(`<input aria-label="When" type="${type}" value="${value}">`);
+      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain(value);
+    });
+
+    it.each(['button', 'checkbox', 'image', 'radio', 'range', 'reset', 'submit'])(
+      'skips field observation for a %s input',
+      async (type) => {
+        await page.setContent(`<input aria-label="Control" type="${type}" value="7">`);
+        const attach = vi.spyOn(page.context(), 'newCDPSession');
+        await takeRedactedAiSnapshotText(page, 5_000);
+        expect(attach).not.toHaveBeenCalled();
+      },
+    );
+
     it('classifies each field against its own element, not the whole document', async () => {
       await page.setContent(
         Array.from(
