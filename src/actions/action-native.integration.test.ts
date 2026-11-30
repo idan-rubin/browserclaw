@@ -80,7 +80,7 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
       .poll(() =>
         page
           .frames()
-          .find((frame) => frame.parentFrame()?.url().startsWith('chrome-extension://'))
+          .find((frame) => frame.parentFrame()?.url().startsWith('chrome-extension://') === true)
           ?.url(),
       )
       .toBe(documentUrl);
