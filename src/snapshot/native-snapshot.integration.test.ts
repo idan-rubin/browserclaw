@@ -393,8 +393,10 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       }
     });
 
-    it('reuses stable renderer roots and refreshes them when a closed form root appears', async () => {
-      await page.setContent('<section id="host"></section><div role="textbox">Ordinary</div>');
+    it('reuses renderer roots across text replacements and refreshes them when a closed form root appears', async () => {
+      await page.setContent(
+        '<p id="ticker">Initial</p><section id="host"></section><div role="textbox">Ordinary</div>',
+      );
       const context = page.context();
       const connect = context.newCDPSession.bind(context);
       let deepReads = 0;
@@ -413,6 +415,13 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(initialReads).toBeGreaterThan(0);
       await expect(sample()).resolves.toBe('sample');
       expect(deepReads).toBe(initialReads);
+      for (const text of ['Update one', 'Update two', 'Update three']) {
+        await page.locator('#ticker').evaluate((ticker, text) => {
+          ticker.replaceChildren(document.createTextNode(text));
+        }, text);
+        await expect(sample()).resolves.toBe('sample');
+        expect(deepReads).toBe(initialReads);
+      }
       await page.locator('#host').evaluate((host) => {
         const field = document.createElement('div');
         field.setAttribute('role', 'textbox');

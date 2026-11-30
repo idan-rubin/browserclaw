@@ -168,32 +168,63 @@ export async function redactAiSnapshotFieldValues(
 export const ORDINARY_FIELD_SELECTOR = `:not(${SENSITIVE_FIELD_SELECTOR})`;
 
 const FIELD_HINT_SELECTOR = `:is(input:not([type=hidden i]), textarea, select, [contenteditable]:not([contenteditable=false i]), ${[...VALUE_FIELD_ROLES].map((role) => `[role~="${role}" i]`).join(', ')})`;
-function fieldFreeDocument({ selector, valueRoles }: { selector: string; valueRoles: string[] }): boolean {
-  const roots: (Document | ShadowRoot)[] = [document];
-  for (const root of roots) {
-    for (const element of Array.from(root.querySelectorAll(selector))) {
-      const ariaValue =
-        element.hasAttribute('aria-owns') ||
-        element.hasAttribute('aria-valuenow') ||
-        element.hasAttribute('aria-valuetext');
-      if (!ariaValue) {
-        if (element instanceof HTMLTextAreaElement && element.value === '') continue;
-        if (element instanceof HTMLInputElement) {
-          const text = ['text', 'email', 'url', 'tel', 'search', 'password', 'number'].includes(element.type);
-          const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/);
-          if (text ? element.value === '' : !roles.some((role) => valueRoles.includes(role))) continue;
-        }
-      }
-      const style = getComputedStyle(element);
-      if (style.display === 'contents' || typeof element.checkVisibility !== 'function') return false;
-      if (style.visibility !== 'visible' || !element.checkVisibility()) continue;
-      const rect = element.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) return false;
-    }
-    for (const element of Array.from(root.querySelectorAll('*')))
-      if (element.shadowRoot) roots.push(element.shadowRoot);
+interface FieldHint {
+  populated: boolean;
+  frames: number;
+}
+
+function fieldHint(
+  source: { selector: string; valueRoles: string[] } | Element[],
+  visibleFieldRoles: string[] = [],
+): FieldHint | undefined {
+  const valueRoles = Array.isArray(source) ? visibleFieldRoles : source.valueRoles;
+  const hint = { populated: false, frames: 0 };
+  function mayPrint(element: Element): boolean {
+    if (
+      element.hasAttribute('aria-owns') ||
+      element.hasAttribute('aria-valuenow') ||
+      element.hasAttribute('aria-valuetext')
+    )
+      return true;
+    if (element instanceof HTMLTextAreaElement) return element.value !== '';
+    if (!(element instanceof HTMLInputElement)) return true;
+    if (['text', 'email', 'url', 'tel', 'search', 'password', 'number'].includes(element.type))
+      return element.value !== '';
+    const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/);
+    return roles.some((role) => valueRoles.includes(role));
   }
-  return true;
+  function visible(element: Element): boolean | undefined {
+    const style = getComputedStyle(element);
+    if (style.display === 'contents' || typeof element.checkVisibility !== 'function') return undefined;
+    if (style.visibility !== 'visible' || !element.checkVisibility()) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+  function collect(elements: Iterable<Element>, checkVisibility: boolean): boolean {
+    for (const element of elements) {
+      const frame = element.localName === 'iframe' || element.localName === 'frame';
+      if (!frame && (hint.populated || !mayPrint(element))) continue;
+      if (checkVisibility) {
+        const rendered = visible(element);
+        if (rendered === undefined) return false;
+        if (!rendered) continue;
+      }
+      if (frame) hint.frames++;
+      else hint.populated = true;
+    }
+    return true;
+  }
+  if (Array.isArray(source)) {
+    collect(source, false);
+  } else {
+    const roots: (Document | ShadowRoot)[] = [document];
+    for (const root of roots) {
+      if (!collect(Array.from(root.querySelectorAll(source.selector)), true)) return undefined;
+      for (const element of Array.from(root.querySelectorAll('*')))
+        if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
+  return hint;
 }
 
 const VISIBLE_FRAME_SELECTOR = ':is(iframe, frame):visible';
@@ -210,35 +241,15 @@ async function framesWithFieldValues(
   const stop = signal ? AbortSignal.any([budget, signal]) : budget;
   const covered = new Set<Frame>();
   let remainingFrames = 32;
-  const probe = async (scope: Page | FrameLocator, frameElement?: Locator): Promise<void> => {
+  const probe = async (scope: Page | FrameLocator, frameElement?: Locator, hint?: FieldHint): Promise<void> => {
     stop.throwIfAborted();
     if (--remainingFrames < 0) throw new Error('Too many visible frames');
-    const result = await scope.locator(`${FIELD_HINT_SELECTOR}:visible, ${VISIBLE_FRAME_SELECTOR}`).evaluateAll(
-      (elements, valueRoles) => {
-        let frames = 0;
-        let populated = false;
-        for (const element of elements) {
-          if (element.localName === 'iframe' || element.localName === 'frame') {
-            frames++;
-            continue;
-          }
-          if (populated) continue;
-          if (['aria-owns', 'aria-valuenow', 'aria-valuetext'].some((attr) => element.hasAttribute(attr))) {
-            populated = true;
-            continue;
-          }
-          if (element instanceof HTMLTextAreaElement && element.value === '') continue;
-          if (element instanceof HTMLInputElement) {
-            const text = ['text', 'email', 'url', 'tel', 'search', 'password', 'number'].includes(element.type);
-            const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/);
-            if (text ? element.value === '' : !roles.some((role) => valueRoles.includes(role))) continue;
-          }
-          populated = true;
-        }
-        return { populated, frames };
-      },
-      [...VALUE_FIELD_ROLES],
-    );
+    const result =
+      hint ??
+      (await scope
+        .locator(`${FIELD_HINT_SELECTOR}:visible, ${VISIBLE_FRAME_SELECTOR}`)
+        .evaluateAll(fieldHint, [...VALUE_FIELD_ROLES]));
+    if (!result) throw new Error('Visible fields are unavailable');
     if (result.populated) {
       let frame: Frame | null = page.mainFrame();
       if (frameElement) {
@@ -262,21 +273,21 @@ async function framesWithFieldValues(
       }),
     );
   };
+  let mainHint: FieldHint | undefined;
   try {
-    const empty = await raceWithAbort(
-      page.evaluate(fieldFreeDocument, {
+    mainHint = await raceWithAbort(
+      page.evaluate(fieldHint, {
         selector: `${FIELD_HINT_SELECTOR}, iframe, frame`,
         valueRoles: [...VALUE_FIELD_ROLES],
       }),
       stop,
     );
-    if (empty) return covered;
   } catch {
     signal?.throwIfAborted();
     if (stop.aborted) return undefined;
   }
   try {
-    await raceWithAbort(probe(page), stop);
+    await raceWithAbort(probe(page, undefined, mainHint), stop);
     return page.frames().every((frame) => covered.has(frame)) ? undefined : covered;
   } catch {
     signal?.throwIfAborted();

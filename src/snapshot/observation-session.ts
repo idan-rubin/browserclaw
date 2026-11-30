@@ -7,6 +7,14 @@ import { withPlaywrightPageCdpSession } from '../connection.js';
 export interface ObservationTopology {
   mainFrame: string;
   roots: { id: number; frame: string; closed: boolean; openHost?: string }[];
+  textNodeIds?: Set<number>;
+}
+
+const MAX_TEXT_NODE_IDS = 16_384;
+
+// CDP's removal event reports only the node ID. Untracked removals invalidate the topology.
+export function rememberTextNode(ids: Set<number> | undefined, nodeId: number): void {
+  if (ids && nodeId > 0 && ids.size < MAX_TEXT_NODE_IDS) ids.add(nodeId);
 }
 
 export interface TopologyCache {
@@ -19,8 +27,6 @@ const structureEvents = [
   'DOM.documentUpdated',
   'DOM.shadowRootPushed',
   'DOM.shadowRootPopped',
-  'DOM.childNodeInserted',
-  'DOM.childNodeRemoved',
   'DOM.childNodeCountUpdated',
   'DOM.setChildNodes',
   'DOM.distributedNodesUpdated',
@@ -40,6 +46,13 @@ class MainRendererSession {
     this.session = newPageCdpSession(page).then((session) => {
       if (!this.closed) {
         for (const event of structureEvents) session.on(event, this.reset);
+        session.on('DOM.childNodeInserted', ({ node }) => {
+          if (node.nodeType === 3 && node.nodeId > 0) rememberTextNode(this.cache.topology?.textNodeIds, node.nodeId);
+          else this.reset();
+        });
+        session.on('DOM.childNodeRemoved', ({ nodeId }) => {
+          if (this.cache.topology?.textNodeIds?.delete(nodeId) !== true) this.reset();
+        });
         session.on('DOM.attributeModified', onAttribute);
         session.on('DOM.attributeRemoved', onAttribute);
         session.once('close', this.close);

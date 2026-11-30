@@ -7,7 +7,12 @@ import {
   SENSITIVE_AUTOCOMPLETE_TOKENS,
   SENSITIVE_FIELD_SELECTOR,
 } from './field-descriptor.js';
-import { withMainFrameTopology, type ObservationTopology, type TopologyCache } from './observation-session.js';
+import {
+  rememberTextNode,
+  withMainFrameTopology,
+  type ObservationTopology,
+  type TopologyCache,
+} from './observation-session.js';
 
 export class SnapshotFormChangedError extends Error {}
 
@@ -33,6 +38,7 @@ async function retryChangedTree<T>(run: (state: SensitivityState) => Promise<T>)
 
 interface DomNode {
   nodeId: number;
+  nodeType: number;
   backendNodeId: number;
   nodeName: string;
   localName: string;
@@ -44,7 +50,7 @@ interface DomNode {
   children?: DomNode[];
 }
 
-function observationTree(root: DomNode, mainFrame: string) {
+function observationTree(root: DomNode, mainFrame: string, textNodeIds?: Set<number>) {
   const roots: ObservationTopology['roots'] = [];
   interface ShadowHost {
     slots: number[];
@@ -61,6 +67,7 @@ function observationTree(root: DomNode, mainFrame: string) {
   }[] = [{ node: root, frame: mainFrame, observe: true, insideField: false }];
   for (let item = pending.pop(); item; item = pending.pop()) {
     const { node, frame, observe } = item;
+    if (node.nodeType === 3) rememberTextNode(textNodeIds, node.nodeId);
     const attrs = node.attributes ?? [];
     let type: string | undefined;
     let autocomplete: string | undefined;
@@ -209,8 +216,8 @@ async function observeFieldSensitivity<T>(
     if (!ordinarySlots.has(insertionPointId)) invalidate();
   };
   for (const event of events) session.on(event, invalidate);
-  const onAddedDuringSetup = () => {
-    state.elementsAdded = true;
+  const onAddedDuringSetup = ({ node }: { node: { nodeType: number } }) => {
+    if (node.nodeType !== 3) state.elementsAdded = true;
   };
   session.on('DOM.childNodeInserted', onAddedDuringSetup);
   const finish = async () => {
@@ -249,9 +256,10 @@ async function observeFieldSensitivity<T>(
         session.send('DOM.getDocument', { depth: -1, pierce: true }),
         session.send('Page.getFrameTree'),
       ]);
-      const tree = observationTree(root, frameTree.frame.id);
+      const textNodeIds = cache ? new Set<number>() : undefined;
+      const tree = observationTree(root, frameTree.frame.id, textNodeIds);
       ordinarySlots = tree.ordinarySlots;
-      topology = { roots: tree.roots, mainFrame: frameTree.frame.id };
+      topology = { roots: tree.roots, mainFrame: frameTree.frame.id, textNodeIds };
       if (cache && cache.revision === revision) cache.topology = topology;
     }
     const { roots, mainFrame } = topology;
@@ -313,6 +321,7 @@ async function observeFieldSensitivity<T>(
       throw new SnapshotFormChangedError('Field sensitivity changed during the snapshot. Take a fresh snapshot.');
     if (state.elementsAdded && !state.treeChanged) {
       // A shadow tree may have been attached to a subtree before that subtree entered the document.
+      if (cache) delete cache.topology;
       const current = await session.send('DOM.getDocument', { depth: -1, pierce: true });
       const initial = new Set(roots.map(({ id }) => id));
       const addedRoot = observationTree(current.root, mainFrame).roots.some(

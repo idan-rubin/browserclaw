@@ -204,10 +204,13 @@ describe('takeRedactedAiSnapshotText', () => {
   it('rechecks nine visible field-free frames on every sample at the same URL', async () => {
     const childProbe = vi.fn(() => Promise.resolve({ populated: false, frames: 0 }));
     const children = Array.from({ length: 9 }, () => ({ locator: () => ({ evaluateAll: childProbe }) }));
+    const main = vi.fn(() => Promise.resolve({ populated: false, frames: children.length }));
+    const repeated = vi.fn();
     const page = {
       url: () => 'about:blank',
+      evaluate: main,
       locator: () => ({
-        evaluateAll: () => Promise.resolve({ populated: false, frames: children.length }),
+        evaluateAll: repeated,
         nth: (i: number) => ({ contentFrame: () => children[i] }),
       }),
       frames: () => children,
@@ -215,6 +218,8 @@ describe('takeRedactedAiSnapshotText', () => {
     } as unknown as Page;
     expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
     expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
+    expect(main).toHaveBeenCalledTimes(2);
+    expect(repeated).not.toHaveBeenCalled();
     expect(childProbe).toHaveBeenCalledTimes(2 * children.length);
   });
 
