@@ -365,23 +365,23 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       });
       const context = page.context();
       const connect = context.newCDPSession.bind(context);
-      let installs = 0;
+      const rootsPerInstall: number[] = [];
       vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
         const session = await connect(target);
         const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
-        session.send = (async (method: string, params?: { executionContextId?: number; arguments?: object[] }) => {
-          if (
-            method === 'Runtime.callFunctionOn' &&
-            params?.executionContextId !== undefined &&
-            (params.arguments?.length ?? 0) >= 20
-          )
-            installs++;
+        session.send = (async (
+          method: string,
+          params?: { objectGroup?: string; arguments?: { objectId?: string }[] },
+        ) => {
+          if (method === 'Runtime.callFunctionOn' && params?.objectGroup === 'browserclaw-field-observers')
+            rootsPerInstall.push(params.arguments?.filter((arg) => arg.objectId !== undefined).length ?? 0);
           return await send(method, params);
         }) as typeof session.send;
         return session;
       });
       expect(await captures.ai()).toContain('ordinary-address');
-      expect(installs).toBe(1);
+      expect(rootsPerInstall.length).toBeGreaterThan(0);
+      expect(new Set(rootsPerInstall)).toEqual(new Set([21]));
     });
 
     it('classifies each field against its own element, not the whole document', async () => {
