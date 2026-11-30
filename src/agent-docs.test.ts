@@ -160,7 +160,11 @@ describe('agent skill copies and plugin manifests', () => {
       ).toEqual(['browserclaw']);
   });
 
-  it('the four manifest version fields equal package.json version', () => {
+  it('the lockfile and versioned manifests match the package version', () => {
+    expect(readJson('package-lock.json')).toMatchObject({
+      version: pkg.version,
+      packages: { '': { version: pkg.version } },
+    });
     const versions = [
       ...PLUGIN_MANIFESTS.map((file) => readJson(file).version),
       pluginsOf('.claude-plugin/marketplace.json')[0]?.version,

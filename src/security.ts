@@ -337,17 +337,7 @@ const BLOCKED_IPV4_RANGES = new Set([
   'reserved',
 ]);
 
-const BLOCKED_IPV6_RANGES = new Set([
-  'unspecified',
-  'loopback',
-  'linkLocal',
-  'uniqueLocal',
-  'multicast',
-  'reserved',
-  'benchmarking',
-  'discard',
-  'orchid2',
-]);
+const UNBLOCKED_IPV6_RANGES = new Set(['unicast', 'ipv4Mapped', 'rfc6145', 'rfc6052', '6to4', 'teredo']);
 
 const RFC2544_BENCHMARK_PREFIX: [ipaddr.IPv4, number] = [ipaddr.IPv4.parse('198.18.0.0'), 15];
 
@@ -475,8 +465,7 @@ function isBlockedSpecialUseIpv6Address(address: ipaddr.IPv6, opts?: IsPrivateIp
   )
     return true;
   if (range === 'uniqueLocal' && opts?.allowUniqueLocalRange === true) return false;
-  if (BLOCKED_IPV6_RANGES.has(range)) return true;
-  return (address.parts[0] & 0xffc0) === 0xfec0;
+  return !UNBLOCKED_IPV6_RANGES.has(range);
 }
 
 function decodeIpv4FromHextets(high: number, low: number): ipaddr.IPv4 {
@@ -505,9 +494,8 @@ function isRfc8215Nat64LocalUseAddress(address: ipaddr.IPv6): boolean {
 function isBlockedTrustedResolvedIpv6Address(address: string): boolean {
   const parsed = parseCanonicalIpAddress(address);
   if (parsed?.kind() !== 'ipv6') return false;
-  const range = parsed.range();
-  if (range !== 'unicast' && range !== 'rfc6052') return false;
-  return isBlockedSpecialUseIpv6Address(parsed as ipaddr.IPv6);
+  const v6 = parsed as ipaddr.IPv6;
+  return (v6.parts[0] & 0xffc0) === 0xfec0 || isRfc8215Nat64LocalUseAddress(v6);
 }
 
 function resolveIpv4SpecialUseBlockOptions(policy?: SsrfPolicy): IsPrivateIpv4Opts {

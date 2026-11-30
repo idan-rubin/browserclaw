@@ -7,7 +7,7 @@ import { WebSocketServer } from 'ws';
 
 import { closeCdpSocket, fetchCdpJson, openPinnedCdpSocket } from './cdp-network.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
-import { getChromeWebSocketUrl } from './chrome-launcher.js';
+import { getChromeWebSocketEndpoint, getChromeWebSocketUrl } from './chrome-launcher.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import { connectBrowser, disconnectBrowser } from './connection.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
@@ -316,6 +316,37 @@ describe('pinned CDP network', () => {
     }
   });
 
+  it.each(['/json/version', '/json/version/'])(
+    'remembers a redirect at %s when authenticated discovery needs the trailing slash',
+    async (redirectFrom) => {
+      const source = await httpFixture((req, res) => {
+        if (req.url === redirectFrom) {
+          res.writeHead(302, { location: `/gateway${redirectFrom}` });
+        } else if (req.url?.endsWith('/version/') === true && req.headers.authorization === 'Bearer test') {
+          res.end(
+            JSON.stringify({
+              webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/test',
+              'File-Path-Style': 'windows',
+            }),
+          );
+          return;
+        } else {
+          res.writeHead(404);
+        }
+        res.end();
+      });
+      try {
+        await expect(getChromeWebSocketEndpoint(source.url, 500, 'test')).resolves.toMatchObject({
+          url: `${source.url.replace('http:', 'ws:')}/devtools/browser/test`,
+          discoveryRedirected: true,
+          filePathStyle: 'windows',
+        });
+      } finally {
+        await source.close();
+      }
+    },
+  );
+
   it('bounds full response consumption even after successful headers', async () => {
     const source = await httpFixture((_req, res) => {
       res.writeHead(200);
@@ -364,6 +395,7 @@ describe('pinned CDP network', () => {
 
   it('control: follows a same-authority WebSocket redirect with credentials', async () => {
     const auth: string[] = [];
+    const onRedirect = vi.fn();
     const source = await httpFixture((req, res) => {
       auth.push(req.headers.authorization ?? '');
       res.writeHead(302, { location: '/socket' });
@@ -384,9 +416,10 @@ describe('pinned CDP network', () => {
     try {
       const socket = await openPinnedCdpSocket(
         { url: `${source.url.replace('http:', 'ws:')}/start` },
-        { timeoutMs: 500, headers: { Authorization: 'Bearer socket' } },
+        { timeoutMs: 500, headers: { Authorization: 'Bearer socket' }, onRedirect },
       );
       expect(auth).toEqual(['Bearer socket', 'Bearer socket']);
+      expect(onRedirect).toHaveBeenCalledOnce();
       closeCdpSocket(socket);
     } finally {
       for (const client of sockets.clients) client.terminate();

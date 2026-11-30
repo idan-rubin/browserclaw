@@ -4,6 +4,7 @@ import { createPopupFence } from './actions/popup-fence.js';
 import { cdpNetworkLogs, createCdpNetworkLog } from './cdp-network-log.js';
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
+import { isLocalWsl2Browser, windowsDownloadPath } from './wsl-downloads.js';
 
 const MAX_DIAGNOSTIC_TARGETS = 3;
 const MAX_DIAGNOSTIC_TARGET_ID_CHARS = 128;
@@ -12,6 +13,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function reportsWindowsOnlyGpuSubsystemId(systemInfo: unknown): boolean {
+  const devices = record(record(systemInfo)?.gpu)?.devices;
+  return Array.isArray(devices) && devices.some((device: unknown) => typeof record(device)?.subSysId === 'number');
 }
 
 function isConnectTimeout(error: unknown): boolean {
@@ -23,11 +29,23 @@ function isConnectTimeout(error: unknown): boolean {
 /** Public Playwright transport API: our validated DNS pin owns the actual socket. */
 export async function connectOverPinnedCdp(
   endpoint: CdpEndpoint,
-  opts: { timeoutMs: number; headers?: Record<string, string> },
+  opts: { timeoutMs: number; headers?: Record<string, string>; configuredUrl?: string },
 ): Promise<Browser> {
   const deadline = Date.now() + Math.max(1, opts.timeoutMs);
-  const socket = await openPinnedCdpSocket(endpoint, { ...opts, playwrightDefaults: true });
+  let redirected = endpoint.discoveryRedirected === true;
+  const socket = await openPinnedCdpSocket(endpoint, {
+    ...opts,
+    playwrightDefaults: true,
+    onRedirect: () => {
+      redirected = true;
+    },
+  });
   const networkLog = createCdpNetworkLog();
+  const directWsl =
+    !redirected &&
+    isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.advertisedUrl ?? endpoint.url, socket.url);
+  let windowsBrowser = directWsl && endpoint.filePathStyle === 'windows';
+  let queuedSend: Promise<void> | undefined;
   let onMessage: ConnectOverCDPTransport['onmessage'];
   let onClose: ConnectOverCDPTransport['onclose'];
   const pending: object[] = [];
@@ -99,7 +117,7 @@ export async function connectOverPinnedCdp(
         : undefined,
     );
   };
-  const forward = (message: object): void => {
+  const write = (message: object): void => {
     const command = record(message);
     const id = command?.id;
     const sessionId = command?.sessionId;
@@ -112,6 +130,33 @@ export async function connectOverPinnedCdp(
       close();
       throw error;
     }
+  };
+  const forward = (message: object): void => {
+    const command = record(message);
+    const params =
+      windowsBrowser && command?.method === 'Browser.setDownloadBehavior' ? record(command.params) : undefined;
+    const path = params?.downloadPath;
+    const translate =
+      typeof path === 'string' && path.startsWith('/') && !path.startsWith('//') && !path.includes('\0');
+    if (!translate && queuedSend === undefined) {
+      write(message);
+      return;
+    }
+    const isClosed = (): boolean => closeReason !== undefined || socket.readyState !== socket.OPEN;
+    const next = (queuedSend ?? Promise.resolve())
+      .then(async () => {
+        if (isClosed()) return;
+        const translated = translate ? await windowsDownloadPath(path) : undefined;
+        if (!isClosed())
+          write(translated === undefined ? message : { ...message, params: { ...params, downloadPath: translated } });
+      })
+      .catch((error: unknown) => {
+        close(error instanceof Error ? error.message : String(error));
+      });
+    queuedSend = next;
+    void next.then(() => {
+      if (queuedSend === next) queuedSend = undefined;
+    });
   };
   const transport: ConnectOverCDPTransport = {
     send(message) {
@@ -157,10 +202,11 @@ export async function connectOverPinnedCdp(
     params?: object,
     sessionId?: string,
     onReply?: (message: Record<string, unknown>) => void,
-  ): void => {
+  ): number => {
     const id = nextInternalId--;
     socket.send(JSON.stringify({ id, method, ...(sessionId !== undefined ? { sessionId } : {}), params }));
     if (onReply) internalReplies.set(id, onReply);
+    return id;
   };
   const popupFence = createPopupFence({
     send: (method, params, sessionId) =>
@@ -257,6 +303,21 @@ export async function connectOverPinnedCdp(
     notifyClose(error.message);
   });
   try {
+    if (directWsl && endpoint.filePathStyle === undefined) {
+      windowsBrowser = await new Promise<boolean>((resolve) => {
+        const id = sendInternal('SystemInfo.getInfo', undefined, undefined, (reply) => {
+          clearTimeout(timer);
+          resolve(reportsWindowsOnlyGpuSubsystemId(reply.result));
+        });
+        const timer = setTimeout(
+          () => {
+            internalReplies.delete(id);
+            resolve(false);
+          },
+          Math.max(1, Math.min(1000, Math.floor((deadline - Date.now()) / 2))),
+        );
+      });
+    }
     const browser = await chromium.connectOverCDP(transport, { timeout: Math.max(1, deadline - Date.now()) });
     cdpNetworkLogs.set(browser, networkLog);
     popupFence.bind(browser);

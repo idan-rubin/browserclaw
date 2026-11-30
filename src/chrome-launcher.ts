@@ -1173,6 +1173,7 @@ async function fetchChromeVersion(
   timeoutMs = 500,
   authToken?: string,
   ssrfPolicy?: SsrfPolicy,
+  onRedirect?: () => void,
   versionPath = '/json/version',
 ): Promise<Record<string, unknown> | null> {
   try {
@@ -1186,6 +1187,7 @@ async function fetchChromeVersion(
       headers,
       ssrfPolicy,
       configuredUrl: cdpUrl,
+      onRedirect,
     });
     if (data === null || data === undefined || typeof data !== 'object') return null;
     return data as Record<string, unknown>;
@@ -1200,16 +1202,17 @@ async function fetchChromeVersionWithCredentialFallback(
   timeoutMs = 500,
   authToken?: string,
   ssrfPolicy?: SsrfPolicy,
+  onRedirect?: () => void,
 ): Promise<Record<string, unknown> | null> {
   const deadline = Date.now() + Math.max(1, timeoutMs);
-  const primary = await fetchChromeVersion(cdpUrl, timeoutMs, authToken, ssrfPolicy);
+  const primary = await fetchChromeVersion(cdpUrl, timeoutMs, authToken, ssrfPolicy, onRedirect);
   const authenticated = stripUrlCredentials(cdpUrl) !== cdpUrl || (authToken !== undefined && authToken !== '');
   if (!authenticated) return primary;
   const primaryWsUrl = typeof primary?.webSocketDebuggerUrl === 'string' ? primary.webSocketDebuggerUrl.trim() : '';
   if (primaryWsUrl !== '') return primary;
   const remaining = deadline - Date.now();
   if (remaining <= 0) return primary;
-  const fallback = await fetchChromeVersion(cdpUrl, remaining, authToken, ssrfPolicy, '/json/version/');
+  const fallback = await fetchChromeVersion(cdpUrl, remaining, authToken, ssrfPolicy, onRedirect, '/json/version/');
   return fallback ?? primary;
 }
 
@@ -1276,16 +1279,20 @@ export async function getChromeWebSocketEndpoint(
     if (isDirectCdpWebSocketEndpoint(cdpUrl)) return { url: cdpUrl, lookup: configured?.lookup };
     const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
     const discoveryUrl = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
+    const discovery: Pick<CdpEndpoint, 'discoveryRedirected' | 'filePathStyle'> = {};
     const version = await fetchChromeVersionWithCredentialFallback(
       discoveryUrl,
       Math.max(1, deadline - Date.now()),
       authToken,
       cdpControlPolicy,
+      () => {
+        discovery.discoveryRedirected = true;
+      },
     );
     const rawWsUrl = version?.webSocketDebuggerUrl;
     const wsUrl = typeof rawWsUrl === 'string' ? rawWsUrl.trim() : '';
     if (wsUrl === '') {
-      if (isWebSocketUrl(cdpUrl)) return { url: cdpUrl, lookup: configured?.lookup };
+      if (isWebSocketUrl(cdpUrl)) return { url: cdpUrl, lookup: configured?.lookup, ...discovery };
       return null;
     }
     const normalized = normalizeCdpWsUrl(wsUrl, discoveryUrl);
@@ -1298,7 +1305,9 @@ export async function getChromeWebSocketEndpoint(
       },
       controller.signal,
     );
-    return { url: normalized, lookup: pin?.lookup };
+    const filePathStyle = version?.['File-Path-Style'];
+    if (filePathStyle === 'windows' || filePathStyle === 'posix') discovery.filePathStyle = filePathStyle;
+    return { url: normalized, advertisedUrl: wsUrl, lookup: pin?.lookup, ...discovery };
   } finally {
     clearTimeout(timer);
   }
