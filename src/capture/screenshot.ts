@@ -1,10 +1,10 @@
 import type { ElementHandle } from 'playwright-core';
 
 import { getPageForTargetId, ensurePageState, resolveRefLocator, interactionDeadline } from '../connection.js';
-import { withAllowedCapture } from '../snapshot/capture-policy.js';
 import type { SsrfPolicy } from '../types.js';
 
 import { captureScreenshotWithEmulation, withScreenshotRendering } from './screenshot-capture.js';
+import { withAllowedVisualCapture } from './visual-policy.js';
 
 export async function takeScreenshotViaPlaywright(opts: {
   cdpUrl: string;
@@ -26,14 +26,14 @@ export async function takeScreenshotViaPlaywright(opts: {
   ensurePageState(page);
   opts.signal?.throwIfAborted();
 
-  return await withAllowedCapture({
+  return await withAllowedVisualCapture({
     cdpUrl: opts.cdpUrl,
     targetId: opts.targetId,
     ssrfPolicy: opts.ssrfPolicy,
     timeoutMs: opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? opts.timeoutMs : undefined,
     page,
     signal: opts.signal,
-    run: async (_assertCurrent, signal) => {
+    run: async (assertCurrent, signal) => {
       const type = opts.type ?? 'png';
       const locator =
         opts.ref !== undefined && opts.ref !== ''
@@ -46,6 +46,7 @@ export async function takeScreenshotViaPlaywright(opts: {
           : opts.element !== undefined && opts.element !== ''
             ? page.locator(opts.element).first()
             : undefined;
+      assertCurrent();
       return {
         buffer: await captureScreenshotWithEmulation(
           page,
@@ -77,7 +78,7 @@ export async function screenshotWithLabelsViaPlaywright(opts: {
   });
   ensurePageState(page);
 
-  return await withAllowedCapture({
+  return await withAllowedVisualCapture({
     cdpUrl: opts.cdpUrl,
     targetId: opts.targetId,
     ssrfPolicy: opts.ssrfPolicy,

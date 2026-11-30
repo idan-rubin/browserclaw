@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { captureNativeRoleSnapshot } from './native-capture.js';
 
+vi.mock(import('./sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withStableFieldSensitivity: (_session, _timeout, capture) => capture(),
+}));
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {

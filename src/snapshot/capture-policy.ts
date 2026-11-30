@@ -7,8 +7,7 @@ import type { SsrfPolicy } from '../types.js';
 
 import { withSnapshotFrameGuard } from './capture-guard.js';
 
-/** Admit the documents the capture reads while their navigation listeners are active. */
-export async function withAllowedCapture<T>(opts: {
+export interface CaptureOptions<T> {
   page: Page;
   cdpUrl: string;
   targetId?: string;
@@ -18,7 +17,33 @@ export async function withAllowedCapture<T>(opts: {
   sourceUrl?: string;
   timeoutMs?: number;
   run: (assertCurrent: () => void, signal: AbortSignal) => Promise<T>;
-}): Promise<T> {
+}
+
+export async function assertCaptureFrameUrlAllowed(
+  url: string,
+  opts: { cdpUrl: string; ssrfPolicy?: SsrfPolicy; signal: AbortSignal },
+): Promise<void> {
+  opts.signal.throwIfAborted();
+  // Inline and Chromium error documents have no network destination of their own.
+  if (
+    url === '' ||
+    /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(url) ||
+    url.startsWith('data:') ||
+    url.startsWith('blob:null/') ||
+    url.startsWith('chrome-error://chromewebdata/')
+  )
+    return;
+  await assertBrowserNavigationAllowed({
+    url: url.startsWith('blob:') ? url.slice('blob:'.length) : url,
+    ...withBrowserNavigationPolicy(opts.ssrfPolicy, {
+      browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
+    }),
+    signal: opts.signal,
+  });
+}
+
+/** Admit the documents the capture reads while their navigation listeners are active. */
+export async function withAllowedCapture<T>(opts: CaptureOptions<T>): Promise<T> {
   return await withSnapshotFrameGuard({
     ...opts,
     run: async (assertCurrent, signal) => {
@@ -32,16 +57,12 @@ export async function withAllowedCapture<T>(opts: {
       } else {
         frames.push(...opts.page.frames().filter((frame) => frame !== main));
       }
-      const policy = withBrowserNavigationPolicy(opts.ssrfPolicy, {
-        browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
-      });
       const checked = new Set<string>();
       for (const frame of frames) {
         assertCurrent();
         const url = frame.url();
-        // A child with no committed URL or with srcdoc inherits its admitted parent.
-        if (url === '' || url.split('#', 1)[0] === 'about:srcdoc' || checked.has(url)) continue;
-        await assertBrowserNavigationAllowed({ url, ...policy, signal });
+        if (checked.has(url)) continue;
+        await assertCaptureFrameUrlAllowed(url, { ...opts, signal });
         checked.add(url);
       }
       assertCurrent();

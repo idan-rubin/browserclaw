@@ -4,7 +4,8 @@ import path from 'node:path';
 import posix from 'node:path/posix';
 
 function isOwnedDirectory(stat: fs.Stats, uid: number, privateRoot: boolean): boolean {
-  return stat.isDirectory() && stat.uid === uid && (stat.mode & (privateRoot ? 0o077 : 0o022)) === 0;
+  // The private root already prevents other users from traversing its children.
+  return stat.isDirectory() && stat.uid === uid && (!privateRoot || (stat.mode & 0o077) === 0);
 }
 
 function ensureOwnedDirectory(directory: string, uid: number, privateRoot: boolean): boolean {

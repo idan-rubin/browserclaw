@@ -37,7 +37,7 @@ export async function captureNativeRoleSnapshot(opts: {
             assertCurrent: opts.assertCurrent,
             run: async (rootBackendNodeId) => {
               await session.send('Accessibility.enable');
-              const nodes = await withStableFieldSensitivity(session, async () => {
+              const nodes = await withStableFieldSensitivity(session, opts.remaining(), async () => {
                 const nodes = await readScopedAXNodes(session, rootBackendNodeId);
                 await redactSensitiveAXNodeValues(session, nodes);
                 await redactAXNodesInsideSensitiveField(session, nodes, rootBackendNodeId);

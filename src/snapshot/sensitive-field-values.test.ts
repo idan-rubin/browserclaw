@@ -1,5 +1,3 @@
-import { EventEmitter } from 'node:events';
-
 import type { CDPSession, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -11,6 +9,11 @@ import {
   redactSensitiveAXNodeValues,
   takeRedactedAiSnapshotText,
 } from './sensitive-field-values.js';
+
+vi.mock(import('./sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withPageFieldSensitivity: (_page, _timeout, capture) => capture(),
+}));
 
 describe('isSensitiveFieldDescriptor', () => {
   it.each([
@@ -168,17 +171,7 @@ describe('redactAiSnapshotFieldValues', () => {
 describe('takeRedactedAiSnapshotText', () => {
   const snapshot = '- textbox "Password" [ref=e2]: hunter2\n- textbox "City" [ref=e4]: Lisbon';
   const pageAnswering = (ordinary: (selector: string) => Promise<number>, present = 1): Page =>
-    Object.assign(new EventEmitter(), {
-      frames: () => [{}],
-      context: () => ({
-        newCDPSession: () =>
-          Promise.resolve(
-            Object.assign(new EventEmitter(), {
-              send: () => Promise.resolve({}),
-              detach: () => Promise.resolve(),
-            }),
-          ),
-      }),
+    ({
       ariaSnapshot: () => Promise.resolve(snapshot),
       locator: (selector: string) => ({
         count: () => Promise.resolve(present),

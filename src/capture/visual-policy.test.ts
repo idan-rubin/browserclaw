@@ -28,7 +28,7 @@ const captures = [
 ] as const;
 
 function fixture() {
-  const frame = { url: () => 'about:blank' };
+  const frame = { url: () => 'about:blank', isDetached: () => false };
   const render = vi.fn(() => Promise.resolve(Buffer.from('fixture')));
   const overlay = { evaluate: vi.fn().mockResolvedValue(undefined), dispose: vi.fn().mockResolvedValue(undefined) };
   const page = Object.assign(new EventEmitter(), {
@@ -58,7 +58,7 @@ describe.each(captures)('%s document admission', (_name, capture) => {
 
   it('admits visible child frames before rendering', async () => {
     const { page, frame, render } = fixture();
-    vi.spyOn(page, 'frames').mockReturnValue([frame, { url: () => 'data:text/plain,fixture' }]);
+    vi.spyOn(page, 'frames').mockReturnValue([frame, { ...frame, url: () => 'http://127.0.0.1/' }]);
     await expect(capture()).rejects.toMatchObject({ name: 'InvalidBrowserNavigationUrlError' });
     expect(render).not.toHaveBeenCalled();
   });
@@ -68,10 +68,12 @@ it('removes the original label overlay when a child frame attaches during captur
   const { page, render, overlay } = fixture();
   mocks.bounds.mockResolvedValue({ x: 5, y: 5, width: 20, height: 20 });
   render.mockImplementationOnce(() => {
-    page.emit('frameattached', {});
+    page.emit('frameattached', { url: () => 'about:blank' });
     return Promise.resolve(Buffer.from('changed'));
   });
-  await expect(screenshotWithLabelsViaPlaywright({ cdpUrl, refs: ['e1'] })).rejects.toBeInstanceOf(NavigationRaceError);
+  await expect(screenshotWithLabelsViaPlaywright({ cdpUrl, refs: ['e1'] })).resolves.toMatchObject({
+    buffer: Buffer.from('changed'),
+  });
   expect(overlay.evaluate).toHaveBeenCalledOnce();
   expect(overlay.dispose).toHaveBeenCalledOnce();
 });

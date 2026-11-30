@@ -39,6 +39,11 @@ describe('snapshot empty/degenerate input handling', () => {
 // snapshotAria timeout + CDP session detach
 // ─────────────────────────────────────────────────────────────────────────────
 
+vi.mock(import('./sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withStableFieldSensitivity: (_session, _timeout, capture) => capture(),
+}));
+
 vi.mock('../actions/navigation.js', () => ({
   assertPageNavigationCompletedSafely: () => Promise.resolve(),
 }));

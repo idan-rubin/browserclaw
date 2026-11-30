@@ -134,6 +134,35 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       'aria tree': async () => JSON.stringify((await snapshotAria({ cdpUrl: 'test' })).nodes),
     };
 
+    it.each(['ai', 'role', 'aria tree'] as const)(
+      'reads ordinary fields during live text and chat updates in %s',
+      async (mode) => {
+        await page.setContent(
+          form + '<div id="clock">0</div><div id="stream"></div>' + '<ul>' + '<li>row</li>'.repeat(600) + '</ul>',
+        );
+        await page.evaluate(() => {
+          let n = 0;
+          const clock = document.querySelector('#clock');
+          const stream = document.querySelector('#stream');
+          if (!clock || !stream) throw new Error('Missing page fixture');
+          setInterval(() => {
+            clock.textContent = String(++n);
+            const line = document.createElement('article');
+            line.innerHTML = '<p><em>new message</em></p>';
+            stream.append(line);
+            if (stream.childElementCount > 4) stream.firstElementChild?.remove();
+          }, 10);
+        });
+        for (let i = 0; i < 3; i++) {
+          const result = await captures[mode]();
+          expect(result).toContain('Lisbon-visible');
+          expect(result).not.toContain('246810-otp');
+        }
+        expect(await page.locator('#stream p').count()).toBeGreaterThan(0);
+      },
+      20_000,
+    );
+
     describe.each(['earlier-sample', 'later-sample'])('when the next form step holds %s', (nextValue) => {
       it.each(['ai', 'role', 'aria tree'] as const)(
         'discards a field from an earlier form step in %s',

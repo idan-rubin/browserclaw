@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,6 +29,27 @@ describe.skipIf(process.platform === 'win32')('private Unix browser staging', ()
     expect(resolveBrowserStagingRoot([physical])).toBe(root);
     ensureBrowserStagingDirectory(root, 'uploads');
     expect(fs.readFileSync(upload, 'utf8')).toBe('fixture');
+    expect(fs.statSync(root).mode & 0o777).toBe(0o700);
+  });
+
+  it('reuses a README-staged upload created under umask 002', () => {
+    const root = resolveBrowserStagingRoot([parent]);
+    const uploads = join(root, 'uploads');
+    execFileSync(process.execPath, ['--input-type=module', '-', uploads], {
+      input: `
+        import { mkdirSync, writeFileSync } from 'node:fs';
+        import { join } from 'node:path';
+        process.umask(0o002);
+        const uploads = process.argv[2];
+        mkdirSync(uploads, { recursive: true });
+        writeFileSync(join(uploads, 'report.txt'), 'staged');
+      `,
+    });
+    expect(fs.statSync(uploads).mode & 0o777).toBe(0o775);
+    ensureBrowserStagingDirectory(root, 'uploads');
+    expect(resolveBrowserStagingRoot([parent])).toBe(root);
+    expect(fs.readdirSync(parent)).toHaveLength(1);
+    expect(fs.readFileSync(join(uploads, 'report.txt'), 'utf8')).toBe('staged');
     expect(fs.statSync(root).mode & 0o777).toBe(0o700);
   });
 
