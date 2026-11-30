@@ -165,6 +165,26 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
     expect(await page.title()).toBe('main');
   });
 
+  it('binds nested refs to the current iframe after its element is replaced', async () => {
+    await page.goto(`${base}/a`);
+    const nested = `<iframe id="outer" srcdoc="&lt;iframe src='/widget'&gt;&lt;/iframe&gt;"></iframe>`;
+    await page.setContent(nested);
+    const button = page.frameLocator('#outer').frameLocator('iframe').getByRole('button', { name: 'Widget' });
+    await button.waitFor();
+    const snapshot = () => snapshotAi({ cdpUrl: 'test', ssrfPolicy: ALLOW_LOCAL });
+    const original = refOf(await snapshot(), 'Widget');
+    expect(refOf(await snapshot(), 'Widget')).toBe(original);
+    await page.locator('#outer').evaluate((frame) => {
+      frame.replaceWith(frame.cloneNode(true));
+    });
+    await button.waitFor();
+    const replacement = refOf(await snapshot(), 'Widget');
+    expect(replacement).not.toBe(original);
+    expect(await staleReason(original)).toBe('frame-detached');
+    await click(replacement);
+    expect(await page.frameLocator('#outer').locator('title').textContent()).toBe('widget');
+  });
+
   it('refs inside a navigated iframe are document-replaced and never click the new content', async () => {
     await page.setContent(`<iframe id="w" src="${base}/widget"></iframe>`);
     await page.frameLocator('#w').getByRole('button').waitFor();

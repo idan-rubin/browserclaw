@@ -17,6 +17,7 @@ vi.mock('../connection.js', async (importOriginal) => ({
 import { snapshotAi } from './ai-snapshot.js';
 import { snapshotRole, snapshotAria } from './aria-snapshot.js';
 import { takeRedactedAiSnapshotText } from './sensitive-field-values.js';
+import { withPageFieldSensitivity } from './sensitivity-guard.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
@@ -353,6 +354,86 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       await expect(snapshotRole({ cdpUrl: 'test', selector: '#sample' })).rejects.toThrow('Field sensitivity changed');
     });
 
+    it('observes nested author roots in shared and separate frame renderers', async () => {
+      await page.route('https://forms-parent.test/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: '<iframe srcdoc="<p>Inline</p>"></iframe><iframe src="https://forms-child.test/"></iframe>',
+        }),
+      );
+      await page.route('https://forms-child.test/', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<p>Child</p>' }),
+      );
+      await page.goto('https://forms-parent.test/');
+      const children = page.frames().filter((frame) => frame !== page.mainFrame());
+      expect(children).toHaveLength(2);
+      for (const frame of children) {
+        await frame.evaluate(() => {
+          const host = document.createElement('section');
+          document.body.append(host);
+          const innerHost = document.createElement('div');
+          host.attachShadow({ mode: 'closed' }).append(innerHost);
+          const field = document.createElement('div');
+          field.setAttribute('role', 'textbox');
+          field.setAttribute('autocomplete', 'one-time-code');
+          innerHost.attachShadow({ mode: 'open' }).append(field);
+          document.addEventListener(
+            'advance-form',
+            () => {
+              field.removeAttribute('autocomplete');
+            },
+            { once: true },
+          );
+        });
+        await expect(
+          withPageFieldSensitivity(page, 5_000, () =>
+            frame.evaluate(() => document.dispatchEvent(new Event('advance-form'))),
+          ),
+        ).rejects.toThrow('Field sensitivity changed');
+      }
+    });
+
+    it('reuses stable renderer roots and refreshes them when a closed form root appears', async () => {
+      await page.setContent('<section id="host"></section><div role="textbox">Ordinary</div>');
+      const context = page.context();
+      const connect = context.newCDPSession.bind(context);
+      let deepReads = 0;
+      vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+        const session = await connect(target);
+        const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+        session.send = (async (method: string, params?: { depth?: number }) => {
+          if (method === 'DOM.getDocument' && params?.depth === -1) deepReads++;
+          return await send(method, params);
+        }) as typeof session.send;
+        return session;
+      });
+      const sample = () => withPageFieldSensitivity(page, 5_000, () => Promise.resolve('sample'));
+      await expect(sample()).resolves.toBe('sample');
+      const initialReads = deepReads;
+      expect(initialReads).toBeGreaterThan(0);
+      await expect(sample()).resolves.toBe('sample');
+      expect(deepReads).toBe(initialReads);
+      await page.locator('#host').evaluate((host) => {
+        const field = document.createElement('div');
+        field.setAttribute('role', 'textbox');
+        field.setAttribute('autocomplete', 'one-time-code');
+        host.attachShadow({ mode: 'closed' }).append(field);
+        document.addEventListener(
+          'advance-step',
+          () => {
+            field.removeAttribute('autocomplete');
+          },
+          { once: true },
+        );
+      });
+      await expect(
+        withPageFieldSensitivity(page, 5_000, () =>
+          page.evaluate(() => document.dispatchEvent(new Event('advance-step'))),
+        ),
+      ).rejects.toThrow('Field sensitivity changed');
+      expect(deepReads).toBeGreaterThan(initialReads);
+    });
+
     it('observes author shadow roots together in their isolated frame', async () => {
       await page.setContent('<main></main>');
       await page.evaluate(() => {
@@ -365,7 +446,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       });
       const context = page.context();
       const connect = context.newCDPSession.bind(context);
-      const rootsPerInstall: number[] = [];
+      const closedRootHandles: number[] = [];
       vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
         const session = await connect(target);
         const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
@@ -374,14 +455,94 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
           params?: { objectGroup?: string; arguments?: { objectId?: string }[] },
         ) => {
           if (method === 'Runtime.callFunctionOn' && params?.objectGroup === 'browserclaw-field-observers')
-            rootsPerInstall.push(params.arguments?.filter((arg) => arg.objectId !== undefined).length ?? 0);
+            closedRootHandles.push(params.arguments?.filter((arg) => arg.objectId !== undefined).length ?? 0);
           return await send(method, params);
         }) as typeof session.send;
         return session;
       });
       expect(await captures.ai()).toContain('ordinary-address');
-      expect(rootsPerInstall.length).toBeGreaterThan(0);
-      expect(new Set(rootsPerInstall)).toEqual(new Set([21]));
+      expect(closedRootHandles.length).toBeGreaterThan(0);
+      expect(new Set(closedRootHandles)).toEqual(new Set([10]));
+    });
+
+    it.each(['visible', 'hidden'])(
+      'reads a prefilled ordinary field in a previously %s, field-free child',
+      async (visibility) => {
+        await page.setContent(
+          `<h1>Trip</h1><iframe ${visibility === 'hidden' ? 'hidden' : ''} srcdoc="<main>Step one</main>"></iframe>`,
+        );
+        const frame = page.frames()[1];
+        expect(await captures.ai()).toContain('Trip');
+        await frame.locator('main').evaluate((main) => {
+          const input = document.createElement('input');
+          input.setAttribute('aria-label', 'Destination');
+          input.value = 'Lisbon';
+          main.append(input);
+        });
+        await page.locator('iframe').evaluate((element) => {
+          element.removeAttribute('hidden');
+        });
+        expect(await captures.ai()).toContain('Lisbon');
+      },
+    );
+
+    it('guards populated frames and masks a field made visible after the frame check', async () => {
+      await page.route('https://trip-main.test/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body:
+            '<input aria-label="From" value="Dublin"><iframe src="https://trip-next.test/"></iframe>' +
+            '<iframe id="hidden" hidden src="https://trip-late.test/"></iframe>',
+        }),
+      );
+      await page.route('https://trip-next.test/', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<main>Next</main>' }),
+      );
+      await page.route('https://trip-late.test/', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<input aria-label="Later" value="Kyoto">' }),
+      );
+      await page.goto('https://trip-main.test/');
+      const next = page.frame({ url: 'https://trip-next.test/' });
+      const hidden = page.frame({ url: 'https://trip-late.test/' });
+      if (!next || !hidden) throw new Error('Missing fixture frames');
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
+      const snapshot = () => takeRedactedAiSnapshotText(page, 5_000);
+      expect(await snapshot()).toContain('Dublin');
+      expect(attach.mock.calls.map(([target]) => target)).not.toContain(hidden);
+      expect(attach.mock.calls.map(([target]) => target)).not.toContain(next);
+      await next.setContent('<input aria-label="To" value="Lisbon">');
+      attach.mockClear();
+      expect(await snapshot()).toContain('Lisbon');
+      expect(attach.mock.calls.map(([target]) => target)).toContain(next);
+      expect(attach.mock.calls.map(([target]) => target)).not.toContain(hidden);
+      const original = page.ariaSnapshot.bind(page);
+      vi.spyOn(page, 'ariaSnapshot').mockImplementationOnce(async (options) => {
+        await page.locator('#hidden').evaluate((element) => {
+          element.removeAttribute('hidden');
+        });
+        return await original(options);
+      });
+      const changed = await snapshot();
+      expect(changed).toContain('Dublin');
+      expect(changed).toContain('[redacted]');
+      expect(changed).not.toContain('Kyoto');
+      expect(await snapshot()).toContain('Kyoto');
+    });
+
+    it('skips field observation for an empty textbox and reads its next typed value', async () => {
+      await page.setContent('<iframe srcdoc="<div id=host></div>"></iframe>');
+      const frame = page.frames()[1];
+      await captures.ai();
+      await frame.locator('#host').evaluate((host) => {
+        host.attachShadow({ mode: 'open' }).innerHTML = '<input aria-label="City">';
+      });
+      expect(await captures.ai()).toContain('City');
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
+      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('City');
+      expect(attach).not.toHaveBeenCalled();
+      await frame.getByRole('textbox').fill('Lisbon');
+      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Lisbon');
+      expect(attach).toHaveBeenCalled();
     });
 
     it('classifies each field against its own element, not the whole document', async () => {

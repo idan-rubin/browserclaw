@@ -1,4 +1,4 @@
-import type { CDPSession, Page } from 'playwright-core';
+import type { CDPSession, Frame, Page } from 'playwright-core';
 
 import { withPlaywrightPageCdpSession } from '../connection.js';
 
@@ -7,6 +7,7 @@ import {
   SENSITIVE_AUTOCOMPLETE_TOKENS,
   SENSITIVE_FIELD_SELECTOR,
 } from './field-descriptor.js';
+import { withMainFrameTopology, type ObservationTopology, type TopologyCache } from './observation-session.js';
 
 export class SnapshotFormChangedError extends Error {}
 
@@ -34,6 +35,7 @@ interface DomNode {
   nodeId: number;
   backendNodeId: number;
   nodeName: string;
+  localName: string;
   attributes?: string[];
   frameId?: string;
   contentDocument?: DomNode;
@@ -43,16 +45,21 @@ interface DomNode {
 }
 
 function observationTree(root: DomNode, mainFrame: string) {
-  const roots: { id: number; frame: string }[] = [];
+  const roots: ObservationTopology['roots'] = [];
   interface ShadowHost {
     slots: number[];
     sensitive: boolean;
   }
   const hosts: ShadowHost[] = [];
-  const pending: { node: DomNode; frame: string; observe: boolean; insideField: boolean; host?: ShadowHost }[] = [
-    { node: root, frame: mainFrame, observe: true, insideField: false },
-  ];
-  for (const item of pending) {
+  const pending: {
+    node: DomNode;
+    frame: string;
+    observe: boolean;
+    insideField: boolean;
+    host?: ShadowHost;
+    openHost?: string;
+  }[] = [{ node: root, frame: mainFrame, observe: true, insideField: false }];
+  for (let item = pending.pop(); item; item = pending.pop()) {
     const { node, frame, observe } = item;
     const attrs = node.attributes ?? [];
     let type: string | undefined;
@@ -62,7 +69,8 @@ function observationTree(root: DomNode, mainFrame: string) {
       if (attrs[i].toLowerCase() === 'autocomplete') autocomplete = attrs[i + 1];
     }
     const insideField = item.insideField || isSensitiveFieldDescriptor({ tagName: node.nodeName, type, autocomplete });
-    if (observe) roots.push({ id: node.backendNodeId, frame });
+    if (observe)
+      roots.push({ id: node.backendNodeId, frame, closed: node.shadowRootType === 'closed', openHost: item.openHost });
     const shadows = node.shadowRoots?.filter((shadow) => shadow.shadowRootType !== 'user-agent') ?? [];
     let host = item.host;
     if (!host && shadows.length > 0) {
@@ -74,16 +82,36 @@ function observationTree(root: DomNode, mainFrame: string) {
       if (node.nodeName === 'SLOT') host.slots.push(node.nodeId);
     }
     for (const child of node.children ?? []) pending.push({ node: child, frame, observe: false, insideField, host });
-    for (const shadow of shadows) pending.push({ node: shadow, frame, observe: true, insideField, host });
+    for (const shadow of shadows)
+      pending.push({
+        node: shadow,
+        frame,
+        observe: true,
+        insideField,
+        host,
+        openHost: shadow.shadowRootType === 'open' ? node.localName : undefined,
+      });
     if (node.contentDocument && node.frameId !== undefined)
       pending.push({ node: node.contentDocument, frame: node.frameId, observe: true, insideField: false });
   }
   return { roots, ordinarySlots: new Set(hosts.flatMap((host) => (host.sensitive ? [] : host.slots))) };
 }
 
-const OBSERVE_FIELDS = `function(selector, tokens, timeout, ...roots) {
+const OBSERVE_FIELDS = `function(selector, tokens, timeout, openHosts, expectedRoots, ...closedRoots) {
   const select = (root, selector) => (root instanceof Element ? Element : root instanceof Document ? Document : DocumentFragment)
     .prototype.querySelectorAll.call(root, selector);
+  const roots = [document, ...closedRoots];
+  if (openHosts.length) {
+    const hostsSelector = openHosts.map(name => CSS.escape(name)).join(',');
+    const shadowRoot = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
+    for (const root of roots) {
+      for (const host of select(root, hostsSelector)) {
+        const shadow = shadowRoot.call(host);
+        if (shadow) roots.push(shadow);
+      }
+    }
+  }
+  if (roots.length !== expectedRoots) return null;
   const protectedNodes = new WeakSet();
   for (const root of roots) {
     for (const field of select(root, selector)) {
@@ -166,6 +194,7 @@ async function observeFieldSensitivity<T>(
   sensitivity: SensitivityState,
   timeoutMs: number,
   capture: () => Promise<T>,
+  cache?: TopologyCache,
 ): Promise<T> {
   const group = 'browserclaw-field-observers';
   const observers: string[] = [];
@@ -211,18 +240,25 @@ async function observeFieldSensitivity<T>(
     );
   };
   try {
-    const [{ root }, { frameTree }] = await Promise.all([
-      session.send('DOM.getDocument', { depth: -1, pierce: true }),
-      session.send('Page.getFrameTree'),
-    ]);
-    const tree = observationTree(root, frameTree.frame.id);
-    const { roots } = tree;
-    ordinarySlots = tree.ordinarySlots;
-    const rootsByFrame = new Map<string, number[]>();
-    for (const { id, frame } of roots) {
-      const ids = rootsByFrame.get(frame) ?? [];
-      ids.push(id);
-      rootsByFrame.set(frame, ids);
+    const revision = cache?.revision;
+    const cached = cache?.topology;
+    let topology = cached;
+    if (!topology) {
+      const [{ root }, { frameTree }] = await Promise.all([
+        session.send('DOM.getDocument', { depth: -1, pierce: true }),
+        session.send('Page.getFrameTree'),
+      ]);
+      const tree = observationTree(root, frameTree.frame.id);
+      ordinarySlots = tree.ordinarySlots;
+      topology = { roots: tree.roots, mainFrame: frameTree.frame.id };
+      if (cache && cache.revision === revision) cache.topology = topology;
+    }
+    const { roots, mainFrame } = topology;
+    const rootsByFrame = new Map<string, typeof roots>();
+    for (const root of roots) {
+      const frameRoots = rootsByFrame.get(root.frame) ?? [];
+      frameRoots.push(root);
+      rootsByFrame.set(root.frame, frameRoots);
     }
     const installed = await Promise.allSettled(
       Array.from(rootsByFrame, async ([frame, groupRoots]) => {
@@ -230,16 +266,19 @@ async function observeFieldSensitivity<T>(
           frameId: frame,
           worldName: 'browserclaw-field-observer',
         });
-        const roots = await Promise.all(
-          groupRoots.map(async (id) => {
-            const { object } = await session.send('DOM.resolveNode', {
-              backendNodeId: id,
-              executionContextId,
-              objectGroup: group,
-            });
-            if (object.objectId === undefined) throw new SnapshotFormChangedError('The form document is unavailable.');
-            return { objectId: object.objectId };
-          }),
+        const closedRoots = await Promise.all(
+          groupRoots
+            .filter((root) => root.closed)
+            .map(async ({ id }) => {
+              const { object } = await session.send('DOM.resolveNode', {
+                backendNodeId: id,
+                executionContextId,
+                objectGroup: group,
+              });
+              if (object.objectId === undefined)
+                throw new SnapshotFormChangedError('The form document is unavailable.');
+              return { objectId: object.objectId };
+            }),
         );
         const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
           executionContextId,
@@ -249,14 +288,19 @@ async function observeFieldSensitivity<T>(
             { value: SENSITIVE_FIELD_SELECTOR },
             { value: [...SENSITIVE_AUTOCOMPLETE_TOKENS] },
             { value: timeoutMs },
-            ...roots,
+            { value: [...new Set(groupRoots.flatMap((root) => (root.openHost !== undefined ? [root.openHost] : [])))] },
+            { value: groupRoots.length },
+            ...closedRoots,
           ],
         });
+        if (!exceptionDetails && result.subtype === 'null') throw new SnapshotTreeChangedError();
         if (exceptionDetails || result.objectId === undefined)
           throw new SnapshotFormChangedError('Field observation could not start.');
         observers.push(result.objectId);
       }),
     );
+    if (cached && (cache.revision !== revision || installed.some((entry) => entry.status === 'rejected')))
+      throw new SnapshotTreeChangedError();
     for (const entry of installed) if (entry.status === 'rejected') throw entry.reason;
     session.off('DOM.childNodeInserted', onAddedDuringSetup);
     session.on('DOM.distributedNodesUpdated', onDistribution);
@@ -269,8 +313,7 @@ async function observeFieldSensitivity<T>(
       // A shadow tree may have been attached to a subtree before that subtree entered the document.
       const current = await session.send('DOM.getDocument', { depth: -1, pierce: true });
       const initial = new Set(roots.map(({ id }) => id));
-      if (observationTree(current.root, frameTree.frame.id).roots.some(({ id }) => !initial.has(id)))
-        state.treeChanged = true;
+      if (observationTree(current.root, mainFrame).roots.some(({ id }) => !initial.has(id))) state.treeChanged = true;
     }
     if (state.treeChanged) throw new SnapshotTreeChangedError();
     return result;
@@ -296,46 +339,56 @@ export async function withPageFieldSensitivity<T>(
   page: Page,
   timeoutMs: number,
   capture: () => Promise<T>,
+  covered?: ReadonlySet<Frame>,
 ): Promise<T> {
   const deadline = performance.now() + timeoutMs;
   return await retryChangedTree(async (sensitivity) => {
-    const frames = page.frames();
-    const guardedTargets = new Set<string>();
-    const guard = async (index: number): Promise<T> => {
-      const frame = frames.at(index);
-      if (!frame) return await capture();
-      const guarded = await withPlaywrightPageCdpSession(
-        page,
-        async (session) => {
-          if (frames.length > 1) {
-            const { targetInfo } = await session.send('Target.getTargetInfo');
-            if (guardedTargets.has(targetInfo.targetId)) return undefined;
-            guardedTargets.add(targetInfo.targetId);
-          }
-          return {
-            result: await observeFieldSensitivity(session, sensitivity, Math.max(1, deadline - performance.now()), () =>
-              guard(index + 1),
-            ),
-          };
-        },
-        Math.max(1, Math.ceil(deadline - performance.now())),
-        frame,
-      );
-      return guarded === undefined ? await guard(index + 1) : guarded.result;
-    };
+    const frames = covered ? [...covered] : page.frames();
+    let finishCapture!: () => void;
+    const capturing = new Promise<void>((resolve) => {
+      finishCapture = resolve;
+    });
+    const checks: Promise<void>[] = [];
+    const install = (frame: (typeof frames)[number]) =>
+      new Promise<void>((ready, failed) => {
+        const waitForCapture = () => {
+          ready();
+          return capturing;
+        };
+        const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
+        const run = (session: CDPSession, cache?: TopologyCache) =>
+          observeFieldSensitivity(session, sensitivity, remaining, waitForCapture, cache);
+        const check =
+          frame === page.mainFrame()
+            ? withMainFrameTopology(page, remaining, run)
+            : withPlaywrightPageCdpSession(page, run, remaining, frame, waitForCapture);
+        checks.push(check);
+        void check.catch(failed);
+      });
     const state = { framesChanged: false };
-    const onFrameChanged = () => {
-      state.framesChanged = true;
+    const onFrameChanged = (frame: Frame) => {
+      if (!covered || covered.has(frame)) state.framesChanged = true;
     };
     page.on('frameattached', onFrameChanged);
     page.on('framedetached', onFrameChanged);
+    if (covered) page.on('framenavigated', onFrameChanged);
     try {
-      const result = await guard(0);
+      // Limit simultaneous deep DOM reads while arming every renderer before the shared capture.
+      for (let i = 0; i < frames.length; i += 8) await Promise.all(frames.slice(i, i + 8).map(install));
+      const result = await new Promise<T>((resolve, reject) => {
+        for (const check of checks) void check.catch(reject);
+        void capture().then(resolve, reject);
+      });
+      finishCapture();
+      await Promise.all(checks);
       if (state.framesChanged) throw new SnapshotTreeChangedError();
       return result;
     } finally {
+      finishCapture();
+      await Promise.allSettled(checks);
       page.off('frameattached', onFrameChanged);
       page.off('framedetached', onFrameChanged);
+      if (covered) page.off('framenavigated', onFrameChanged);
     }
   });
 }

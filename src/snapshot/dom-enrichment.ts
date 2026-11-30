@@ -27,6 +27,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { ElementHandle, Frame, Page } from 'playwright-core';
 
+import { withPlaywrightPageCdpSession } from '../connection.js';
 import { allocateRefId, type RefCapture } from '../ref-registry.js';
 import {
   AX_REF_MARKER_ATTRIBUTE,
@@ -172,6 +173,70 @@ function carriesValue({ name, value }: { name: string; value: string }): string 
   return `[${cssEscape(name)}${shown === value ? '' : '^'}="${cssEscape(shown)}"]`;
 }
 
+// One isolated-world read checks the proposed values against their stamped elements.
+async function verifyMainFrameAttributes(
+  page: Page,
+  elements: DomEnrichedElement[],
+  timeoutMs: number,
+): Promise<boolean[][]> {
+  return await withPlaywrightPageCdpSession(
+    page,
+    async (session) => {
+      const { frameTree } = await session.send('Page.getFrameTree');
+      const { executionContextId } = await session.send('Page.createIsolatedWorld', {
+        frameId: frameTree.frame.id,
+        worldName: 'browserclaw-enrichment',
+      });
+      const rows = elements.map(({ ref, dataAttrs }) => [
+        ref,
+        dataAttrs.map(({ name, value }) => [
+          name,
+          value.slice(0, MAX_ATTR_VALUE_LEN),
+          value.length > MAX_ATTR_VALUE_LEN,
+        ]),
+      ]);
+      const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
+        executionContextId,
+        returnByValue: true,
+        arguments: [{ value: rows }, { value: DOM_REF_STAMP_ATTRIBUTE }, { value: ORDINARY_FIELD_SELECTOR }],
+        functionDeclaration: `function(rows, stamp, ordinary) {
+        const indices = new Map(rows.map(([ref], i) => [ref, i]));
+        const matches = rows.map(([, attrs]) => attrs.map(() => false));
+        const roots = [document];
+        for (const root of roots) {
+          for (const el of root.querySelectorAll('[' + stamp + ']')) {
+            const i = indices.get(el.getAttribute(stamp));
+            if (i === undefined || !el.matches(ordinary)) continue;
+            rows[i][1].forEach(([name, value, prefix], j) => {
+              const actual = el.getAttribute(name);
+              if (actual !== null && (prefix ? actual.startsWith(value) : actual === value)) matches[i][j] = true;
+            });
+          }
+          if (matches.every(attrs => attrs.every(Boolean))) break;
+          for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+        }
+        return matches;
+      }`,
+      });
+      const matches: unknown = result.value;
+      if (
+        exceptionDetails ||
+        !Array.isArray(matches) ||
+        matches.length !== rows.length ||
+        !matches.every(
+          (attrs: unknown, i) =>
+            Array.isArray(attrs) &&
+            attrs.length === elements[i].dataAttrs.length &&
+            attrs.every((value) => typeof value === 'boolean'),
+        )
+      )
+        throw new Error('Browser did not verify the enrichment attributes');
+      return matches as boolean[][];
+    },
+    timeoutMs,
+  );
+}
+
 // ── Pure snapshot builder ──
 
 /**
@@ -302,20 +367,9 @@ export async function enrichSnapshotFromDom(
     context.evaluate(
       (args: ScanArgs): DomEnrichedElement[] => {
         const reusable = new Set(args.reusable);
-        // Stamps that are not this document's enrichment refs go first, inside open shadow roots too.
-        const roots: ParentNode[] = [document];
-        for (const root of roots) {
-          root.querySelectorAll('*').forEach((el) => {
-            const stamp = el.getAttribute(args.stamp);
-            if (stamp !== null && !reusable.has(stamp)) el.removeAttribute(args.stamp);
-            if (el.shadowRoot) roots.push(el.shadowRoot);
-          });
-        }
-
         const scanRoot: ParentNode | null =
           (args.rootHandle as ParentNode | null) ??
           (args.rootSelector !== '' ? document.querySelector(args.rootSelector) : document);
-        if (!scanRoot) return [];
 
         const found: { el: Element; info: Omit<DomEnrichedElement, 'ref'> }[] = [];
 
@@ -367,17 +421,24 @@ export async function enrichSnapshotFromDom(
           });
         };
 
-        const walk = (root: ParentNode): void => {
-          if (found.length >= args.maxElements) return;
+        const walk = (root: ParentNode, scan: boolean): void => {
+          const candidates =
+            scan && found.length < args.maxElements
+              ? new Set(Array.from(root.querySelectorAll(args.selector)))
+              : undefined;
           root.querySelectorAll('*').forEach((el) => {
-            if (found.length >= args.maxElements) return;
-            if (el.matches(args.selector)) processElement(el);
-            const sr = (el as HTMLElement).shadowRoot;
-            if (sr) walk(sr);
+            const stamp = el.getAttribute(args.stamp);
+            if (stamp !== null && !reusable.has(stamp)) el.removeAttribute(args.stamp);
+            if (candidates?.has(el) === true) processElement(el);
+            if (el.shadowRoot) walk(el.shadowRoot, scan);
           });
         };
-
-        walk(scanRoot);
+        if (scanRoot === document) {
+          walk(document, true);
+        } else {
+          walk(document, false);
+          if (scanRoot) walk(scanRoot, true);
+        }
         // A stamp keeps its ref only on the one element carrying it; copies of a stamp all get fresh refs.
         const carriers = new Map<string, number>();
         for (const { el } of found) {
@@ -459,10 +520,20 @@ export async function enrichSnapshotFromDom(
     }
     return false;
   };
-  await Promise.all(
-    elements
-      .filter((el) => el.dataAttrs.length > 0)
-      .map(async (el) => {
+  const withData = elements.filter((el) => el.dataAttrs.length > 0);
+  const verified =
+    frame === page.mainFrame() && withData.length > 4
+      ? await race(verifyMainFrameAttributes(page, withData, deadline.remaining())).catch(() => undefined)
+      : undefined;
+  if (verified) {
+    for (const [i, element] of withData.entries()) {
+      element.dataAttrs = element.dataAttrs.map((attr, j) =>
+        verified[i][j] ? attr : { name: attr.name, value: REDACTED_FIELD_VALUE },
+      );
+    }
+  } else {
+    await Promise.all(
+      withData.map(async (el) => {
         if (await carried(el.ref, el.dataAttrs)) return;
         el.dataAttrs = await Promise.all(
           el.dataAttrs.map(async (attr) =>
@@ -470,7 +541,8 @@ export async function enrichSnapshotFromDom(
           ),
         );
       }),
-  );
+    );
+  }
 
   const capture = scope.capture ?? registry.beginCapture({ complete: false, namespace: 'e' });
   const rename: Record<string, string> = {};

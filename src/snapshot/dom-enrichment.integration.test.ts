@@ -18,6 +18,7 @@ import type { Browser, Page } from 'playwright-core';
 import { chromium } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { CrawlPage } from '../browser.js';
 import type * as Connection from '../connection.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
@@ -324,6 +325,35 @@ d('enrichSnapshotFromDom (integration)', () => {
     const checked = await timed(fields((i) => `data-testid="f${String(i)}" data-track="t${String(i)}"`) + table);
     expect(checked.text).toContain('[data-testid="f150"] [data-track="t150"]');
     expect(checked.ms).toBeLessThan(unchecked.ms * 5 + 250);
+  });
+
+  it('verifies batched data attributes in a public snapshot across an open shadow root', async () => {
+    const prefix = 'p'.repeat(120);
+    await page.goto('about:blank');
+    await page.setContent(
+      '<button data-track="save">Save</button><button data-track="cancel">Cancel</button>' +
+        `<button data-caption="${prefix}continued">Preview</button>` +
+        '<input aria-label="Code" autocomplete="one-time-code" data-record="sample-code">' +
+        '<input aria-label="City" data-record="Lisbon"><div id="host"></div>',
+    );
+    await page.locator('#host').evaluate((host) => {
+      host.attachShadow({ mode: 'open' }).innerHTML = '<button data-note="alpha &amp; beta">Details</button>';
+    });
+    mocks.page.mockResolvedValue(page);
+    const lookups = vi.spyOn(page.mainFrame(), 'locator');
+    try {
+      const { snapshot } = await new CrawlPage('test', 'target').snapshot({ interactive: true, compact: true });
+      expect(snapshot).toContain('[data-track="save"]');
+      expect(snapshot).toContain('[data-track="cancel"]');
+      expect(snapshot).toContain(`[data-caption="${prefix}…"]`);
+      expect(snapshot).toContain('[data-record="redacted"]');
+      expect(snapshot).not.toContain('sample-code');
+      expect(snapshot).toContain('[data-record="Lisbon"]');
+      expect(snapshot).toContain('[data-note="alpha & beta"]');
+      expect(lookups.mock.calls.some(([selector]) => selector.startsWith('css:light=[data-bc-ref='))).toBe(false);
+    } finally {
+      lookups.mockRestore();
+    }
   });
 
   it('keeps ordinary data values that need escaping or are cut to the printed length', async () => {

@@ -1,6 +1,7 @@
 // Ported from OpenClaw 2026.11.6: sensitive-field-values.ts, pw-role-snapshot.ts redactAiSnapshotFieldValues.
-import type { CDPSession, Page } from 'playwright-core';
+import type { CDPSession, Frame, FrameLocator, Locator, Page } from 'playwright-core';
 
+import { raceWithAbort } from '../abort.js';
 import { takeAiSnapshotText } from '../connection.js';
 
 import { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR, type FieldDescriptor } from './field-descriptor.js';
@@ -166,45 +167,193 @@ export async function redactAiSnapshotFieldValues(
 // Selectors are matched outside the page's JavaScript world, so page code cannot change the answer.
 export const ORDINARY_FIELD_SELECTOR = `:not(${SENSITIVE_FIELD_SELECTOR})`;
 
+const FIELD_HINT_SELECTOR = `:is(input:not([type=hidden i]), textarea, select, [contenteditable]:not([contenteditable=false i]), ${[...VALUE_FIELD_ROLES].map((role) => `[role~="${role}" i]`).join(', ')})`;
+function fieldFreeDocument({ selector, valueRoles }: { selector: string; valueRoles: string[] }): boolean {
+  const roots: (Document | ShadowRoot)[] = [document];
+  for (const root of roots) {
+    for (const element of Array.from(root.querySelectorAll(selector))) {
+      const ariaValue =
+        element.hasAttribute('aria-owns') ||
+        element.hasAttribute('aria-valuenow') ||
+        element.hasAttribute('aria-valuetext');
+      if (!ariaValue) {
+        if (element instanceof HTMLTextAreaElement && element.value === '') continue;
+        if (element instanceof HTMLInputElement) {
+          const text = ['text', 'email', 'url', 'tel', 'search', 'password', 'number'].includes(element.type);
+          const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/);
+          if (text ? element.value === '' : !roles.some((role) => valueRoles.includes(role))) continue;
+        }
+      }
+      const style = getComputedStyle(element);
+      if (style.display === 'contents' || typeof element.checkVisibility !== 'function') return false;
+      if (style.visibility !== 'visible' || !element.checkVisibility()) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) return false;
+    }
+    for (const element of Array.from(root.querySelectorAll('*')))
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+  }
+  return true;
+}
+
+const VISIBLE_FRAME_SELECTOR = ':is(iframe, frame):visible';
+const pagesWithUnpredictedFields = new WeakMap<Page, string>();
+
+/** Undefined requests the full guard when frame discovery is inconclusive. */
+async function framesWithFieldValues(
+  page: Page,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Set<Frame> | undefined> {
+  if (pagesWithUnpredictedFields.get(page) === page.url()) return undefined;
+  const budget = AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(250, timeoutMs / 4))));
+  const stop = signal ? AbortSignal.any([budget, signal]) : budget;
+  const covered = new Set<Frame>();
+  let remainingFrames = 32;
+  const probe = async (scope: Page | FrameLocator, frameElement?: Locator): Promise<void> => {
+    stop.throwIfAborted();
+    if (--remainingFrames < 0) throw new Error('Too many visible frames');
+    const result = await scope.locator(`${FIELD_HINT_SELECTOR}:visible, ${VISIBLE_FRAME_SELECTOR}`).evaluateAll(
+      (elements, valueRoles) => {
+        let frames = 0;
+        let populated = false;
+        for (const element of elements) {
+          if (element.localName === 'iframe' || element.localName === 'frame') {
+            frames++;
+            continue;
+          }
+          if (populated) continue;
+          if (['aria-owns', 'aria-valuenow', 'aria-valuetext'].some((attr) => element.hasAttribute(attr))) {
+            populated = true;
+            continue;
+          }
+          if (element instanceof HTMLTextAreaElement && element.value === '') continue;
+          if (element instanceof HTMLInputElement) {
+            const text = ['text', 'email', 'url', 'tel', 'search', 'password', 'number'].includes(element.type);
+            const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/);
+            if (text ? element.value === '' : !roles.some((role) => valueRoles.includes(role))) continue;
+          }
+          populated = true;
+        }
+        return { populated, frames };
+      },
+      [...VALUE_FIELD_ROLES],
+    );
+    if (result.populated) {
+      let frame: Frame | null = page.mainFrame();
+      if (frameElement) {
+        const handles = await frameElement.elementHandles();
+        try {
+          frame = handles.length === 1 ? await handles[0].contentFrame() : null;
+          if (!frame) throw new Error('Visible frame is unavailable');
+        } finally {
+          await Promise.all(handles.map((handle) => handle.dispose().catch(() => undefined)));
+        }
+      }
+      for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) covered.add(owner);
+    }
+    if (result.frames > remainingFrames) throw new Error('Too many visible frames');
+    stop.throwIfAborted();
+    const children = scope.locator(VISIBLE_FRAME_SELECTOR);
+    await Promise.all(
+      Array.from({ length: result.frames }, (_, i) => {
+        const element = children.nth(i);
+        return probe(element.contentFrame(), element);
+      }),
+    );
+  };
+  try {
+    const empty = await raceWithAbort(
+      page.evaluate(fieldFreeDocument, {
+        selector: `${FIELD_HINT_SELECTOR}, iframe, frame`,
+        valueRoles: [...VALUE_FIELD_ROLES],
+      }),
+      stop,
+    );
+    if (empty) return covered;
+  } catch {
+    signal?.throwIfAborted();
+    if (stop.aborted) return undefined;
+  }
+  try {
+    await raceWithAbort(probe(page), stop);
+    return page.frames().every((frame) => covered.has(frame)) ? undefined : covered;
+  } catch {
+    signal?.throwIfAborted();
+    return undefined;
+  }
+}
+
+async function ordinaryFieldCount(page: Page, ref: string, covered?: Set<Frame>): Promise<number> {
+  const field = page.locator(`aria-ref=${ref}`);
+  if (!covered) return await field.locator(`:scope${ORDINARY_FIELD_SELECTOR}`).count();
+  const handles = await field.elementHandles();
+  try {
+    if (handles.length !== 1) return 0;
+    const owner = await handles[0].ownerFrame();
+    if (!owner || !covered.has(owner)) {
+      pagesWithUnpredictedFields.set(page, page.url());
+      return 0;
+    }
+    // Resolve in the guarded document's own snapshot, including after a node changes documents.
+    return await owner.locator(`:root >> aria-ref=${ref}`).locator(`:scope${ORDINARY_FIELD_SELECTOR}`).count();
+  } finally {
+    await Promise.all(handles.map((handle) => handle.dispose().catch(() => undefined)));
+  }
+}
+
 export async function takeRedactedAiSnapshotText(
   page: Page,
   timeoutMs: number,
   opts: { boxes?: boolean; signal?: AbortSignal } = {},
 ): Promise<string> {
   const deadline = performance.now() + timeoutMs;
+  const covered = await framesWithFieldValues(page, timeoutMs, opts.signal);
+  if (covered?.size === 0) {
+    const text = await takeAiSnapshotText(page, Math.max(1, Math.ceil(deadline - performance.now())), opts);
+    // The hint precedes the sample, so every value that appeared in the meantime must be masked.
+    const redacted = await redactAiSnapshotFieldValues(text, () => Promise.resolve(true));
+    if (text !== redacted) pagesWithUnpredictedFields.set(page, page.url());
+    return redacted;
+  }
   let warned = false;
   let raw: string | undefined;
   try {
-    return await withPageFieldSensitivity(page, timeoutMs, async () => {
-      raw = await takeAiSnapshotText(page, Math.max(1, Math.ceil(deadline - performance.now())), opts);
-      return await redactAiSnapshotFieldValues(raw, async (ref) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const ordinary = await Promise.race([
-            // Scoped to the referenced element; intersecting with a page-wide locator rescans the document per field.
-            page.locator(`aria-ref=${ref}`).locator(`:scope${ORDINARY_FIELD_SELECTOR}`).count(),
-            new Promise<never>((_resolve, reject) => {
-              timer = setTimeout(
-                () => {
-                  reject(new Error('Sensitive field check timed out'));
-                },
-                Math.max(1, Math.ceil(deadline - performance.now() - Math.min(25, timeoutMs / 4))),
+    return await withPageFieldSensitivity(
+      page,
+      Math.max(1, Math.ceil(deadline - performance.now())),
+      async () => {
+        raw = await takeAiSnapshotText(page, Math.max(1, Math.ceil(deadline - performance.now())), opts);
+        return await redactAiSnapshotFieldValues(raw, async (ref) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const ordinary = await Promise.race([
+              // Scoped to the referenced element; intersecting with a page-wide locator rescans the document per field.
+              ordinaryFieldCount(page, ref, covered),
+              new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(
+                  () => {
+                    reject(new Error('Sensitive field check timed out'));
+                  },
+                  Math.max(1, Math.ceil(deadline - performance.now() - Math.min(25, timeoutMs / 4))),
+                );
+              }),
+            ]);
+            return ordinary !== 1;
+          } catch (error) {
+            if (!warned)
+              console.warn(
+                `[browserclaw] masked a field value that could not be checked (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
               );
-            }),
-          ]);
-          return ordinary !== 1;
-        } catch (error) {
-          if (!warned)
-            console.warn(
-              `[browserclaw] masked a field value that could not be checked (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
-            );
-          warned = true;
-          return true;
-        } finally {
-          clearTimeout(timer);
-        }
-      });
-    });
+            warned = true;
+            return true;
+          } finally {
+            clearTimeout(timer);
+          }
+        });
+      },
+      covered,
+    );
   } catch (error) {
     opts.signal?.throwIfAborted();
     if (raw === undefined || !(error instanceof SnapshotFormChangedError)) throw error;

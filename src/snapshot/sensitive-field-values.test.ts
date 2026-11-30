@@ -170,14 +170,53 @@ describe('redactAiSnapshotFieldValues', () => {
 
 describe('takeRedactedAiSnapshotText', () => {
   const snapshot = '- textbox "Password" [ref=e2]: hunter2\n- textbox "City" [ref=e4]: Lisbon';
+  function singleFramePage(api: object): Page {
+    const frame = { ...api, parentFrame: () => null };
+    return { ...api, mainFrame: () => frame, frames: () => [frame] } as unknown as Page;
+  }
   const pageAnswering = (ordinary: (selector: string) => Promise<number>, present = 1): Page =>
-    ({
+    singleFramePage({
+      url: () => 'about:blank',
+
       ariaSnapshot: () => Promise.resolve(snapshot),
       locator: (selector: string) => ({
+        evaluateAll: () => Promise.resolve({ populated: true, frames: 0 }),
         count: () => Promise.resolve(present),
         locator: () => ({ count: () => ordinary(selector) }),
       }),
-    }) as unknown as Page;
+    });
+
+  it('masks values that appeared after an empty-field hint, then guards the next sample', async () => {
+    const hint = vi.fn(() => Promise.resolve({ populated: false, frames: 0 }));
+    const fields = vi.fn(() => Promise.resolve(1));
+    const page = singleFramePage({
+      url: () => 'about:blank',
+      ariaSnapshot: () => Promise.resolve('- textbox "City" [ref=e1]: Lisbon'),
+      locator: () => ({ evaluateAll: hint, locator: () => ({ count: fields }) }),
+    });
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('[redacted]');
+    expect(fields).not.toHaveBeenCalled();
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
+    expect(fields).toHaveBeenCalledOnce();
+    expect(hint).toHaveBeenCalledOnce();
+  });
+
+  it('rechecks nested documents on every sample at the same URL', async () => {
+    const childProbe = vi.fn(() => Promise.resolve({ populated: false, frames: 0 }));
+    const child = { locator: () => ({ evaluateAll: childProbe }) };
+    const page = {
+      url: () => 'about:blank',
+      locator: () => ({
+        evaluateAll: () => Promise.resolve({ populated: false, frames: 1 }),
+        nth: () => ({ contentFrame: () => child }),
+      }),
+      frames: () => [child],
+      ariaSnapshot: () => Promise.resolve('- heading "Feed"'),
+    } as unknown as Page;
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
+    expect(childProbe).toHaveBeenCalledTimes(2);
+  });
 
   it('keeps only a field positively identified as ordinary', async () => {
     const page = pageAnswering((selector) => Promise.resolve(selector === 'aria-ref=e4' ? 1 : 0));

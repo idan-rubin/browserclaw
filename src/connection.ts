@@ -171,6 +171,7 @@ export async function withPlaywrightPageCdpSession<T>(
   fn: (session: CDPSession) => Promise<T>,
   timeoutMs = 10_000,
   frame?: Frame,
+  onSharedFrame?: () => Promise<T>,
 ): Promise<T> {
   let session: CDPSession | undefined;
   let expired = false;
@@ -190,6 +191,7 @@ export async function withPlaywrightPageCdpSession<T>(
         if (!ownerFrame || !(error instanceof Error) || !error.message.includes('does not have a separate CDP session'))
           throw error;
         if (isExpired()) throw error;
+        if (onSharedFrame) return await onSharedFrame();
         ownerFrame = ownerFrame.parentFrame() ?? undefined;
       }
     }

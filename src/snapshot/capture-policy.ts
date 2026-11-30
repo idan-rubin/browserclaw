@@ -50,13 +50,10 @@ export async function withAllowedCapture<T>(opts: CaptureOptions<T>): Promise<T>
       } else {
         frames.push(...opts.page.frames().filter((frame) => frame !== main));
       }
-      const checked = new Set<string>();
-      for (const frame of frames) {
+      const urls = [...new Set(frames.map((frame) => frame.url()))];
+      for (let i = 0; i < urls.length; i += 8) {
         assertCurrent();
-        const url = frame.url();
-        if (checked.has(url)) continue;
-        await assertCaptureFrameUrlAllowed(url, { ...opts, signal });
-        checked.add(url);
+        await Promise.all(urls.slice(i, i + 8).map((url) => assertCaptureFrameUrlAllowed(url, { ...opts, signal })));
       }
       assertCurrent();
       return await opts.run(assertCurrent, signal);
