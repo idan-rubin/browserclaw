@@ -15,7 +15,7 @@ vi.mock('../connection.js', async (original) => ({
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
 );
-const fixture = 'http://127.0.0.1';
+const fixture = 'https://127.0.0.1';
 
 describe.skipIf(executablePath === undefined)('visual capture with changing frames (Chromium)', () => {
   let browser: Browser;
@@ -78,7 +78,7 @@ describe.skipIf(executablePath === undefined)('visual capture with changing fram
             { once: true },
           );
         });
-        slot.src = 'http://unlisted.test/fixture';
+        slot.src = 'https://unlisted.test/fixture';
         document.body.append(slot);
         await loaded;
         slot.remove();
