@@ -16,7 +16,7 @@ The pre-push hook runs `format:check` and `lint`; `git push --no-verify` skips i
 
 Use this definition of done for each OpenClaw sync PR.
 
-- When the sync changes shipped code or runtime dependencies, include one BrowserClaw version bump in the PR. For compatible fixes, run `npm version patch --no-git-tag-version`. Verify the package, lockfile and versioned plugin manifests agree, and state the old and new BrowserClaw versions in the PR description.
+- When the sync changes shipped code or runtime dependencies, the PR carries the BrowserClaw version for the next release. Compare `package.json` with `npm view browserclaw version`. When they match, bump once: for compatible fixes, run `npm version patch --no-git-tag-version`. When `package.json` is already ahead of npm, that version is still unreleased, so keep it and do not bump again. Verify the package, lockfile and versioned plugin manifests agree, and state the published and next BrowserClaw versions in the PR description.
 - Review newly added code comments. Keep a short explanation where the reason for the code would otherwise be unclear.
 - Check `README.md`, `PATTERNS.md`, and `examples/` against the resulting Browserclaw API and behavior: signatures, defaults, timeouts, cancellation, security policy, resource ownership, and requirements.
 - Edit `docs/agent-guide.md` for the guide and `.claude/skills/browserclaw/SKILL.md` for the entry skill, then run `npm run sync:agent-skills`. `npm version` runs the same sync through the `version` script, so manifests follow every bump. Never edit the generated copies; `src/agent-docs.test.ts` fails on drift.

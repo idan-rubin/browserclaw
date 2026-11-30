@@ -65,12 +65,21 @@ describe('WSL2 download paths', () => {
     expect(isLocalWsl2Browser(socket, socket)).toBe(false);
     vi.spyOn(os, 'version').mockReturnValue('Microsoft-standard');
     expect(isLocalWsl2Browser(socket, socket)).toBe(true);
-    vi.spyOn(os, 'version').mockImplementationOnce(() => {
-      throw new Error('kernel version unavailable');
-    });
-    expect(isLocalWsl2Browser(socket, socket)).toBe(false);
     vi.spyOn(os, 'platform').mockReturnValue('darwin');
     expect(isLocalWsl2Browser(socket, socket)).toBe(false);
+  });
+
+  it('warns and reports no WSL2 browser when the kernel version cannot be read', () => {
+    wsl2();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(os, 'version').mockImplementation(() => {
+      throw new Error('kernel version unavailable');
+    });
+    const socket = 'ws://localhost:9222' + socketPath;
+    expect(isLocalWsl2Browser(socket, socket)).toBe(false);
+    expect(warn.mock.calls).toEqual([
+      ['[browserclaw] could not read the kernel version to detect WSL2: kernel version unavailable'],
+    ]);
   });
 
   it('requires the same effective port and TLS at discovery and connection', () => {
@@ -87,18 +96,34 @@ describe('WSL2 download paths', () => {
     expect(isLocalWsl2Browser('ws://localhost', 'ws://127.0.0.1:80' + socketPath)).toBe(true);
   });
 
-  it('keeps the original on a failed or empty conversion and preserves spaces', async () => {
-    convert
-      .mockImplementationOnce(() => {
-        throw new Error('process execution unavailable');
-      })
-      .mockRejectedValueOnce(new Error('wslpath unavailable'))
-      .mockResolvedValueOnce('\n')
-      .mockResolvedValueOnce(windowsPath + '\r\n');
-    await expect(windowsDownloadPath(linuxPath)).resolves.toBe(linuxPath);
-    await expect(windowsDownloadPath(linuxPath)).resolves.toBe(linuxPath);
-    await expect(windowsDownloadPath(linuxPath)).resolves.toBe(linuxPath);
+  it('returns the Windows path that wslpath prints, spaces included', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    convert.mockResolvedValueOnce(windowsPath + '\r\n');
     await expect(windowsDownloadPath(linuxPath)).resolves.toBe(windowsPath);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: 'wslpath cannot be started',
+      run: () => {
+        throw new Error('process execution unavailable');
+      },
+      reason: 'process execution unavailable',
+    },
+    {
+      label: 'wslpath fails',
+      run: () => Promise.reject(new Error('wslpath unavailable')),
+      reason: 'wslpath unavailable',
+    },
+    { label: 'wslpath prints no Windows path', run: () => Promise.resolve('\n'), reason: 'wslpath printed ""' },
+  ])('keeps the WSL path and warns when $label', async ({ run, reason }) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    convert.mockImplementationOnce(run);
+    await expect(windowsDownloadPath(linuxPath)).resolves.toBe(linuxPath);
+    expect(warn.mock.calls).toEqual([
+      [`[browserclaw] could not translate the download directory for Windows Chrome, so downloads may fail: ${reason}`],
+    ]);
   });
 
   it.each([

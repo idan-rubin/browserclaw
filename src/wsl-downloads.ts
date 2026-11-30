@@ -4,6 +4,7 @@ import os from 'node:os';
 import { isLoopbackHost } from './chrome-launcher.js';
 
 const chromeSocket = /^\/devtools\/browser\/[^/]+$/u;
+const windowsAbsolutePath = /^(?:[a-z]:\\|\\\\)/iu;
 
 export function isLocalWsl2Browser(
   configuredUrl: string,
@@ -13,7 +14,10 @@ export function isLocalWsl2Browser(
   if (os.platform() !== 'linux') return false;
   try {
     if (!/wsl2|microsoft-standard/iu.test(os.release() + ' ' + os.version())) return false;
-  } catch {
+  } catch (error) {
+    console.warn(
+      `[browserclaw] could not read the kernel version to detect WSL2: ${error instanceof Error ? error.message : String(error)}`,
+    );
     return false;
   }
   const configured = new URL(configuredUrl);
@@ -31,11 +35,27 @@ export function isLocalWsl2Browser(
   });
 }
 
-export function windowsDownloadPath(path: string): Promise<string> {
-  return new Promise<string>((resolve) => {
+function wslpath(path: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
     execFile('wslpath', ['-w', path], { timeout: 1000, killSignal: 'SIGKILL', encoding: 'utf8' }, (error, stdout) => {
+      if (error !== null) {
+        reject(new Error(error.message, { cause: error }));
+        return;
+      }
       const translated = stdout.replace(/\r?\n$/u, '');
-      resolve(error === null && /^(?:[a-z]:\\|\\\\)/iu.test(translated) ? translated : path);
+      if (windowsAbsolutePath.test(translated)) resolve(translated);
+      else reject(new Error(`wslpath printed ${JSON.stringify(translated)}`));
     });
-  }).catch(() => path);
+  });
+}
+
+export async function windowsDownloadPath(path: string): Promise<string> {
+  try {
+    return await wslpath(path);
+  } catch (error) {
+    console.warn(
+      `[browserclaw] could not translate the download directory for Windows Chrome, so downloads may fail: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return path;
+  }
 }

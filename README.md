@@ -27,8 +27,9 @@ import { BrowserClaw } from 'browserclaw';
 const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
 try {
   const page = await browser.currentPage();
-  await page.waitFor({ selector: '.new-todo' });
-  const { refs } = await page.snapshot({ interactive: true });
+  await page.waitFor({ text: 'todos' });
+  const { snapshot, refs } = await page.snapshot({ interactive: true });
+  console.log(snapshot);
   const input = Object.entries(refs).find(
     ([, element]) => element.role === 'textbox' && element.name === 'What needs to be done?',
   );
@@ -37,6 +38,15 @@ try {
 } finally {
   await browser.stop();
 }
+```
+
+The snapshot is the text your model reads. Each `[ref=…]` in it is a key in `refs`, such as `e6: { role: 'textbox', name: 'What needs to be done?' }`:
+
+```text
+- link "real TodoMVC app." [ref=e3] [cursor=pointer]:
+- textbox "What needs to be done?" [active] [ref=e6]
+  - link "Remo H. Jansen" [ref=e10] [cursor=pointer]:
+  - link "TodoMVC" [ref=e12] [cursor=pointer]:
 ```
 
 ### Use it from your coding agent

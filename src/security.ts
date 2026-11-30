@@ -495,7 +495,6 @@ function isBlockedTrustedResolvedIpv6Address(address: string): boolean {
   const parsed = parseCanonicalIpAddress(address);
   if (parsed?.kind() !== 'ipv6') return false;
   const v6 = parsed as ipaddr.IPv6;
-  // Explicitly trusted hosts still exclude deprecated site-local (fec0::/10) and local-use NAT64.
   return (v6.parts[0] & 0xffc0) === 0xfec0 || isRfc8215Nat64LocalUseAddress(v6);
 }
 

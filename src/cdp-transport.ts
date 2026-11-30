@@ -15,6 +15,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function reportsWindowsOnlyGpuSubsystemId(systemInfo: unknown): boolean {
+  const devices = record(record(systemInfo)?.gpu)?.devices;
+  return Array.isArray(devices) && devices.some((device: unknown) => typeof record(device)?.subSysId === 'number');
+}
+
 function isConnectTimeout(error: unknown): boolean {
   if (error instanceof Error && error.name === 'TimeoutError') return true;
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
@@ -300,11 +305,7 @@ export async function connectOverPinnedCdp(
       windowsBrowser = await new Promise<boolean>((resolve) => {
         const id = sendInternal('SystemInfo.getInfo', undefined, undefined, (reply) => {
           clearTimeout(timer);
-          const devices = record(record(reply.result)?.gpu)?.devices;
-          // CDP exposes GPU subsystem IDs only on Windows, including on software adapters.
-          resolve(
-            Array.isArray(devices) && devices.some((device: unknown) => typeof record(device)?.subSysId === 'number'),
-          );
+          resolve(reportsWindowsOnlyGpuSubsystemId(reply.result));
         });
         const timer = setTimeout(
           () => {
