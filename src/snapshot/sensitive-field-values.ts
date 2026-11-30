@@ -3,36 +3,17 @@ import type { CDPSession, Page } from 'playwright-core';
 
 import { takeAiSnapshotText } from '../connection.js';
 
+import { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR, type FieldDescriptor } from './field-descriptor.js';
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
 import { SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
+
+export { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR } from './field-descriptor.js';
 
 export const REDACTED_FIELD_VALUE = '[redacted]';
 
 // listbox: a select shown as a list (size, multiple) keeps its choice in its options.
 const VALUE_FIELD_ROLES = new Set(['combobox', 'listbox', 'searchbox', 'spinbutton', 'textbox']);
-
-const SENSITIVE_AUTOCOMPLETE_TOKENS = new Set([
-  'cc-csc',
-  'cc-number',
-  'current-password',
-  'new-password',
-  'one-time-code',
-]);
-
-interface FieldDescriptor {
-  tagName: string;
-  type?: string | null;
-  autocomplete?: string | null;
-}
-
-export function isSensitiveFieldDescriptor(field: FieldDescriptor): boolean {
-  if (field.tagName.toLowerCase() === 'input' && field.type?.toLowerCase() === 'password') return true;
-  return (field.autocomplete ?? '')
-    .toLowerCase()
-    .split(/\s+/)
-    .some((token) => SENSITIVE_AUTOCOMPLETE_TOKENS.has(token));
-}
 
 async function describeFieldViaCdp(session: CDPSession, backendNodeId: number): Promise<FieldDescriptor | null> {
   const described = await session.send('DOM.describeNode', { backendNodeId }).catch(() => null);
@@ -181,11 +162,6 @@ export async function redactAiSnapshotFieldValues(
   }
   return lines.join('\n');
 }
-
-export const SENSITIVE_FIELD_SELECTOR = [
-  'input[type="password" i]',
-  ...[...SENSITIVE_AUTOCOMPLETE_TOKENS].map((token) => `[autocomplete~="${token}" i]`),
-].join(', ');
 
 // Selectors are matched outside the page's JavaScript world, so page code cannot change the answer.
 export const ORDINARY_FIELD_SELECTOR = `:not(${SENSITIVE_FIELD_SELECTOR})`;

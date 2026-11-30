@@ -138,13 +138,18 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       'reads ordinary fields during live text and chat updates in %s',
       async (mode) => {
         await page.setContent(
-          form + '<div id="clock">0</div><div id="stream"></div>' + '<ul>' + '<li>row</li>'.repeat(600) + '</ul>',
+          form +
+            '<form autocomplete="off"><div contenteditable="false"><div id="clock">0</div><div id="stream"></div></div></form>' +
+            '<ul>' +
+            '<li>row</li>'.repeat(600) +
+            '</ul>',
         );
         await page.evaluate(() => {
           let n = 0;
           const clock = document.querySelector('#clock');
           const stream = document.querySelector('#stream');
           if (!clock || !stream) throw new Error('Missing page fixture');
+          stream.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>';
           setInterval(() => {
             clock.textContent = String(++n);
             const line = document.createElement('article');
@@ -162,6 +167,21 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       },
       20_000,
     );
+
+    function afterNativeTreeRead(afterRead: () => Promise<void>) {
+      const context = page.context();
+      const attach = context.newCDPSession.bind(context);
+      vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+        const session = await attach(target);
+        const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+        session.send = (async (method: string, params?: object) => {
+          const result = await send(method, params);
+          if (method === 'Accessibility.queryAXTree' || method === 'Accessibility.getFullAXTree') await afterRead();
+          return result;
+        }) as typeof session.send;
+        return session;
+      });
+    }
 
     describe.each(['earlier-sample', 'later-sample'])('when the next form step holds %s', (nextValue) => {
       it.each(['ai', 'role', 'aria tree'] as const)(
@@ -188,19 +208,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
               return snapshot;
             });
           } else {
-            const context = page.context();
-            const attach = context.newCDPSession.bind(context);
-            vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
-              const session = await attach(target);
-              const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
-              session.send = (async (method: string, params?: object) => {
-                const result = await send(method, params);
-                if (method === 'Accessibility.queryAXTree' || method === 'Accessibility.getFullAXTree')
-                  await advanceStep();
-                return result;
-              }) as typeof session.send;
-              return session;
-            });
+            afterNativeTreeRead(advanceStep);
           }
           if (mode === 'ai') {
             const result = await captures[mode]();
@@ -331,6 +339,49 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
         expect(captured).toContain('[redacted]');
       }
       expect((await snapshotRole({ cdpUrl: 'test', selector: '#note' })).snapshot).toContain('Lisbon-visible');
+    });
+
+    it('discards a scoped sample when its wrapper is moved out of a sensitive field', async () => {
+      await page.setContent(
+        '<div role="textbox" contenteditable autocomplete="one-time-code"><section id="wrapper"><p id="sample">previous step</p></section></div>',
+      );
+      afterNativeTreeRead(async () => {
+        await page.locator('#wrapper').evaluate((wrapper) => {
+          document.body.append(wrapper);
+        });
+      });
+      await expect(snapshotRole({ cdpUrl: 'test', selector: '#sample' })).rejects.toThrow('Field sensitivity changed');
+    });
+
+    it('observes author shadow roots together in their isolated frame', async () => {
+      await page.setContent('<main></main>');
+      await page.evaluate(() => {
+        for (let i = 0; i < 20; i++) {
+          const host = document.createElement('div');
+          const shadow = host.attachShadow({ mode: i % 2 === 0 ? 'open' : 'closed' });
+          shadow.innerHTML = '<input aria-label="Address" value="ordinary-address">';
+          document.body.append(host);
+        }
+      });
+      const context = page.context();
+      const connect = context.newCDPSession.bind(context);
+      let installs = 0;
+      vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+        const session = await connect(target);
+        const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+        session.send = (async (method: string, params?: { executionContextId?: number; arguments?: object[] }) => {
+          if (
+            method === 'Runtime.callFunctionOn' &&
+            params?.executionContextId !== undefined &&
+            (params.arguments?.length ?? 0) >= 20
+          )
+            installs++;
+          return await send(method, params);
+        }) as typeof session.send;
+        return session;
+      });
+      expect(await captures.ai()).toContain('ordinary-address');
+      expect(installs).toBe(1);
     });
 
     it('classifies each field against its own element, not the whole document', async () => {
