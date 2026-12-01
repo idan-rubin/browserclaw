@@ -20,6 +20,7 @@ import {
   type DomEnrichedElement,
   type EnrichedLine,
 } from './dom-enrichment.js';
+import type { FieldWatchHandover } from './field-watch-handover.js';
 import { finalizeSnapshot } from './finalize.js';
 import { collectLocatorHints, type HintLine } from './locator-hints.js';
 import {
@@ -350,9 +351,10 @@ export async function captureAriaSnapshot(opts: {
   maxChars?: number;
   deadline: ActionDeadline;
   signal?: AbortSignal;
+  fieldWatch?: FieldWatchHandover;
   assertCurrent: () => void;
 }): Promise<AriaCaptureResult> {
-  const { page, capture, options, deadline, signal, assertCurrent } = opts;
+  const { page, capture, options, deadline, signal, fieldWatch, assertCurrent } = opts;
   const registry = refRegistryFor(page);
   const race = <T>(work: Promise<T>, onLate?: (value: T) => void): Promise<T> =>
     raceDeadline(work, deadline, { signal, onLate });
@@ -369,7 +371,7 @@ export async function captureAriaSnapshot(opts: {
       );
   }
 
-  const text = await takeRedactedAiSnapshotText(page, deadline.remaining(), { boxes: true, signal });
+  const text = await takeRedactedAiSnapshotText(page, deadline.remaining(), { boxes: true, signal, fieldWatch });
   assertCurrent();
   const lines = text.split('\n').map(splitLine);
   await mapFrames(page, lines, race);

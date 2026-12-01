@@ -1,6 +1,7 @@
 import type { CDPSession, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
+import { FieldWatchHandover } from './field-watch-handover.js';
 import type { AXNode } from './native-tree.js';
 import {
   isSensitiveFieldDescriptor,
@@ -226,6 +227,79 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(await takeRedactedAiSnapshotText(page, 1000)).toBe(text);
     expect(sample).toHaveBeenCalledTimes(5);
     expect(guarded).toHaveBeenCalledTimes(3);
+  });
+
+  it('stops at a cancelled capture whose watch a later attempt can use, without checking its fields', async () => {
+    const attempt = new AbortController();
+    let cancelled = false;
+    const main = {
+      parentFrame: () => null,
+      locator: () => ({ locator: () => ({ count: () => Promise.resolve(1) }) }),
+    };
+    const checked = vi.fn(() => ({
+      elementHandles: () =>
+        Promise.resolve([{ ownerFrame: () => Promise.resolve(main), dispose: () => Promise.resolve() }]),
+    }));
+    const page = {
+      url: () => 'about:blank',
+      mainFrame: () => main,
+      frames: () => [main, { parentFrame: () => main }],
+      on: () => undefined,
+      off: () => undefined,
+      locator: checked,
+      ariaSnapshot: () => {
+        if (cancelled) attempt.abort(new Error('A child frame changed during capture.'));
+        return Promise.resolve('- textbox "City" [ref=e1]: Lisbon');
+      },
+    } as unknown as Page;
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
+    checked.mockClear();
+    cancelled = true;
+    const fieldWatch = new FieldWatchHandover();
+    await expect(takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal, fieldWatch })).rejects.toThrow(
+      'A child frame changed during capture.',
+    );
+    await fieldWatch.release();
+    expect(checked).not.toHaveBeenCalled();
+  });
+
+  it('completes a cancelled capture whose watch covers every frame of the page', async () => {
+    const attempt = new AbortController();
+    let cancelled = false;
+    const page = singleFramePage({
+      url: () => 'about:blank',
+      ariaSnapshot: () => {
+        if (cancelled) attempt.abort(new Error('A child frame changed during capture.'));
+        return Promise.resolve('- textbox "City" [ref=e1]: Lisbon');
+      },
+      locator: () => ({ locator: () => ({ count: () => Promise.resolve(1) }) }),
+    });
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
+    cancelled = true;
+    const fieldWatch = new FieldWatchHandover();
+    expect(await takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal, fieldWatch })).toContain('Lisbon');
+    await fieldWatch.release();
+  });
+
+  it('guards the next capture from its start once a cancelled one has printed a field value', async () => {
+    guarded.mockClear();
+    const attempt = new AbortController();
+    const sample = vi.fn(() => {
+      attempt.abort(new Error('A child frame changed during capture.'));
+      return Promise.resolve('- textbox "City" [ref=e1]: Lisbon');
+    });
+    const page = singleFramePage({
+      url: () => 'about:blank',
+      ariaSnapshot: sample,
+      locator: () => ({ locator: () => ({ count: () => Promise.resolve(1) }) }),
+    });
+    await expect(takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal })).rejects.toThrow(
+      'A child frame changed during capture.',
+    );
+    expect(guarded).not.toHaveBeenCalled();
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
+    expect(sample).toHaveBeenCalledTimes(2);
+    expect(guarded).toHaveBeenCalledTimes(1);
   });
 
   it('keeps only a field positively identified as ordinary', async () => {
