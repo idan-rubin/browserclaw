@@ -69,7 +69,7 @@
   },
   "overrides": {
     "esbuild": "^0.28.1",
-    "minimatch": "^11.0.3"
+    "minimatch": "^11.0.10"
   },
   "dependencies": {
     "file-type": "^22.3.0",
