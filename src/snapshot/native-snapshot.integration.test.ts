@@ -135,6 +135,25 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       'aria tree': async () => JSON.stringify((await snapshotAria({ cdpUrl: 'test' })).nodes),
     };
 
+    it('samples again under guard when a field changes right after the first sample', async () => {
+      await page.setContent('<input aria-label="Step" autocomplete="one-time-code" value="earlier-sample">');
+      const capture = page.ariaSnapshot.bind(page);
+      vi.spyOn(page, 'ariaSnapshot').mockImplementationOnce(async (opts) => {
+        const snapshot = await capture(opts);
+        await page.locator('input').evaluate((field) => {
+          if (!(field instanceof HTMLInputElement)) throw new Error('Expected the form input');
+          field.value = 'later-sample';
+          field.removeAttribute('autocomplete');
+        });
+        return snapshot;
+      });
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
+      const result = await takeRedactedAiSnapshotText(page, 5_000);
+      expect(result).toContain('later-sample');
+      expect(result).not.toContain('earlier-sample');
+      expect(attach).toHaveBeenCalled();
+    });
+
     it.each(['ai', 'role', 'aria tree'] as const)(
       'reads ordinary fields during live text and chat updates in %s',
       async (mode) => {
@@ -203,11 +222,13 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
           };
           if (mode === 'ai') {
             const capture = page.ariaSnapshot.bind(page);
-            vi.spyOn(page, 'ariaSnapshot').mockImplementation(async (opts) => {
-              const snapshot = await capture(opts);
-              await advanceStep();
-              return snapshot;
-            });
+            vi.spyOn(page, 'ariaSnapshot')
+              .mockImplementationOnce(capture)
+              .mockImplementation(async (opts) => {
+                const snapshot = await capture(opts);
+                await advanceStep();
+                return snapshot;
+              });
           } else {
             afterNativeTreeRead(advanceStep);
           }
@@ -495,7 +516,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       },
     );
 
-    it('arms only the main document when shared-renderer children have no visible fields', async () => {
+    it('arms only the main document and masks a child field shown during the guarded sample', async () => {
       await page.setContent(
         '<label>From<input value="Dublin"></label>' +
           '<iframe hidden srcdoc="<input value=Kyoto>"></iframe>'.repeat(12),
@@ -519,15 +540,17 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       });
       expect(page.frames()).toHaveLength(13);
       const capture = page.ariaSnapshot.bind(page);
-      vi.spyOn(page, 'ariaSnapshot').mockImplementationOnce(async (opts) => {
-        await page
-          .locator('iframe')
-          .first()
-          .evaluate((element) => {
-            element.removeAttribute('hidden');
-          });
-        return await capture(opts);
-      });
+      vi.spyOn(page, 'ariaSnapshot')
+        .mockImplementationOnce(capture)
+        .mockImplementationOnce(async (opts) => {
+          await page
+            .locator('iframe')
+            .first()
+            .evaluate((element) => {
+              element.removeAttribute('hidden');
+            });
+          return await capture(opts);
+        });
       const text = await takeRedactedAiSnapshotText(page, 5_000);
       expect(text).toContain('Dublin');
       expect(text).toContain('[redacted]');
@@ -535,7 +558,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(worlds.size).toBe(1);
     });
 
-    it('guards populated frames and masks a field made visible after the frame check', async () => {
+    it('guards each frame that prints a field value before showing it', async () => {
       await page.route('https://trip-main.test/', (route) =>
         route.fulfill({
           contentType: 'text/html',
@@ -571,11 +594,24 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
         });
         return await original(options);
       });
+      attach.mockClear();
       const changed = await snapshot();
       expect(changed).toContain('Dublin');
-      expect(changed).toContain('[redacted]');
-      expect(changed).not.toContain('Kyoto');
-      expect(await snapshot()).toContain('Kyoto');
+      expect(changed).toContain('Kyoto');
+      expect(attach.mock.calls.map(([target]) => target)).toContain(hidden);
+    });
+
+    it('samples a page that prints no field values in a single read', async () => {
+      await page.setContent(
+        '<h1>News</h1><input aria-label="City">' + '<iframe srcdoc="<a href=#>Offer</a>"></iframe>'.repeat(3),
+      );
+      const evaluate = vi.spyOn(page, 'evaluate');
+      const locate = vi.spyOn(page, 'locator');
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
+      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Offer');
+      expect(evaluate).not.toHaveBeenCalled();
+      expect(locate).not.toHaveBeenCalled();
+      expect(attach).not.toHaveBeenCalled();
     });
 
     it('skips field observation for an empty textbox and reads its next typed value', async () => {
