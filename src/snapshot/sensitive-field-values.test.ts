@@ -10,9 +10,13 @@ import {
   takeRedactedAiSnapshotText,
 } from './sensitive-field-values.js';
 
+const guarded = vi.hoisted(() => vi.fn());
 vi.mock(import('./sensitivity-guard.js'), async (original) => ({
   ...(await original()),
-  withPageFieldSensitivity: (_page, _timeout, capture) => capture(),
+  withPageFieldSensitivity: (_page, _timeout, capture) => {
+    guarded();
+    return capture();
+  },
 }));
 
 describe('isSensitiveFieldDescriptor', () => {
@@ -177,50 +181,51 @@ describe('takeRedactedAiSnapshotText', () => {
   const pageAnswering = (ordinary: (selector: string) => Promise<number>, present = 1): Page =>
     singleFramePage({
       url: () => 'about:blank',
-
       ariaSnapshot: () => Promise.resolve(snapshot),
       locator: (selector: string) => ({
-        evaluateAll: () => Promise.resolve({ populated: true, frames: 0 }),
         count: () => Promise.resolve(present),
         locator: () => ({ count: () => ordinary(selector) }),
       }),
     });
 
-  it('masks values that appeared after an empty-field hint, then guards the next sample', async () => {
-    const hint = vi.fn(() => Promise.resolve({ populated: false, frames: 0 }));
-    const fields = vi.fn(() => Promise.resolve(1));
-    const page = singleFramePage({
-      url: () => 'about:blank',
-      ariaSnapshot: () => Promise.resolve('- textbox "City" [ref=e1]: Lisbon'),
-      locator: () => ({ evaluateAll: hint, locator: () => ({ count: fields }) }),
-    });
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('[redacted]');
-    expect(fields).not.toHaveBeenCalled();
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
-    expect(fields).toHaveBeenCalledOnce();
-    expect(hint).toHaveBeenCalledOnce();
-  });
-
-  it('rechecks nine visible field-free frames on every sample at the same URL', async () => {
-    const childProbe = vi.fn(() => Promise.resolve({ populated: false, frames: 0 }));
-    const children = Array.from({ length: 9 }, () => ({ locator: () => ({ evaluateAll: childProbe }) }));
-    const main = vi.fn(() => Promise.resolve({ populated: false, frames: children.length }));
-    const repeated = vi.fn();
+  it('samples a page that prints no field content without reading it first', async () => {
+    guarded.mockClear();
+    const read = vi.fn(() => Promise.reject(new Error('The page was read outside its sample')));
+    const frames = Array.from({ length: 10 }, () => ({ parentFrame: () => null }));
     const page = {
       url: () => 'about:blank',
-      evaluate: main,
-      locator: () => ({
-        evaluateAll: repeated,
-        nth: (i: number) => ({ contentFrame: () => children[i] }),
-      }),
-      frames: () => children,
+      evaluate: read,
+      locator: read,
+      mainFrame: () => frames[0],
+      frames: () => frames,
       ariaSnapshot: () => Promise.resolve('- heading "Feed"'),
     } as unknown as Page;
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Feed');
-    expect(main).toHaveBeenCalledTimes(2);
-    expect(repeated).not.toHaveBeenCalled();
-    expect(childProbe).toHaveBeenCalledTimes(2 * children.length);
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- heading "Feed"');
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- heading "Feed"');
+    expect(read).not.toHaveBeenCalled();
+    expect(guarded).not.toHaveBeenCalled();
+  });
+
+  it('guards a page from the sample that prints a field value until a sample prints none', async () => {
+    guarded.mockClear();
+    let text = '- textbox "City" [ref=e1]: Lisbon';
+    const sample = vi.fn(() => Promise.resolve(text));
+    const page = singleFramePage({
+      url: () => 'about:blank',
+      ariaSnapshot: sample,
+      locator: () => ({ locator: () => ({ count: () => Promise.resolve(1) }) }),
+    });
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
+    expect(sample).toHaveBeenCalledTimes(2);
+    expect(guarded).toHaveBeenCalledTimes(1);
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
+    expect(sample).toHaveBeenCalledTimes(3);
+    expect(guarded).toHaveBeenCalledTimes(2);
+    text = '- textbox "City" [ref=e1]';
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe(text);
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe(text);
+    expect(sample).toHaveBeenCalledTimes(5);
+    expect(guarded).toHaveBeenCalledTimes(3);
   });
 
   it('keeps only a field positively identified as ordinary', async () => {
