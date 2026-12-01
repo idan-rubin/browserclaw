@@ -718,6 +718,33 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
         expect(await snapshot()).toContain('Lisbon-visible');
         expect(armed.count).toBe(2);
       });
+
+      it('arms a new field watch when the retry may run past the first attempt', async () => {
+        await page.setContent(
+          '<input aria-label="City" value="Lisbon-visible"><iframe srcdoc="<p>first</p>"></iframe>',
+        );
+        const snapshot = async () =>
+          (await snapshotAi({ cdpUrl: 'test', timeoutMs: 1000, options: { waitForHydration: 4000 } })).snapshot;
+        const armed = countArmedWatches();
+        expect(await snapshot()).toContain('Lisbon-visible');
+        armed.count = 0;
+        const capture = page.ariaSnapshot.bind(page);
+        const slowly = () => new Promise((resolve) => setTimeout(resolve, 650));
+        vi.spyOn(page, 'ariaSnapshot')
+          .mockImplementationOnce(async (opts) => {
+            await slowly();
+            await replaceChildFrame();
+            return await capture({ ...opts, signal: undefined });
+          })
+          .mockImplementationOnce(async (opts) => {
+            await slowly();
+            return await capture(opts);
+          });
+        const result = await snapshot();
+        expect(result).toContain('Lisbon-visible');
+        expect(result).toContain('second');
+        expect(armed.count).toBe(2);
+      });
     });
 
     it('skips field observation for an empty textbox and reads its next typed value', async () => {

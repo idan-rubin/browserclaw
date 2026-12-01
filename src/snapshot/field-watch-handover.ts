@@ -11,6 +11,7 @@ interface Attempt {
 interface ArmedWatch {
   page: Page;
   attempt: Attempt;
+  until: number;
   reusable: boolean;
   resume?: (abandoned: boolean) => void;
   ended?: Promise<void>;
@@ -30,10 +31,11 @@ export class FieldWatchHandover {
     arm: (capture: Capture) => Promise<string>,
     capture: Capture,
     mainDocumentOnly: boolean,
+    until: number,
   ): Promise<string> {
     let waiting = this.waiting;
     this.waiting = undefined;
-    if (waiting && (!mainDocumentOnly || waiting.page !== page || !waiting.reusable)) {
+    if (waiting && (!mainDocumentOnly || waiting.page !== page || !waiting.reusable || waiting.until < until)) {
       await abandon(waiting);
       waiting = undefined;
     }
@@ -41,7 +43,7 @@ export class FieldWatchHandover {
     return await new Promise<string>((resolve, reject) => {
       const attempt = { capture, resolve, reject };
       if (!waiting) {
-        this.arm(page, arm, attempt);
+        this.arm(page, arm, attempt, until);
         return;
       }
       waiting.attempt = attempt;
@@ -58,8 +60,8 @@ export class FieldWatchHandover {
     if (waiting) await abandon(waiting);
   }
 
-  private arm(page: Page, arm: (capture: Capture) => Promise<string>, attempt: Attempt): void {
-    const watch: ArmedWatch = { page, attempt, reusable: true };
+  private arm(page: Page, arm: (capture: Capture) => Promise<string>, attempt: Attempt, until: number): void {
+    const watch: ArmedWatch = { page, attempt, until, reusable: true };
     const onFrameNavigated = (frame: Frame) => {
       if (frame === page.mainFrame()) watch.reusable = false;
     };

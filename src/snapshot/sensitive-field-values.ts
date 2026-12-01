@@ -204,6 +204,7 @@ export async function takeRedactedAiSnapshotText(
   opts: { boxes?: boolean; signal?: AbortSignal; fieldWatch?: FieldWatchHandover } = {},
 ): Promise<string> {
   const deadline = performance.now() + timeoutMs;
+  const until = Date.now() + timeoutMs;
   const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
   let warned = false;
   const sample = async (guarded: ReadonlySet<Frame>): Promise<{ text: string; printed?: Set<Frame> }> => {
@@ -247,7 +248,7 @@ export async function takeRedactedAiSnapshotText(
     const arm = (run: () => Promise<string>) => withPageFieldSensitivity(page, remaining(), run, covered);
     try {
       const text = await (opts.fieldWatch
-        ? opts.fieldWatch.capture(page, arm, capture, mainDocumentOnly)
+        ? opts.fieldWatch.capture(page, arm, capture, mainDocumentOnly, until)
         : arm(capture));
       return { text, printed };
     } catch (error) {

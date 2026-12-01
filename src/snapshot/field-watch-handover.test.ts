@@ -35,9 +35,9 @@ describe('FieldWatchHandover', () => {
     const { page } = fakePage();
     const { state, arm } = fakeWatch();
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     expect(state).toEqual({ armed: 1, tornDown: 0 });
-    expect(await handover.capture(page, arm, text, true)).toBe('- textbox "City": Lisbon');
+    expect(await handover.capture(page, arm, text, true, 1000)).toBe('- textbox "City": Lisbon');
     expect(state).toEqual({ armed: 1, tornDown: 1 });
     await handover.release();
     expect(state).toEqual({ armed: 1, tornDown: 1 });
@@ -47,9 +47,9 @@ describe('FieldWatchHandover', () => {
     const { page, events } = fakePage();
     const { state, arm } = fakeWatch();
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     events.emit('framenavigated', {});
-    expect(await handover.capture(page, arm, text, true)).toContain('Lisbon');
+    expect(await handover.capture(page, arm, text, true, 1000)).toContain('Lisbon');
     expect(state).toEqual({ armed: 1, tornDown: 1 });
   });
 
@@ -57,14 +57,14 @@ describe('FieldWatchHandover', () => {
     const { page, main, events } = fakePage();
     const { state, arm } = fakeWatch();
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     events.emit('framenavigated', main);
     const tornDownBeforeSecondArm: number[] = [];
     const second = (capture: () => Promise<string>) => {
       tornDownBeforeSecondArm.push(state.tornDown);
       return arm(capture);
     };
-    expect(await handover.capture(page, second, text, true)).toContain('Lisbon');
+    expect(await handover.capture(page, second, text, true, 1000)).toContain('Lisbon');
     expect(tornDownBeforeSecondArm).toEqual([1]);
     expect(state).toEqual({ armed: 2, tornDown: 2 });
   });
@@ -77,7 +77,7 @@ describe('FieldWatchHandover', () => {
       events.emit('framenavigated', main);
       return fail();
     };
-    await expect(handover.capture(page, arm, replaced, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, replaced, true, 1000)).rejects.toBe(voided);
     expect(state).toEqual({ armed: 1, tornDown: 1 });
   });
 
@@ -95,10 +95,10 @@ describe('FieldWatchHandover', () => {
       ]);
     };
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     expire(new Error('The watch ran out of time'));
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(await handover.capture(page, arm, text, true)).toContain('Lisbon');
+    expect(await handover.capture(page, arm, text, true, 1000)).toContain('Lisbon');
     expect(state.armed).toBe(2);
   });
 
@@ -113,7 +113,7 @@ describe('FieldWatchHandover', () => {
         }),
       ]);
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     const failure = new Error('Field sensitivity changed during the snapshot.');
     const slow = () =>
       new Promise<string>((resolve) => {
@@ -122,7 +122,7 @@ describe('FieldWatchHandover', () => {
           resolve('late');
         }, 20);
       });
-    await expect(handover.capture(page, arm, slow, true)).rejects.toBe(failure);
+    await expect(handover.capture(page, arm, slow, true, 1000)).rejects.toBe(failure);
   });
 
   it('runs the current capture again when the watch asks for another sample', async () => {
@@ -133,9 +133,9 @@ describe('FieldWatchHandover', () => {
     };
     const handover = new FieldWatchHandover();
     const first = vi.fn(fail);
-    await expect(handover.capture(page, arm, first, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, first, true, 1000)).rejects.toBe(voided);
     const second = vi.fn(text);
-    expect(await handover.capture(page, arm, second, true)).toContain('Lisbon');
+    expect(await handover.capture(page, arm, second, true, 1000)).toContain('Lisbon');
     expect(first).toHaveBeenCalledTimes(1);
     expect(second).toHaveBeenCalledTimes(2);
   });
@@ -144,22 +144,46 @@ describe('FieldWatchHandover', () => {
     const { page } = fakePage();
     const { state, arm } = fakeWatch();
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     const tornDownBeforeSecondArm: number[] = [];
     const second = (capture: () => Promise<string>) => {
       tornDownBeforeSecondArm.push(state.tornDown);
       return arm(capture);
     };
-    expect(await handover.capture(page, second, text, false)).toContain('Lisbon');
+    expect(await handover.capture(page, second, text, false, 1000)).toContain('Lisbon');
     expect(tornDownBeforeSecondArm).toEqual([1]);
     expect(state).toEqual({ armed: 2, tornDown: 2 });
+  });
+
+  it('arms a new watch when the waiting one would expire before the next capture may end', async () => {
+    const { page } = fakePage();
+    const { state, arm } = fakeWatch();
+    const handover = new FieldWatchHandover();
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
+    const tornDownBeforeSecondArm: number[] = [];
+    const second = (capture: () => Promise<string>) => {
+      tornDownBeforeSecondArm.push(state.tornDown);
+      return arm(capture);
+    };
+    expect(await handover.capture(page, second, text, true, 1001)).toContain('Lisbon');
+    expect(tornDownBeforeSecondArm).toEqual([1]);
+    expect(state).toEqual({ armed: 2, tornDown: 2 });
+  });
+
+  it('keeps the watch for a capture that must end sooner', async () => {
+    const { page } = fakePage();
+    const { state, arm } = fakeWatch();
+    const handover = new FieldWatchHandover();
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
+    expect(await handover.capture(page, arm, text, true, 999)).toContain('Lisbon');
+    expect(state).toEqual({ armed: 1, tornDown: 1 });
   });
 
   it('keeps no watch whose capture covers more than the main document', async () => {
     const { page } = fakePage();
     const { state, arm } = fakeWatch();
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, false)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, false, 1000)).rejects.toBe(voided);
     expect(state).toEqual({ armed: 1, tornDown: 1 });
   });
 
@@ -167,7 +191,7 @@ describe('FieldWatchHandover', () => {
     const { page } = fakePage();
     const { state, arm } = fakeWatch();
     const handover = new FieldWatchHandover();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     await handover.release();
     expect(state).toEqual({ armed: 1, tornDown: 1 });
     await expect(arm.mock.results[0].value).rejects.toBe(voided);
@@ -178,7 +202,7 @@ describe('FieldWatchHandover', () => {
     const { state, arm } = fakeWatch();
     const handover = new FieldWatchHandover();
     await handover.release();
-    await expect(handover.capture(page, arm, fail, true)).rejects.toBe(voided);
+    await expect(handover.capture(page, arm, fail, true, 1000)).rejects.toBe(voided);
     expect(state).toEqual({ armed: 1, tornDown: 1 });
   });
 });
