@@ -25,6 +25,7 @@ import { captureAriaSnapshot } from './aria-capture.js';
 import { withSnapshotFrameGuard, withSnapshotNavigationRetry } from './capture-guard.js';
 import { withAllowedCapture } from './capture-policy.js';
 import { enrichSnapshotFromDom, mergeSnapshotWithEnrichment } from './dom-enrichment.js';
+import type { FieldWatchHandover } from './field-watch-handover.js';
 import { finalizeSnapshot } from './finalize.js';
 import { captureNativeRoleSnapshot } from './native-capture.js';
 import { markNativeRefs } from './native-markers.js';
@@ -113,7 +114,7 @@ async function resolveRootContentFrame(
 async function withSnapshotAttempts<T>(
   opts: SnapshotPageOptions,
   timeoutMs: number,
-  attempt: (page: Page, remainingMs: number) => Promise<T>,
+  attempt: (page: Page, remainingMs: number, fieldWatch: FieldWatchHandover) => Promise<T>,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   opts.signal?.throwIfAborted();
@@ -124,10 +125,10 @@ async function withSnapshotAttempts<T>(
       page: first,
       deadline,
       signal: opts.signal,
-      attempt: async () => {
+      attempt: async (_remainingMs, fieldWatch) => {
         // Checked after the lock wait, so the check covers the document this attempt captures.
         const page = await prepareSnapshotPage(opts);
-        return await attempt(page, Math.max(1, deadline - Date.now()));
+        return await attempt(page, Math.max(1, deadline - Date.now()), fieldWatch);
       },
     });
   } finally {
@@ -159,7 +160,7 @@ export async function snapshotRole(
     throw new Error('scope "viewport" needs the default aria snapshot; role mode supports "full_page" and "subtree".');
   if (opts.locators === true && opts.refsMode !== 'aria')
     throw new Error('locators needs the default aria snapshot; role mode does not print locator hints.');
-  return await withSnapshotAttempts(opts, timeoutMs, async (page, remainingMs) => {
+  return await withSnapshotAttempts(opts, timeoutMs, async (page, remainingMs, fieldWatch) => {
     const deadline = Date.now() + remainingMs;
     const registry = refRegistryFor(page);
     const rootEntry = opts.root !== undefined ? registry.entry(opts.root) : undefined;
@@ -205,6 +206,7 @@ export async function snapshotRole(
               maxChars: opts.maxChars,
               deadline: actionDeadline,
               signal: captureSignal,
+              fieldWatch,
               assertCurrent,
             });
             assertCurrent();

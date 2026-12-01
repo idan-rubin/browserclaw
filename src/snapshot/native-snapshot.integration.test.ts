@@ -614,6 +614,139 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(attach).not.toHaveBeenCalled();
     });
 
+    describe('when a frame change voids the first attempt', () => {
+      function countArmedWatches() {
+        const context = page.context();
+        const attach = context.newCDPSession.bind(context);
+        const armed = { count: 0 };
+        vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+          const session = await attach(target);
+          const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+          session.send = ((method: string, params?: object) => {
+            if (method === 'Page.createIsolatedWorld') armed.count += 1;
+            return send(method, params);
+          }) as typeof session.send;
+          return session;
+        });
+        return armed;
+      }
+      const replaceChildFrame = async () => {
+        const replaced = page.waitForEvent('framenavigated');
+        await page.locator('iframe').evaluate((frame) => {
+          if (!(frame instanceof HTMLIFrameElement)) throw new Error('Expected the child frame');
+          frame.srcdoc = '<p>second</p>';
+        });
+        await replaced;
+      };
+
+      it('captures again inside the field watch that attempt armed', async () => {
+        await page.setContent(
+          '<input aria-label="City" value="Lisbon-visible"><iframe srcdoc="<p>first</p>"></iframe>',
+        );
+        const armed = countArmedWatches();
+        expect(await captures.ai()).toContain('Lisbon-visible');
+        armed.count = 0;
+        const capture = page.ariaSnapshot.bind(page);
+        const captured = vi.spyOn(page, 'ariaSnapshot').mockImplementationOnce(async (opts) => {
+          await replaceChildFrame();
+          return await capture({ ...opts, signal: undefined });
+        });
+        const result = await captures.ai();
+        expect(result).toContain('Lisbon-visible');
+        expect(result).toContain('second');
+        expect(captured).toHaveBeenCalledTimes(2);
+        expect(armed.count).toBe(1);
+      });
+
+      it('captures once more when the voided attempt was the first to print a field value', async () => {
+        await page.setContent(
+          '<input aria-label="City" value="Lisbon-visible"><iframe srcdoc="<p>first</p>"></iframe>',
+        );
+        const capture = page.ariaSnapshot.bind(page);
+        const captured = vi.spyOn(page, 'ariaSnapshot').mockImplementationOnce(async (opts) => {
+          await replaceChildFrame();
+          return await capture({ ...opts, signal: undefined });
+        });
+        expect(await captures.ai()).toContain('Lisbon-visible');
+        expect(captured).toHaveBeenCalledTimes(2);
+      });
+
+      it('discards a field from an earlier form step read inside that watch', async () => {
+        await page.setContent(
+          '<input aria-label="Step" autocomplete="one-time-code" value="earlier-sample"><iframe srcdoc="<p>first</p>"></iframe>',
+        );
+        const armed = countArmedWatches();
+        expect(await captures.ai()).toContain('[redacted]');
+        armed.count = 0;
+        const capture = page.ariaSnapshot.bind(page);
+        vi.spyOn(page, 'ariaSnapshot')
+          .mockImplementationOnce(async (opts) => {
+            await replaceChildFrame();
+            return await capture(opts);
+          })
+          .mockImplementationOnce(async (opts) => {
+            const snapshot = await capture(opts);
+            await page.locator('input').evaluate((field) => {
+              field.removeAttribute('autocomplete');
+            });
+            return snapshot;
+          });
+        const result = await captures.ai();
+        expect(result).toContain('[redacted]');
+        expect(result).not.toContain('earlier-sample');
+        expect(armed.count).toBe(1);
+      });
+
+      it('arms a new field watch when the main document was replaced', async () => {
+        await page.route('http://localhost/retry-main', (route) =>
+          route.fulfill({
+            contentType: 'text/html',
+            body: '<input aria-label="City" value="Lisbon-visible"><iframe srcdoc="<p>first</p>"></iframe>',
+          }),
+        );
+        await page.goto('http://localhost/retry-main');
+        const snapshot = async () =>
+          (await snapshotAi({ cdpUrl: 'test', ssrfPolicy: { allowedHostnames: ['localhost'] } })).snapshot;
+        const armed = countArmedWatches();
+        expect(await snapshot()).toContain('Lisbon-visible');
+        armed.count = 0;
+        const capture = page.ariaSnapshot.bind(page);
+        vi.spyOn(page, 'ariaSnapshot').mockImplementationOnce(async (opts) => {
+          await page.reload();
+          return await capture(opts);
+        });
+        expect(await snapshot()).toContain('Lisbon-visible');
+        expect(armed.count).toBe(2);
+      });
+
+      it('arms a new field watch when the retry may run past the first attempt', async () => {
+        await page.setContent(
+          '<input aria-label="City" value="Lisbon-visible"><iframe srcdoc="<p>first</p>"></iframe>',
+        );
+        const snapshot = async () =>
+          (await snapshotAi({ cdpUrl: 'test', timeoutMs: 1000, options: { waitForHydration: 4000 } })).snapshot;
+        const armed = countArmedWatches();
+        expect(await snapshot()).toContain('Lisbon-visible');
+        armed.count = 0;
+        const capture = page.ariaSnapshot.bind(page);
+        const slowly = () => new Promise((resolve) => setTimeout(resolve, 650));
+        vi.spyOn(page, 'ariaSnapshot')
+          .mockImplementationOnce(async (opts) => {
+            await slowly();
+            await replaceChildFrame();
+            return await capture({ ...opts, signal: undefined });
+          })
+          .mockImplementationOnce(async (opts) => {
+            await slowly();
+            return await capture(opts);
+          });
+        const result = await snapshot();
+        expect(result).toContain('Lisbon-visible');
+        expect(result).toContain('second');
+        expect(armed.count).toBe(2);
+      });
+    });
+
     it('skips field observation for an empty textbox and reads its next typed value', async () => {
       await page.setContent('<iframe srcdoc="<div id=host></div>"></iframe>');
       const frame = page.frames()[1];

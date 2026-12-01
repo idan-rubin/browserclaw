@@ -2,6 +2,8 @@ import type { Frame, Page } from 'playwright-core';
 
 import { NavigationRaceError } from '../errors.js';
 
+import { FieldWatchHandover } from './field-watch-handover.js';
+
 const MIN_RETRY_BUDGET_MS = 500;
 const COMMIT_WAIT_MS = 1000;
 const COMMIT_RACE = /Execution context was destroyed|Frame was detached|Cannot find context with specified id/i;
@@ -105,8 +107,9 @@ export async function withSnapshotNavigationRetry<T>(opts: {
   page: Page;
   deadline: number;
   signal?: AbortSignal;
-  attempt: (remainingMs: number) => Promise<T>;
+  attempt: (remainingMs: number, fieldWatch: FieldWatchHandover) => Promise<T>;
 }): Promise<T> {
+  const fieldWatch = new FieldWatchHandover();
   let committed = false;
   let onCommitted: () => void = () => undefined;
   const onFrameNavigated = (frame: Frame) => {
@@ -118,7 +121,7 @@ export async function withSnapshotNavigationRetry<T>(opts: {
   try {
     let first: unknown;
     try {
-      return await opts.attempt(Math.max(1, opts.deadline - Date.now()));
+      return await opts.attempt(Math.max(1, opts.deadline - Date.now()), fieldWatch);
     } catch (error) {
       if (opts.signal?.aborted === true) throw error;
       const commitRace = error instanceof Error && COMMIT_RACE.test(error.message);
@@ -140,7 +143,7 @@ export async function withSnapshotNavigationRetry<T>(opts: {
       opts.signal?.throwIfAborted();
     }
     try {
-      return await opts.attempt(opts.deadline - Date.now());
+      return await opts.attempt(opts.deadline - Date.now(), fieldWatch);
     } catch (error) {
       if (error instanceof Error && !(error instanceof NavigationRaceError) && COMMIT_RACE.test(error.message))
         throw asRaceError(error, first);
@@ -148,6 +151,7 @@ export async function withSnapshotNavigationRetry<T>(opts: {
     }
   } finally {
     opts.page.off('framenavigated', onFrameNavigated);
+    await fieldWatch.release();
   }
 
   function asRaceError(error: unknown, earlier?: unknown): unknown {

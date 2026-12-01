@@ -4,6 +4,7 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 import { takeAiSnapshotText } from '../connection.js';
 
 import { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR, type FieldDescriptor } from './field-descriptor.js';
+import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
 import { SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
@@ -200,18 +201,21 @@ async function ordinaryFieldCount(
 export async function takeRedactedAiSnapshotText(
   page: Page,
   timeoutMs: number,
-  opts: { boxes?: boolean; signal?: AbortSignal } = {},
+  opts: { boxes?: boolean; signal?: AbortSignal; fieldWatch?: FieldWatchHandover } = {},
 ): Promise<string> {
   const deadline = performance.now() + timeoutMs;
+  const until = Date.now() + timeoutMs;
   const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
   let warned = false;
   const sample = async (guarded: ReadonlySet<Frame>): Promise<{ text: string; printed?: Set<Frame> }> => {
     const covered = guarded.size > 0 && page.frames().every((frame) => guarded.has(frame)) ? undefined : guarded;
+    const mainDocumentOnly = covered?.size === 1 && covered.has(page.mainFrame());
     const printed = new Set<Frame>();
     let raw: string | undefined;
     const capture = async (): Promise<string> => {
       printed.clear();
       raw = await takeAiSnapshotText(page, remaining(), opts);
+      if (opts.fieldWatch && mainDocumentOnly) opts.signal?.throwIfAborted();
       return await redactAiSnapshotFieldValues(raw, async (ref) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -241,8 +245,12 @@ export async function takeRedactedAiSnapshotText(
       });
     };
     if (guarded.size === 0) return { text: await capture(), printed };
+    const arm = (run: () => Promise<string>) => withPageFieldSensitivity(page, remaining(), run, covered);
     try {
-      return { text: await withPageFieldSensitivity(page, remaining(), capture, covered), printed };
+      const text = await (opts.fieldWatch
+        ? opts.fieldWatch.capture(page, arm, capture, mainDocumentOnly, until)
+        : arm(capture));
+      return { text, printed };
     } catch (error) {
       opts.signal?.throwIfAborted();
       if (raw === undefined || !(error instanceof SnapshotFormChangedError)) throw error;
@@ -266,5 +274,6 @@ export async function takeRedactedAiSnapshotText(
       return text;
     }
     for (const frame of unguarded) guarded.add(frame);
+    fieldFramesByPage.set(page, { url: page.url(), frames });
   }
 }

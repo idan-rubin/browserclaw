@@ -68,7 +68,7 @@ export async function snapshotAi(opts: {
       page: firstPage,
       deadline,
       signal: opts.signal,
-      attempt: async () => {
+      attempt: async (_remainingMs, fieldWatch) => {
         // Checked after the lock wait, so the check covers the document this attempt captures.
         const page = await preparePage();
         const initialUrl = page.url();
@@ -96,6 +96,7 @@ export async function snapshotAi(opts: {
                   maxChars: opts.maxChars,
                   deadline: createActionDeadline(Math.min(captureTimeoutMs, Math.max(1, deadline - Date.now()))),
                   signal: captureSignal,
+                  fieldWatch,
                   assertCurrent,
                 });
                 assertCurrent();
