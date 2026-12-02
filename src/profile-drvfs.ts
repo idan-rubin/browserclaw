@@ -31,7 +31,9 @@ export function retainDrvfsProfileParent(directory: string): DrvfsProfileParent 
   let fd: number | undefined;
   try {
     if (fs.statfsSync(directory, { bigint: true }).type !== 0x01021997n) return undefined;
-    const entry = directory.replace(/\/+$/, '') || '/';
+    let end = directory.length;
+    while (end > 1 && directory[end - 1] === '/') end--;
+    const entry = directory.slice(0, end);
     const identity = fs.lstatSync(entry, { bigint: true });
     if (!identity.isDirectory() || identity.isSymbolicLink()) return undefined;
     const canonical = fs.realpathSync.native(entry);
