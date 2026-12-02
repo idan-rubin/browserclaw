@@ -21,6 +21,7 @@ import {
   sendCdpCommand,
   type CdpEndpoint,
 } from './cdp-network.js';
+import { CdpRateLimitError } from './cdp-rate-limit.js';
 import { readProfileJson, writeProfileJson } from './profile-json.js';
 import {
   cdpEndpointAuthority,
@@ -1194,7 +1195,8 @@ async function fetchChromeVersion(
     });
     if (data === null || data === undefined || typeof data !== 'object') return null;
     return data as Record<string, unknown>;
-  } catch {
+  } catch (error) {
+    if (error instanceof CdpRateLimitError) throw error;
     return null;
   }
 }
@@ -1235,6 +1237,20 @@ export async function isChromeReachable(
   authToken?: string,
   ssrfPolicy?: SsrfPolicy,
 ): Promise<boolean> {
+  try {
+    return await checkChromeReachability(cdpUrl, timeoutMs, authToken, ssrfPolicy);
+  } catch (error) {
+    if (error instanceof CdpRateLimitError) return false;
+    throw error;
+  }
+}
+
+export async function checkChromeReachability(
+  cdpUrl: string,
+  timeoutMs = 500,
+  authToken?: string,
+  ssrfPolicy?: SsrfPolicy,
+): Promise<boolean> {
   let endpoint: CdpEndpoint;
   try {
     endpoint = { url: cdpUrl, lookup: (await resolveCdpEndpointPin(cdpUrl, ssrfPolicy))?.lookup };
@@ -1247,10 +1263,20 @@ export async function isChromeReachable(
   if (isDirectCdpWebSocketEndpoint(cdpUrl)) return await canOpenWebSocket(endpoint, timeoutMs, probeHeaders);
   const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
   const discoveryUrl = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
-  const version = await fetchChromeVersionWithCredentialFallback(discoveryUrl, timeoutMs, authToken, cdpControlPolicy);
-  if (version !== null) return true;
-  if (isWebSocketUrl(cdpUrl)) return await canOpenWebSocket(endpoint, timeoutMs, probeHeaders);
-  return false;
+  try {
+    const version = await fetchChromeVersionWithCredentialFallback(
+      discoveryUrl,
+      timeoutMs,
+      authToken,
+      cdpControlPolicy,
+    );
+    if (version !== null) return true;
+  } catch (error) {
+    if (!(error instanceof CdpRateLimitError) || !isWebSocketUrl(cdpUrl)) throw error;
+    if (await canOpenWebSocket(endpoint, timeoutMs, probeHeaders)) return true;
+    throw error;
+  }
+  return isWebSocketUrl(cdpUrl) && (await canOpenWebSocket(endpoint, timeoutMs, probeHeaders));
 }
 
 export async function getChromeWebSocketUrl(
@@ -1259,7 +1285,12 @@ export async function getChromeWebSocketUrl(
   authToken?: string,
   ssrfPolicy?: SsrfPolicy,
 ): Promise<string | null> {
-  return (await getChromeWebSocketEndpoint(cdpUrl, timeoutMs, authToken, ssrfPolicy))?.url ?? null;
+  try {
+    return (await getChromeWebSocketEndpoint(cdpUrl, timeoutMs, authToken, ssrfPolicy))?.url ?? null;
+  } catch (error) {
+    if (error instanceof CdpRateLimitError) return null;
+    throw error;
+  }
 }
 
 /** @internal The lookup must travel with discovery through the final socket dial. */
@@ -1291,7 +1322,10 @@ export async function getChromeWebSocketEndpoint(
       () => {
         discovery.discoveryRedirected = true;
       },
-    );
+    ).catch((error: unknown) => {
+      if (error instanceof CdpRateLimitError && isWebSocketUrl(cdpUrl)) return null;
+      throw error;
+    });
     const rawWsUrl = version?.webSocketDebuggerUrl;
     const wsUrl = typeof rawWsUrl === 'string' ? rawWsUrl.trim() : '';
     if (wsUrl === '') {

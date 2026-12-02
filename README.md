@@ -405,7 +405,7 @@ const { snapshot, refs, stats, untrusted } = await page.snapshot();
 const result = await page.snapshot({
   interactive: true, // Only interactive elements (buttons, links, inputs, and clickable elements with a pointer cursor)
   compact: true, // Remove structural containers without refs
-  maxDepth: 6, // Limit tree depth
+  maxDepth: 6, // Unnamed generic wrappers do not count toward this depth
   maxChars: 80000, // Truncate if snapshot exceeds this size
   mode: 'aria', // 'aria' (default) or 'role'
   waitForHydration: 5000, // retry until refs appear (or ms budget); throws SnapshotHydrationError if empty

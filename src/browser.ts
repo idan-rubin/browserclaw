@@ -63,7 +63,7 @@ import { traceStartViaPlaywright, traceStopViaPlaywright } from './capture/trace
 import {
   launchChrome,
   stopChrome,
-  isChromeReachable,
+  checkChromeReachability,
   discoverChromeCdpUrl,
   activateMacOsWindowByPid,
 } from './chrome-launcher.js';
@@ -2276,7 +2276,7 @@ export class BrowserClaw {
     try {
       // Check the policy before the reachability probe can mask a policy denial.
       await assertCdpEndpointAllowed(resolvedUrl, ssrfPolicy);
-      if (!(await isChromeReachable(resolvedUrl, 3000, opts?.authToken, ssrfPolicy))) {
+      if (!(await checkChromeReachability(resolvedUrl, 3000, opts?.authToken, ssrfPolicy))) {
         throw new Error(
           `Cannot connect to Chrome at ${describeCdpEndpointForError(resolvedUrl)}. Is Chrome running with --remote-debugging-port?`,
         );

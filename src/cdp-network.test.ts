@@ -5,9 +5,10 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 
+import { BrowserClaw } from './browser.js';
 import { closeCdpSocket, fetchCdpJson, openPinnedCdpSocket } from './cdp-network.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
-import { getChromeWebSocketEndpoint, getChromeWebSocketUrl } from './chrome-launcher.js';
+import { getChromeWebSocketEndpoint, getChromeWebSocketUrl, isChromeReachable } from './chrome-launcher.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import { connectBrowser, disconnectBrowser } from './connection.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
@@ -43,6 +44,57 @@ describe('pinned CDP network', () => {
     await disconnectBrowser();
     vi.restoreAllMocks();
     dnsMock.mockReset();
+  });
+
+  it('uses the configured WebSocket when only HTTP discovery is rate limited', async () => {
+    const http = await httpFixture((_req, res) => {
+      res.writeHead(429, { 'Retry-After': '17' }).end();
+    });
+    const sockets = new WebSocketServer({ server: http.server });
+    try {
+      const url = http.url.replace('http:', 'ws:');
+      await expect(isChromeReachable(url)).resolves.toBe(true);
+      await expect(getChromeWebSocketUrl(url)).resolves.toBe(url);
+    } finally {
+      for (const socket of sockets.clients) socket.terminate();
+      sockets.close();
+      await http.close();
+    }
+  });
+
+  it('returns Retry-After without redialing when discovery is rate limited after the initial probe', async () => {
+    let requests = 0;
+    const http = await httpFixture((_req, res) => {
+      if (++requests === 1) res.end('{}');
+      else res.writeHead(429, { 'Retry-After': '37' }).end();
+    });
+    try {
+      await expect(BrowserClaw.connect(http.url)).rejects.toThrow('Wait at least 37 seconds');
+      expect(requests).toBe(2);
+      await expect(getChromeWebSocketUrl(http.url)).resolves.toBeNull();
+    } finally {
+      await http.close();
+    }
+  });
+
+  it.each([
+    ['17', 'Wait at least 17 seconds'],
+    ['Sun, 06 Nov 1994 08:49:37 GMT', 'Wait at least 0 seconds'],
+    ['Sunday, 06-Nov-94 08:49:37 GMT', 'Wait at least 0 seconds'],
+    ['Sun Nov  6 08:49:37 1994', 'Wait at least 0 seconds'],
+    ['Thu, 06 Nov 1994 08:49:37 GMT', 'Wait for capacity'],
+    ['-1', 'Wait for capacity'],
+    ['1e3', 'Wait for capacity'],
+  ])('reports Retry-After %s when connecting to a rate-limited browser', async (header, advice) => {
+    const http = await httpFixture((_req, res) => {
+      res.writeHead(429, { 'Retry-After': header }).end();
+    });
+    try {
+      await expect(BrowserClaw.connect(http.url)).rejects.toThrow(`Browser service rate limit reached. ${advice}`);
+      await expect(isChromeReachable(http.url)).resolves.toBe(false);
+    } finally {
+      await http.close();
+    }
   });
 
   it('rejects malformed UTF-8 JSON instead of replacing invalid bytes', async () => {
