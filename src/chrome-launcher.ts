@@ -80,24 +80,21 @@ export function processExists(pid: number): boolean {
   return (process.platform !== 'linux' && process.platform !== 'android') || !isExitedLinuxProcess(pid);
 }
 
-export async function clearChromeSingletonArtifacts(userDataDir: string): Promise<void> {
+export function clearChromeSingletonArtifacts(userDataDir: string): void {
   for (const basename of CHROME_SINGLETON_LOCK_PATHS) {
     try {
-      await fs.promises.rm(path.join(userDataDir, basename), { force: true });
+      fs.rmSync(path.join(userDataDir, basename), { force: true });
     } catch {
-      console.warn('[browserclaw] Could not remove a Chrome singleton artifact.');
+      /* best-effort */
     }
   }
 }
 
-export async function clearStaleChromeSingletonLocks(
-  userDataDir: string,
-  hostname: string = os.hostname(),
-): Promise<boolean> {
+export function clearStaleChromeSingletonLocks(userDataDir: string, hostname: string = os.hostname()): boolean {
   const lockPath = path.join(userDataDir, 'SingletonLock');
   let target: string;
   try {
-    target = await fs.promises.readlink(lockPath);
+    target = fs.readlinkSync(lockPath);
   } catch {
     return false;
   }
@@ -112,7 +109,7 @@ export async function clearStaleChromeSingletonLocks(
         ? ' — process no longer running.'
         : ' — lock is from another host; if this profile is live on another machine or container, that session may be disrupted.'),
   );
-  await clearChromeSingletonArtifacts(userDataDir);
+  clearChromeSingletonArtifacts(userDataDir);
   return true;
 }
 
@@ -161,7 +158,7 @@ async function waitForStreamClose(stream: Readable, timeoutMs: number): Promise<
 async function terminateChromeForRetry(proc: ChildProcess, userDataDir: string): Promise<void> {
   if (!(await signalChromeProcess(proc, 'SIGKILL', 5000)))
     throw new Error('Chrome process survived singleton recovery cleanup.');
-  await clearStaleChromeSingletonLocks(userDataDir);
+  clearStaleChromeSingletonLocks(userDataDir);
 }
 
 // ── Process Tree Kill ──
@@ -326,15 +323,6 @@ const CHROMIUM_EXE_NAMES = new Set([
   'opera-gx',
   'yandex-browser',
 ]);
-
-async function canAccess(filePath: string): Promise<boolean> {
-  try {
-    await fs.promises.access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function fileExists(filePath: string): boolean {
   try {
@@ -1542,13 +1530,15 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
   const isolatedResolved = isolated === undefined || isolated === false ? null : resolveIsolatedProfile(isolated);
   const profileName = isolatedResolved?.profileName ?? opts.profileName ?? DEFAULT_PROFILE_NAME;
   const userDataDir = isolatedResolved?.userDataDir ?? opts.userDataDir ?? resolveUserDataDir(profileName);
-  await fs.promises.mkdir(userDataDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
 
   const localStatePath = path.join(userDataDir, 'Local State');
   const preferencesPath = path.join(userDataDir, 'Default', 'Preferences');
-  const profileIsNew = !(await canAccess(localStatePath));
-  const needsBootstrap = opts.headless !== true && (profileIsNew || !(await canAccess(preferencesPath)));
-  const useMockKeychain = process.platform === 'darwin' && (profileIsNew || usesBrowserclawMockKeychain(userDataDir));
+  const profileIsNew = !fileExists(localStatePath);
+  const needsBootstrap = opts.headless !== true && (profileIsNew || !fileExists(preferencesPath));
+  const useMockKeychain =
+    process.platform === 'darwin' &&
+    (usesBrowserclawMockKeychain(userDataDir) || (profileIsNew && opts.headless === true));
 
   const spawnChrome = async (spawnOpts?: { detached?: boolean }, runOpts?: { forceHeadless?: boolean }) => {
     const args = buildChromeLaunchArgs({
@@ -1585,7 +1575,7 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
     const bootstrap = await spawnChrome(useDetached ? { detached: true } : undefined, { forceHeadless: true });
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
-      if ((await canAccess(localStatePath)) && (await canAccess(preferencesPath))) break;
+      if (fileExists(localStatePath) && fileExists(preferencesPath)) break;
       await new Promise((r) => setTimeout(r, 100));
     }
     if (
@@ -1660,7 +1650,7 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
       if (
         allowSingletonRecovery &&
         stderrDiagnostics.hasSingletonConflict() &&
-        (await clearStaleChromeSingletonLocks(userDataDir))
+        clearStaleChromeSingletonLocks(userDataDir)
       ) {
         proc.stderr.off('data', onStderr);
         await terminateChromeForRetry(proc, userDataDir);

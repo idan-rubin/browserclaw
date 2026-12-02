@@ -45,10 +45,7 @@ fs.statSync = (file) => {
 fs.accessSync = (file) => {
   if (file !== expected && file !== fallbackBrowser) throw new Error('EACCES');
 };
-fs.promises.mkdir = async (directory) => { assert.equal(directory, profile); };
-fs.promises.access = async (file) => {
-  if (!fs.existsSync(file)) throw new Error('ENOENT');
-};
+fs.mkdirSync = () => undefined;
 fs.openSync = () => { throw new Error('Profile writes disabled in package discovery probe'); };
 childProcess.execFileSync = () => { throw new Error('No system browser installed'); };
 childProcess.spawn = (executable) => {

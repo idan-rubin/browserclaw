@@ -39,9 +39,6 @@ const MIME_BY_EXTENSION: Readonly<Partial<Record<string, string>>> = {
   '.json': 'application/json',
   '.yaml': 'application/yaml',
   '.yml': 'application/yaml',
-  '.apk': 'application/vnd.android.package-archive',
-  '.jar': 'application/java-archive',
-  '.xpi': 'application/x-xpinstall',
   '.zip': 'application/zip',
   '.gz': 'application/gzip',
   '.tar': 'application/x-tar',
@@ -92,10 +89,7 @@ export async function detectUploadMime(buffer: Buffer, filePath: string): Promis
   let inferred = sniffed ?? extensionMime;
   if (
     sniffed === 'application/zip' &&
-    (extensionMime?.startsWith('application/vnd.openxmlformats-officedocument.') === true ||
-      extensionMime === 'application/vnd.android.package-archive' ||
-      extensionMime === 'application/java-archive' ||
-      extensionMime === 'application/x-xpinstall')
+    extensionMime?.startsWith('application/vnd.openxmlformats-officedocument.') === true
   ) {
     inferred = extensionMime;
   } else if (

@@ -476,13 +476,13 @@ function makeTempDir(): string {
 }
 
 describe('clearChromeSingletonArtifacts', () => {
-  it('removes Singleton* files when present', async () => {
+  it('removes Singleton* files when present', () => {
     const dir = makeTempDir();
     try {
       fs.writeFileSync(path.join(dir, 'SingletonLock'), 'x');
       fs.writeFileSync(path.join(dir, 'SingletonSocket'), 'x');
       fs.writeFileSync(path.join(dir, 'SingletonCookie'), 'x');
-      await clearChromeSingletonArtifacts(dir);
+      clearChromeSingletonArtifacts(dir);
       expect(() => fs.lstatSync(path.join(dir, 'SingletonLock'))).toThrow();
       expect(fs.existsSync(path.join(dir, 'SingletonSocket'))).toBe(false);
       expect(fs.existsSync(path.join(dir, 'SingletonCookie'))).toBe(false);
@@ -491,10 +491,12 @@ describe('clearChromeSingletonArtifacts', () => {
     }
   });
 
-  it('is a no-op when no artifacts exist', async () => {
+  it('is a no-op when no artifacts exist', () => {
     const dir = makeTempDir();
     try {
-      await expect(clearChromeSingletonArtifacts(dir)).resolves.toBeUndefined();
+      expect(() => {
+        clearChromeSingletonArtifacts(dir);
+      }).not.toThrow();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -505,35 +507,35 @@ describe('clearStaleChromeSingletonLocks', () => {
   // Skip on Windows where SingletonLock isn't a symlink
   const itUnix = process.platform === 'win32' ? it.skip : it;
 
-  itUnix('returns false when SingletonLock is absent', async () => {
+  itUnix('returns false when SingletonLock is absent', () => {
     const dir = makeTempDir();
     try {
-      expect(await clearStaleChromeSingletonLocks(dir)).toBe(false);
+      expect(clearStaleChromeSingletonLocks(dir)).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  itUnix('returns false when lock is held by a live process on the same host', async () => {
+  itUnix('returns false when lock is held by a live process on the same host', () => {
     const dir = makeTempDir();
     try {
       const target = `${os.hostname()}-${String(process.pid)}`;
       fs.symlinkSync(target, path.join(dir, 'SingletonLock'));
-      expect(await clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(false);
+      expect(clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(false);
       expect(fs.lstatSync(path.join(dir, 'SingletonLock')).isSymbolicLink()).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  itUnix('clears artifacts when lock pid is dead and warns', async () => {
+  itUnix('clears artifacts when lock pid is dead and warns', () => {
     const dir = makeTempDir();
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const target = `${os.hostname()}-2147483646`;
       fs.symlinkSync(target, path.join(dir, 'SingletonLock'));
       fs.writeFileSync(path.join(dir, 'SingletonSocket'), 'x');
-      expect(await clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(true);
+      expect(clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(true);
       expect(() => fs.lstatSync(path.join(dir, 'SingletonLock'))).toThrow();
       expect(fs.existsSync(path.join(dir, 'SingletonSocket'))).toBe(false);
       expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('process no longer running'));
@@ -543,14 +545,14 @@ describe('clearStaleChromeSingletonLocks', () => {
     }
   });
 
-  itUnix('clears a foreign-host lock (cross-host liveness cannot be verified) and warns', async () => {
+  itUnix('clears a foreign-host lock (cross-host liveness cannot be verified) and warns', () => {
     const dir = makeTempDir();
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const target = `some-other-host-${String(process.pid)}`;
       fs.symlinkSync(target, path.join(dir, 'SingletonLock'));
       fs.writeFileSync(path.join(dir, 'SingletonSocket'), 'x');
-      expect(await clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(true);
+      expect(clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(true);
       expect(() => fs.lstatSync(path.join(dir, 'SingletonLock'))).toThrow();
       expect(fs.existsSync(path.join(dir, 'SingletonSocket'))).toBe(false);
       expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('lock is from another host'));
@@ -560,11 +562,11 @@ describe('clearStaleChromeSingletonLocks', () => {
     }
   });
 
-  itUnix('returns false when lock target has unexpected format', async () => {
+  itUnix('returns false when lock target has unexpected format', () => {
     const dir = makeTempDir();
     try {
       fs.symlinkSync('not-a-valid-target', path.join(dir, 'SingletonLock'));
-      expect(await clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(false);
+      expect(clearStaleChromeSingletonLocks(dir, os.hostname())).toBe(false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

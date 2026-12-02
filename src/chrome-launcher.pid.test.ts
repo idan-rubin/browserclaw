@@ -113,31 +113,26 @@ describe('Chrome singleton PID liveness', () => {
       `State:\tS\nTgid:\t${String(pid)}\nThreads:\t3\n`,
       'State:\tS\nTgid:\t4321\nThreads:\t3\n',
     ],
-  ])(
-    'clears actual same-host %s lock artifacts but preserves a live owner',
-    async (_label, liveStatus, staleStatus) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserclaw-stale-lock-'));
-      const originalRead = fs.readFileSync.bind(fs);
-      let status = liveStatus;
-      vi.spyOn(fs, 'readFileSync').mockImplementation(((file, ...args) =>
-        String(file) === `/proc/${String(pid)}/status`
-          ? status
-          : originalRead(file, ...args)) as typeof fs.readFileSync);
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-      try {
-        fs.symlinkSync(`${os.hostname()}-${String(pid)}`, path.join(dir, 'SingletonLock'));
-        fs.writeFileSync(path.join(dir, 'SingletonSocket'), 'test');
-        expect(await clearStaleChromeSingletonLocks(dir)).toBe(false);
-        expect(fs.lstatSync(path.join(dir, 'SingletonLock')).isSymbolicLink()).toBe(true);
-        status = staleStatus;
-        expect(await clearStaleChromeSingletonLocks(dir)).toBe(true);
-        expect(() => fs.lstatSync(path.join(dir, 'SingletonLock'))).toThrow();
-        expect(fs.existsSync(path.join(dir, 'SingletonSocket'))).toBe(false);
-        expect(kill).toHaveBeenCalledTimes(2);
-        expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    },
-  );
+  ])('clears actual same-host %s lock artifacts but preserves a live owner', (_label, liveStatus, staleStatus) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserclaw-stale-lock-'));
+    const originalRead = fs.readFileSync.bind(fs);
+    let status = liveStatus;
+    vi.spyOn(fs, 'readFileSync').mockImplementation(((file, ...args) =>
+      String(file) === `/proc/${String(pid)}/status` ? status : originalRead(file, ...args)) as typeof fs.readFileSync);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      fs.symlinkSync(`${os.hostname()}-${String(pid)}`, path.join(dir, 'SingletonLock'));
+      fs.writeFileSync(path.join(dir, 'SingletonSocket'), 'test');
+      expect(clearStaleChromeSingletonLocks(dir)).toBe(false);
+      expect(fs.lstatSync(path.join(dir, 'SingletonLock')).isSymbolicLink()).toBe(true);
+      status = staleStatus;
+      expect(clearStaleChromeSingletonLocks(dir)).toBe(true);
+      expect(() => fs.lstatSync(path.join(dir, 'SingletonLock'))).toThrow();
+      expect(fs.existsSync(path.join(dir, 'SingletonSocket'))).toBe(false);
+      expect(kill).toHaveBeenCalledTimes(2);
+      expect(kill.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

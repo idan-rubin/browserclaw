@@ -247,7 +247,7 @@ Pass `isolated: true` (or `isolated: 'some-label'`) to launch in a dedicated per
 - When `isolated` is set, `profileName` and `userDataDir` options are ignored.
 - Any cookies, logins, extensions, or localStorage from prior runs are not available — by design.
 
-For a stable, shared profile across runs (persistent login state, preserved history), omit `isolated` and use `profileName` / `userDataDir` instead. On macOS, Browserclaw uses Chromium’s mock keychain for new profiles and retains the recorded keychain mode when reopening a profile. Browserclaw disables network prediction in its managed profiles. An explicit `userDataDir` retains its existing prediction preference, so Chrome may perform speculative networking outside page-request guards.
+For a stable, shared profile across runs (persistent login state, preserved history), omit `isolated` and use `profileName` / `userDataDir` instead. Browserclaw disables network prediction in its managed profiles. An explicit `userDataDir` retains its existing prediction preference, so Chrome may perform speculative networking outside page-request guards.
 
 #### Stale-lock recovery (persistent profiles)
 
