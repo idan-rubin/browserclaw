@@ -21,6 +21,7 @@ import {
   sendCdpCommand,
   type CdpEndpoint,
 } from './cdp-network.js';
+import { CdpRateLimitError } from './cdp-rate-limit.js';
 import { readProfileJson, writeProfileJson } from './profile-json.js';
 import {
   cdpEndpointAuthority,
@@ -79,21 +80,24 @@ export function processExists(pid: number): boolean {
   return (process.platform !== 'linux' && process.platform !== 'android') || !isExitedLinuxProcess(pid);
 }
 
-export function clearChromeSingletonArtifacts(userDataDir: string): void {
+export async function clearChromeSingletonArtifacts(userDataDir: string): Promise<void> {
   for (const basename of CHROME_SINGLETON_LOCK_PATHS) {
     try {
-      fs.rmSync(path.join(userDataDir, basename), { force: true });
+      await fs.promises.rm(path.join(userDataDir, basename), { force: true });
     } catch {
-      /* best-effort */
+      console.warn('[browserclaw] Could not remove a Chrome singleton artifact.');
     }
   }
 }
 
-export function clearStaleChromeSingletonLocks(userDataDir: string, hostname: string = os.hostname()): boolean {
+export async function clearStaleChromeSingletonLocks(
+  userDataDir: string,
+  hostname: string = os.hostname(),
+): Promise<boolean> {
   const lockPath = path.join(userDataDir, 'SingletonLock');
   let target: string;
   try {
-    target = fs.readlinkSync(lockPath);
+    target = await fs.promises.readlink(lockPath);
   } catch {
     return false;
   }
@@ -108,7 +112,7 @@ export function clearStaleChromeSingletonLocks(userDataDir: string, hostname: st
         ? ' — process no longer running.'
         : ' — lock is from another host; if this profile is live on another machine or container, that session may be disrupted.'),
   );
-  clearChromeSingletonArtifacts(userDataDir);
+  await clearChromeSingletonArtifacts(userDataDir);
   return true;
 }
 
@@ -157,7 +161,7 @@ async function waitForStreamClose(stream: Readable, timeoutMs: number): Promise<
 async function terminateChromeForRetry(proc: ChildProcess, userDataDir: string): Promise<void> {
   if (!(await signalChromeProcess(proc, 'SIGKILL', 5000)))
     throw new Error('Chrome process survived singleton recovery cleanup.');
-  clearStaleChromeSingletonLocks(userDataDir);
+  await clearStaleChromeSingletonLocks(userDataDir);
 }
 
 // ── Process Tree Kill ──
@@ -322,6 +326,15 @@ const CHROMIUM_EXE_NAMES = new Set([
   'opera-gx',
   'yandex-browser',
 ]);
+
+async function canAccess(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function fileExists(filePath: string): boolean {
   try {
@@ -1194,7 +1207,8 @@ async function fetchChromeVersion(
     });
     if (data === null || data === undefined || typeof data !== 'object') return null;
     return data as Record<string, unknown>;
-  } catch {
+  } catch (error) {
+    if (error instanceof CdpRateLimitError) throw error;
     return null;
   }
 }
@@ -1235,6 +1249,20 @@ export async function isChromeReachable(
   authToken?: string,
   ssrfPolicy?: SsrfPolicy,
 ): Promise<boolean> {
+  try {
+    return await checkChromeReachability(cdpUrl, timeoutMs, authToken, ssrfPolicy);
+  } catch (error) {
+    if (error instanceof CdpRateLimitError) return false;
+    throw error;
+  }
+}
+
+export async function checkChromeReachability(
+  cdpUrl: string,
+  timeoutMs = 500,
+  authToken?: string,
+  ssrfPolicy?: SsrfPolicy,
+): Promise<boolean> {
   let endpoint: CdpEndpoint;
   try {
     endpoint = { url: cdpUrl, lookup: (await resolveCdpEndpointPin(cdpUrl, ssrfPolicy))?.lookup };
@@ -1247,10 +1275,20 @@ export async function isChromeReachable(
   if (isDirectCdpWebSocketEndpoint(cdpUrl)) return await canOpenWebSocket(endpoint, timeoutMs, probeHeaders);
   const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
   const discoveryUrl = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
-  const version = await fetchChromeVersionWithCredentialFallback(discoveryUrl, timeoutMs, authToken, cdpControlPolicy);
-  if (version !== null) return true;
-  if (isWebSocketUrl(cdpUrl)) return await canOpenWebSocket(endpoint, timeoutMs, probeHeaders);
-  return false;
+  try {
+    const version = await fetchChromeVersionWithCredentialFallback(
+      discoveryUrl,
+      timeoutMs,
+      authToken,
+      cdpControlPolicy,
+    );
+    if (version !== null) return true;
+  } catch (error) {
+    if (!(error instanceof CdpRateLimitError) || !isWebSocketUrl(cdpUrl)) throw error;
+    if (await canOpenWebSocket(endpoint, timeoutMs, probeHeaders)) return true;
+    throw error;
+  }
+  return isWebSocketUrl(cdpUrl) && (await canOpenWebSocket(endpoint, timeoutMs, probeHeaders));
 }
 
 export async function getChromeWebSocketUrl(
@@ -1259,7 +1297,12 @@ export async function getChromeWebSocketUrl(
   authToken?: string,
   ssrfPolicy?: SsrfPolicy,
 ): Promise<string | null> {
-  return (await getChromeWebSocketEndpoint(cdpUrl, timeoutMs, authToken, ssrfPolicy))?.url ?? null;
+  try {
+    return (await getChromeWebSocketEndpoint(cdpUrl, timeoutMs, authToken, ssrfPolicy))?.url ?? null;
+  } catch (error) {
+    if (error instanceof CdpRateLimitError) return null;
+    throw error;
+  }
 }
 
 /** @internal The lookup must travel with discovery through the final socket dial. */
@@ -1291,7 +1334,10 @@ export async function getChromeWebSocketEndpoint(
       () => {
         discovery.discoveryRedirected = true;
       },
-    );
+    ).catch((error: unknown) => {
+      if (error instanceof CdpRateLimitError && isWebSocketUrl(cdpUrl)) return null;
+      throw error;
+    });
     const rawWsUrl = version?.webSocketDebuggerUrl;
     const wsUrl = typeof rawWsUrl === 'string' ? rawWsUrl.trim() : '';
     if (wsUrl === '') {
@@ -1496,15 +1542,13 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
   const isolatedResolved = isolated === undefined || isolated === false ? null : resolveIsolatedProfile(isolated);
   const profileName = isolatedResolved?.profileName ?? opts.profileName ?? DEFAULT_PROFILE_NAME;
   const userDataDir = isolatedResolved?.userDataDir ?? opts.userDataDir ?? resolveUserDataDir(profileName);
-  fs.mkdirSync(userDataDir, { recursive: true });
+  await fs.promises.mkdir(userDataDir, { recursive: true });
 
   const localStatePath = path.join(userDataDir, 'Local State');
   const preferencesPath = path.join(userDataDir, 'Default', 'Preferences');
-  const profileIsNew = !fileExists(localStatePath);
-  const needsBootstrap = opts.headless !== true && (profileIsNew || !fileExists(preferencesPath));
-  const useMockKeychain =
-    process.platform === 'darwin' &&
-    (usesBrowserclawMockKeychain(userDataDir) || (profileIsNew && opts.headless === true));
+  const profileIsNew = !(await canAccess(localStatePath));
+  const needsBootstrap = opts.headless !== true && (profileIsNew || !(await canAccess(preferencesPath)));
+  const useMockKeychain = process.platform === 'darwin' && (profileIsNew || usesBrowserclawMockKeychain(userDataDir));
 
   const spawnChrome = async (spawnOpts?: { detached?: boolean }, runOpts?: { forceHeadless?: boolean }) => {
     const args = buildChromeLaunchArgs({
@@ -1541,7 +1585,7 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
     const bootstrap = await spawnChrome(useDetached ? { detached: true } : undefined, { forceHeadless: true });
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
-      if (fileExists(localStatePath) && fileExists(preferencesPath)) break;
+      if ((await canAccess(localStatePath)) && (await canAccess(preferencesPath))) break;
       await new Promise((r) => setTimeout(r, 100));
     }
     if (
@@ -1616,7 +1660,7 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
       if (
         allowSingletonRecovery &&
         stderrDiagnostics.hasSingletonConflict() &&
-        clearStaleChromeSingletonLocks(userDataDir)
+        (await clearStaleChromeSingletonLocks(userDataDir))
       ) {
         proc.stderr.off('data', onStderr);
         await terminateChromeForRetry(proc, userDataDir);

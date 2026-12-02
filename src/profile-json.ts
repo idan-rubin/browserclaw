@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { hasWindowsPathAlias, pathForWindowsFilesystem } from './file-safety.js';
+import { reopenDrvfsProfile, retainDrvfsProfileParent, type DrvfsProfileParent } from './profile-drvfs.js';
 
 function identityChanged(): Error {
   return new Error('Chrome profile JSON staging identity changed');
@@ -117,6 +118,9 @@ function trySyncDirectory(directory: string): void {
 
 /** Atomically replace a profile document without exposing partially written JSON. */
 export function writeProfileJson(pathname: string, data: Record<string, unknown>): void {
+  const closeRetained = (retained: number | undefined): void => {
+    if (retained !== undefined) fs.closeSync(retained);
+  };
   const filePath = admitProfilePath(pathname);
   const payload = `${JSON.stringify(data, null, 2)}\n`;
   const directory = path.dirname(filePath);
@@ -132,7 +136,10 @@ export function writeProfileJson(pathname: string, data: Record<string, unknown>
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
-  const fd = fs.openSync(stagingPath, 'wx', 0o600);
+  let fd: number | undefined = fs.openSync(stagingPath, 'wx', 0o600);
+  let parent: DrvfsProfileParent | undefined;
+  let renamed = false;
+  let recovered = false;
   let identity: fs.BigIntStats | undefined;
   const ownsPath = (candidate: string): boolean => {
     if (!identity) return false;
@@ -144,26 +151,49 @@ export function writeProfileJson(pathname: string, data: Record<string, unknown>
     }
   };
   const assertOwned = (candidate: string): void => {
-    const opened = inspectIdentity(() => assertRegularFile(fs.fstatSync(fd, { bigint: true })), identity);
+    const retained = fd;
+    if (retained === undefined) throw identityChanged();
+    const opened = inspectIdentity(() => assertRegularFile(fs.fstatSync(retained, { bigint: true })), identity);
     if (opened.nlink > 1n) throw identityChanged();
     if (!ownsPath(candidate)) throw new Error('Chrome profile JSON staging identity changed');
   };
   try {
-    identity = inspectIdentity(() => fs.fstatSync(fd, { bigint: true }));
+    const stagingFd = fd;
+    identity = inspectIdentity(() => fs.fstatSync(stagingFd, { bigint: true }));
     fs.writeFileSync(fd, payload);
     fs.fchmodSync(fd, 0o600);
     fs.fsyncSync(fd);
     assertOwned(stagingPath);
     // A failed atomic replacement must leave the old profile document intact.
+    parent = retainDrvfsProfileParent(directory);
+    const expected = parent === undefined ? undefined : fs.fstatSync(fd, { bigint: true });
     fs.renameSync(stagingPath, filePath);
+    renamed = true;
+    if (parent !== undefined && expected) {
+      try {
+        fs.lstatSync(filePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        parent.assertCurrent();
+        fd = undefined;
+        fs.closeSync(stagingFd);
+        fd = reopenDrvfsProfile(parent, filePath, expected, Buffer.from(payload));
+        recovered = true;
+      }
+    }
     assertOwned(filePath);
     trySyncDirectory(directory);
     assertOwned(filePath);
+    if (recovered) parent?.assertCurrent();
   } finally {
     try {
-      if (ownsPath(stagingPath)) fs.unlinkSync(stagingPath);
+      if (!renamed && ownsPath(stagingPath)) fs.unlinkSync(stagingPath);
     } finally {
-      fs.closeSync(fd);
+      try {
+        closeRetained(fd);
+      } finally {
+        if (parent !== undefined) fs.closeSync(parent.fd);
+      }
     }
   }
 }

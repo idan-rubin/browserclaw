@@ -3,6 +3,7 @@ import https from 'node:https';
 
 import WebSocket, { type RawData } from 'ws';
 
+import { CdpRateLimitError } from './cdp-rate-limit.js';
 import {
   cdpEndpointAuthority,
   getHeadersWithAuth,
@@ -143,7 +144,11 @@ export async function fetchCdpJson(url: string, opts: CdpRequestOptions): Promis
             }
             if (status < 200 || status >= 300) {
               response.destroy();
-              reject(new Error(`CDP HTTP ${String(status)}`));
+              reject(
+                status === 429
+                  ? new CdpRateLimitError(parsed.hostname, response.headers['retry-after'])
+                  : new Error(`CDP HTTP ${String(status)}`),
+              );
               return;
             }
             const chunks: Buffer[] = [];

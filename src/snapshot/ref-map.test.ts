@@ -160,6 +160,24 @@ describe('buildRoleSnapshotFromAriaSnapshot', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('buildRoleSnapshotFromAiSnapshot', () => {
+  it.each([{}, { interactive: true }, { compact: true }])(
+    'counts semantic depth through generic wrappers %o',
+    (options) => {
+      const source = [
+        '- generic:',
+        '  - generic:',
+        '    - button "Save" [ref=e1]',
+        '    - generic "Named":',
+        '      - button "Nested" [ref=e2]',
+        '- button "Cancel" [ref=e3]',
+      ].join('\n');
+      const { snapshot, refs } = buildRoleSnapshotFromAiSnapshot(source, { ...options, maxDepth: 0 });
+      expect(Object.keys(refs)).toEqual(['e1', 'e3']);
+      expect(snapshot).toContain('button "Save"');
+      expect(snapshot).not.toContain('Nested');
+    },
+  );
+
   describe('values under props (regression: placeholder hid typed text in interactive mode)', () => {
     it('keeps the value Playwright moved under a placeholder prop', () => {
       const source = [

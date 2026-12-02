@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "browserclaw",
-  "version": "0.21.4",
+  "version": "0.21.5",
   "description": "Drive a Chromium browser from Node.js with snapshot refs: the browserclaw skill for coding agents",
   "author": {
     "name": "Idan Rubin"

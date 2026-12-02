@@ -102,7 +102,7 @@ it('installs HTTP credentials for the selected web origin and accepts an explici
 
 it('shows only the CDP origin when an endpoint is unreachable', async () => {
   const chrome = await import('./chrome-launcher.js');
-  const probe = vi.spyOn(chrome, 'isChromeReachable').mockResolvedValue(false);
+  const probe = vi.spyOn(chrome, 'checkChromeReachability').mockResolvedValue(false);
   try {
     await expect(
       BrowserClaw.connect('https://test:fixture@cdp.example.test/provider-key?q=fixture#fragment'),

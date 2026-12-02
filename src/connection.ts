@@ -6,6 +6,7 @@ import type { Browser, Page, Frame, CDPSession } from 'playwright-core';
 import { raceWithAbort } from './abort.js';
 import { cdpNetworkLogs } from './cdp-network-log.js';
 import { closeCdpSocket, fetchCdpJson, openPinnedCdpSocket, sendCdpCommand, type CdpEndpoint } from './cdp-network.js';
+import { CdpRateLimitError } from './cdp-rate-limit.js';
 import { newPageCdpSession } from './cdp-session.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
 import {
@@ -910,7 +911,7 @@ export async function connectBrowser(
         try {
           discovered = await getChromeWebSocketEndpoint(normalized, timeout, dialToken, effectivePolicy);
         } catch (discoveryErr) {
-          if (isPolicyError(discoveryErr)) throw discoveryErr;
+          if (isPolicyError(discoveryErr) || discoveryErr instanceof CdpRateLimitError) throw discoveryErr;
           discovered = null;
         }
         if (discovered === null && !isWebSocketUrl(normalized)) {
@@ -982,7 +983,7 @@ export async function connectBrowser(
         }
         return connected;
       } catch (err) {
-        if (isPolicyError(err)) throw err;
+        if (isPolicyError(err) || err instanceof CdpRateLimitError) throw err;
         lastErr = err;
         if (isCancelled() || err instanceof UnresponsiveCdpTargetError) break;
         const message = (err instanceof Error ? err.message : String(err)).toLowerCase();

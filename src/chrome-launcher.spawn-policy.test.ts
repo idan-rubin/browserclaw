@@ -40,7 +40,9 @@ describe('Chrome spawn policy', () => {
     { localState: true, preferences: false, marker: false, headless: true, mock: false },
     { localState: true, preferences: true, marker: false, headless: true, mock: false },
     { localState: true, preferences: false, marker: true, headless: true, mock: true },
-    { localState: false, preferences: false, marker: false, headless: false, mock: false },
+    { localState: false, preferences: false, marker: false, headless: false, mock: true },
+    { localState: true, preferences: true, marker: false, headless: false, mock: false },
+    { localState: true, preferences: true, marker: true, headless: false, mock: true },
   ])('preserves keychain mode for $localState/$preferences/$marker/$headless', async (testCase) => {
     if (testCase.localState)
       fs.writeFileSync(

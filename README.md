@@ -247,7 +247,7 @@ Pass `isolated: true` (or `isolated: 'some-label'`) to launch in a dedicated per
 - When `isolated` is set, `profileName` and `userDataDir` options are ignored.
 - Any cookies, logins, extensions, or localStorage from prior runs are not available — by design.
 
-For a stable, shared profile across runs (persistent login state, preserved history), omit `isolated` and use `profileName` / `userDataDir` instead. Browserclaw disables network prediction in its managed profiles. An explicit `userDataDir` retains its existing prediction preference, so Chrome may perform speculative networking outside page-request guards.
+For a stable, shared profile across runs (persistent login state, preserved history), omit `isolated` and use `profileName` / `userDataDir` instead. On macOS, Browserclaw uses Chromium’s mock keychain for new profiles and retains the recorded keychain mode when reopening a profile. Browserclaw disables network prediction in its managed profiles. An explicit `userDataDir` retains its existing prediction preference, so Chrome may perform speculative networking outside page-request guards.
 
 #### Stale-lock recovery (persistent profiles)
 
@@ -405,7 +405,7 @@ const { snapshot, refs, stats, untrusted } = await page.snapshot();
 const result = await page.snapshot({
   interactive: true, // Only interactive elements (buttons, links, inputs, and clickable elements with a pointer cursor)
   compact: true, // Remove structural containers without refs
-  maxDepth: 6, // Limit tree depth
+  maxDepth: 6, // Unnamed generic wrappers do not count toward this depth
   maxChars: 80000, // Truncate if snapshot exceeds this size
   mode: 'aria', // 'aria' (default) or 'role'
   waitForHydration: 5000, // retry until refs appear (or ms budget); throws SnapshotHydrationError if empty

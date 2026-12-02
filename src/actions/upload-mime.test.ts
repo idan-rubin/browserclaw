@@ -18,6 +18,9 @@ describe('bounded upload MIME inference', () => {
     expect(await detectUploadMime(Buffer.from('zip'), 'document.docx')).toBe(
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     );
+    expect(await detectUploadMime(Buffer.from('zip'), 'mobile.apk')).toBe('application/vnd.android.package-archive');
+    expect(await detectUploadMime(Buffer.from('zip'), 'library.jar')).toBe('application/java-archive');
+    expect(await detectUploadMime(Buffer.from('zip'), 'extension.xpi')).toBe('application/x-xpinstall');
     expect(await detectUploadMime(Buffer.from('zip'), 'image.png')).toBe('application/zip');
   });
 

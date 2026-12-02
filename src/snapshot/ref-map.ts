@@ -323,10 +323,21 @@ export function buildRoleSnapshotFromAiSnapshot(
   const lines = aiSnapshot.split('\n');
   const refs: RoleRefs = {};
 
-  if (options.interactive === true) {
-    const out: string[] = [];
-    for (const [index, line] of lines.entries()) {
-      const parsed = matchInteractiveSnapshotLine(line, options);
+  const out: string[] = [];
+  const ancestors: { indent: number; childDepth: number }[] = [];
+  for (const [index, line] of lines.entries()) {
+    const parsed = parseSnapshotLine(line);
+    if (options.maxDepth !== undefined) {
+      const indent = getIndentLevel(line);
+      while (ancestors.length > 0 && ancestors[ancestors.length - 1].indent >= indent) ancestors.pop();
+      const depth = ancestors.at(-1)?.childDepth ?? 0;
+      if (parsed) {
+        const wrapper = parsed.role === 'generic' && parsed.name === undefined;
+        ancestors.push({ indent, childDepth: depth + (wrapper ? 0 : 1) });
+      }
+      if (depth > options.maxDepth) continue;
+    }
+    if (options.interactive === true) {
       if (!parsed) continue;
       const { prefix, roleRaw, role, name, suffix } = parsed;
       const ref = parseAiSnapshotRef(parsed.ref);
@@ -343,15 +354,8 @@ export function buildRoleSnapshotFromAiSnapshot(
       if (ref !== null) refs[ref] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...state };
       enhanced += suffix;
       out.push(withNestedText(enhanced, lines, index));
+      continue;
     }
-    return { snapshot: out.join('\n') || '(no interactive elements)', refs };
-  }
-
-  const out: string[] = [];
-  for (const line of lines) {
-    const depth = getIndentLevel(line);
-    if (options.maxDepth !== undefined && depth > options.maxDepth) continue;
-    const parsed = parseSnapshotLine(line);
     if (!parsed) {
       out.push(line);
       continue;
@@ -370,6 +374,7 @@ export function buildRoleSnapshotFromAiSnapshot(
       refs[ref] = { role, ...(name !== undefined && name !== '' ? { name } : {}), ...parseStateFromSuffix(suffix) };
     out.push(line);
   }
+  if (options.interactive === true) return { snapshot: out.join('\n') || '(no interactive elements)', refs };
   const tree = out.join('\n') || '(empty)';
   return { snapshot: options.compact === true ? compactTree(tree) : tree, refs };
 }
