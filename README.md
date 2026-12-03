@@ -548,7 +548,7 @@ await page.highlight('e1'); // Playwright built-in highlight
 
 #### File Upload
 
-Stage files in the directory `ensureUploadStagingDirectory()` returns, and call it right before each staging write: it rechecks that the private per-user staging root is still yours and recreates it if a temp cleaner removed it. Starting in 0.21.3, BrowserClaw uses a private per-user staging root on Unix. If your integration hard-coded the old `/tmp/browserclaw/uploads` path, switch to `ensureUploadStagingDirectory()` and restage files from their original sources.
+Call `ensureUploadStagingDirectory()` right before each staging write and copy the file into the directory it returns. On Unix, the helper rechecks ownership of the private per-user staging root and recreates it if a temp cleaner removed it. On Windows, it creates the uploads directory if needed and relies on the configured temp directory's permissions. If your integration hard-coded the Unix staging path used before 0.21.3 (`/tmp/browserclaw/uploads`), switch to the helper and restage files from their original sources.
 
 ```typescript
 import { ensureUploadStagingDirectory } from 'browserclaw';

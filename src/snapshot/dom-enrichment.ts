@@ -123,7 +123,8 @@ const PRINTABLE_ROLE = /^[\w -]+$/;
 
 /** The role Playwright's aria snapshot gives the element, so a scan result can be paired with its aria line. */
 export function enrichmentRole(el: DomEnrichedElement): string {
-  if (el.explicitRole !== null && PRINTABLE_ROLE.test(el.explicitRole)) return el.explicitRole;
+  const explicitRole = el.explicitRole?.trim();
+  if (explicitRole !== undefined && PRINTABLE_ROLE.test(explicitRole)) return explicitRole;
 
   switch (el.tagName) {
     case 'a':

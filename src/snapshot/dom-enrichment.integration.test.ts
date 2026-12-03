@@ -384,6 +384,14 @@ d('enrichSnapshotFromDom (integration)', () => {
     }
   });
 
+  it('lists a switch with a whitespace-padded role under a single ref', async () => {
+    await page.setContent('<button id="toggle" role=" switch\t" aria-checked="false">Power</button>');
+    mocks.page.mockResolvedValue(page);
+    const { refs, snapshot } = await new CrawlPage('test', 'target').snapshot();
+    expect(Object.values(refs)).toEqual([{ role: 'switch', name: 'Power' }]);
+    expect(snapshot).toMatch(/- switch "Power" \[ref=e\d+\] \[id="toggle"\]/);
+  });
+
   it('keeps a candidate whose box matches a line of another role', async () => {
     await page.setContent('<a href="#x" id="wrap" style="display:inline-block"><button id="inner">Go</button></a>');
     mocks.page.mockResolvedValue(page);

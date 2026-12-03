@@ -447,7 +447,7 @@ describe('enrichmentRole', () => {
   });
 
   it('keeps a role attribute that cannot forge snapshot structure as written', () => {
-    for (const explicitRole of ['menuitem tab', 'switch checkbox', 'doc-noteref', 'Button', ' button']) {
+    for (const explicitRole of ['menuitem tab', 'switch checkbox', 'doc-noteref', 'Button']) {
       expect(enrichmentRole(element({ tagName: 'a', explicitRole }))).toBe(explicitRole);
     }
   });
