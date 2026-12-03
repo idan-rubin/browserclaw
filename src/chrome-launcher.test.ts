@@ -4,7 +4,7 @@ import type * as Net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import * as cdpNetwork from './cdp-network.js';
 
@@ -386,11 +386,21 @@ describe('normalizeCdpHttpBaseForJsonEndpoints', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('resolveIsolatedProfile', () => {
-  const isolatedRoot = path.join(os.tmpdir(), 'browserclaw', 'isolated');
+  const prefix = 'browserclaw-isolated-';
+  const created: string[] = [];
+  const resolveTracked = (value: boolean | string) => {
+    const resolved = resolveIsolatedProfile(value);
+    created.push(resolved.userDataDir);
+    return resolved;
+  };
+
+  afterEach(() => {
+    for (const dir of created.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
 
   it('produces a unique directory for isolated: true across calls', () => {
-    const a = resolveIsolatedProfile(true);
-    const b = resolveIsolatedProfile(true);
+    const a = resolveTracked(true);
+    const b = resolveTracked(true);
     expect(a.userDataDir).not.toBe(b.userDataDir);
     expect(a.profileName).not.toBe(b.profileName);
   });
@@ -398,39 +408,46 @@ describe('resolveIsolatedProfile', () => {
   it('produces a unique directory when the same string label is reused', () => {
     // Guards the concurrent-launch case: two runs with isolated: "myname"
     // must not end up on the same user-data-dir (Chrome SingletonLock).
-    const a = resolveIsolatedProfile('myname');
-    const b = resolveIsolatedProfile('myname');
+    const a = resolveTracked('myname');
+    const b = resolveTracked('myname');
     expect(a.userDataDir).not.toBe(b.userDataDir);
     expect(a.profileName).not.toBe(b.profileName);
   });
 
   it('prefixes the directory with the sanitized label for easy identification', () => {
-    const { userDataDir } = resolveIsolatedProfile('my/weird name!');
+    const { userDataDir } = resolveTracked('my/weird name!');
     const namePart = path.basename(userDataDir);
-    expect(namePart.startsWith('my_weird_name_-')).toBe(true);
-    expect(path.dirname(userDataDir)).toBe(isolatedRoot);
+    expect(namePart.startsWith(`${prefix}my_weird_name_-`)).toBe(true);
+    expect(path.dirname(userDataDir)).toBe(os.tmpdir());
   });
 
   it('falls back to "run" label when no string is provided', () => {
-    const { userDataDir, profileName } = resolveIsolatedProfile(true);
+    const { userDataDir, profileName } = resolveTracked(true);
     const namePart = path.basename(userDataDir);
-    expect(namePart.startsWith('run-')).toBe(true);
+    expect(namePart.startsWith(`${prefix}run-`)).toBe(true);
     expect(profileName.startsWith('browserclaw-run-')).toBe(true);
   });
 
   it('treats empty / whitespace strings as an unlabelled run', () => {
-    const { userDataDir } = resolveIsolatedProfile('   ');
-    expect(path.basename(userDataDir).startsWith('run-')).toBe(true);
+    const { userDataDir } = resolveTracked('   ');
+    expect(path.basename(userDataDir).startsWith(`${prefix}run-`)).toBe(true);
   });
 
-  it('places isolated profiles under $TMPDIR/browserclaw/isolated/', () => {
-    const { userDataDir } = resolveIsolatedProfile(true);
-    expect(userDataDir.startsWith(isolatedRoot + path.sep)).toBe(true);
+  it('creates each profile directly in $TMPDIR, never below a shared fixed-name directory', () => {
+    const { userDataDir } = resolveTracked(true);
+    expect(path.dirname(userDataDir)).toBe(os.tmpdir());
+    expect(fs.lstatSync(userDataDir).isDirectory()).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('creates the profile directory owner-only and owned by this user', () => {
+    const stat = fs.lstatSync(resolveTracked(true).userDataDir);
+    expect(stat.mode & 0o777).toBe(0o700);
+    expect(stat.uid).toBe(process.geteuid?.());
   });
 
   it('caps the label portion at 32 chars before appending the suffix', () => {
-    const { userDataDir } = resolveIsolatedProfile('a'.repeat(100));
-    const namePart = path.basename(userDataDir);
+    const { userDataDir } = resolveTracked('a'.repeat(100));
+    const namePart = path.basename(userDataDir).slice(prefix.length);
     const label = namePart.split('-')[0];
     expect(label.length).toBe(32);
   });

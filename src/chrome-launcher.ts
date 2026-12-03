@@ -682,8 +682,14 @@ function findChromeWindows(): ChromeExecutable | null {
 
 // ── Windows Default Browser Detection ──
 
+function windowsRegExecutable(): string {
+  const systemRoot = nonEmptyEnvironmentValue('SystemRoot');
+  const root = systemRoot !== undefined && path.win32.isAbsolute(systemRoot) ? systemRoot : 'C:\\Windows';
+  return path.win32.join(root, 'System32', 'reg.exe');
+}
+
 function readWindowsProgId(): string | null {
-  const output = execText('reg', [
+  const output = execText(windowsRegExecutable(), [
     'query',
     'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice',
     '/v',
@@ -695,7 +701,7 @@ function readWindowsProgId(): string | null {
 }
 
 function readWindowsCommandForProgId(progId: string): string | null {
-  const output = execText('reg', [
+  const output = execText(windowsRegExecutable(), [
     'query',
     progId === 'http' ? 'HKCR\\http\\shell\\open\\command' : `HKCR\\${progId}\\shell\\open\\command`,
     '/ve',
@@ -965,10 +971,12 @@ function resolveUserDataDir(profileName: string): string {
 }
 
 /**
- * Build a per-run isolated profile name + user-data directory. Isolated
- * profiles live under `isolated/<label>-<suffix>` so they are easy to
- * identify and clean up, and never collide with each other or with the
- * shared default profile.
+ * Create a per-run isolated profile name + user-data directory. Isolated
+ * profiles are owner-only `mkdtemp` directories named
+ * `browserclaw-isolated-<label>-<suffix>-*` directly in the temp directory
+ * so they are easy to identify and clean up, never collide with each other
+ * or with the shared default profile, and never sit below a fixed-name
+ * directory that another local user could create first.
  *
  * A run-scoped random suffix is always appended — even when the caller
  * passes a label string — so that concurrent launches cannot share the
@@ -987,8 +995,7 @@ export function resolveIsolatedProfile(value: boolean | string): { profileName: 
   const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const namePart = `${label}-${suffix}`;
   const profileName = `browserclaw-${namePart}`;
-  const root = os.tmpdir();
-  const userDataDir = path.join(root, 'browserclaw', 'isolated', namePart);
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `browserclaw-isolated-${namePart}-`));
   return { profileName, userDataDir };
 }
 

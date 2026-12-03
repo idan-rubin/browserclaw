@@ -119,9 +119,11 @@ export interface EnrichedLine {
 
 // ── Role mapping ──
 
+const PRINTABLE_ROLE = /^[\w -]+$/;
+
 /** The role Playwright's aria snapshot gives the element, so a scan result can be paired with its aria line. */
 export function enrichmentRole(el: DomEnrichedElement): string {
-  if (el.explicitRole !== null && el.explicitRole !== '') return el.explicitRole;
+  if (el.explicitRole !== null && PRINTABLE_ROLE.test(el.explicitRole)) return el.explicitRole;
 
   switch (el.tagName) {
     case 'a':
@@ -142,7 +144,7 @@ export function enrichmentRole(el: DomEnrichedElement): string {
       return 'textbox';
     }
     default:
-      return el.tagName;
+      return PRINTABLE_ROLE.test(el.tagName) ? el.tagName : 'generic';
   }
 }
 

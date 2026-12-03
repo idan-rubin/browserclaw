@@ -8,6 +8,7 @@ import { newPageCdpSession } from '../cdp-session.js';
 import { assertBrowserNavigationAllowed, type BrowserNavigationPolicyOptions } from '../security.js';
 
 export const NAVIGATION_AUTHORITY_TIMEOUT_MS = 20_000;
+export const MAX_CHECKED_ORIGINS = 256;
 const RESPONSIVE_PROBE_MS = 500;
 const RECOVERY_COMMAND_MS = 1000;
 
@@ -264,7 +265,13 @@ function createStandingNavigationPolicy() {
         // A policy that took over while the check ran decides this document, whichever way the old one answered.
         if (checkedUnder !== policyKey) continue;
         if (refusal === undefined) {
-          if (origin !== undefined) checkedOrigins.add(origin);
+          if (origin !== undefined) {
+            checkedOrigins.add(origin);
+            if (checkedOrigins.size > MAX_CHECKED_ORIGINS) {
+              const oldest = checkedOrigins.values().next();
+              if (oldest.done !== true) checkedOrigins.delete(oldest.value);
+            }
+          }
           return undefined;
         }
         if (request.report) request.report(refusal.error);

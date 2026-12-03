@@ -280,7 +280,7 @@ const items = await page.evaluate(`
 
 ### Upload a file
 
-Stage local files inside `DEFAULT_UPLOAD_DIR` from `browserclaw` before uploading; other paths are rejected. Use `page.uploadFile(inputRef, [stagedPath])` for an input, or `page.upload(triggerRef, [stagedPath])` when clicking a button opens a file chooser. For a remote browser, pass `{ browserFilesystemLocal: false }` to send the staged bytes (under 50 MiB total).
+Stage local files in the directory that `ensureUploadStagingDirectory()` from `browserclaw` returns, calling it right before each copy; other paths are rejected. Use `page.uploadFile(inputRef, [stagedPath])` for an input, or `page.upload(triggerRef, [stagedPath])` when clicking a button opens a file chooser. For a remote browser, pass `{ browserFilesystemLocal: false }` to send the staged bytes (under 50 MiB total).
 
 ## Launch options
 

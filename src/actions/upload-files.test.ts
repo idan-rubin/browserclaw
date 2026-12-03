@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import { mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DEFAULT_UPLOAD_DIR } from '../security.js';
 
@@ -80,5 +82,45 @@ describe('upload file resolution', () => {
     await expect(result).rejects.toThrow('cancel acquisition');
     rejectWork(new Error('late acquisition failure'));
     await Promise.resolve();
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('upload staging directory', () => {
+  let parent: string;
+  beforeEach(() => {
+    parent = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'bc-upload-staging-')));
+    vi.stubEnv('TMPDIR', parent);
+    vi.resetModules();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    fs.rmSync(parent, { recursive: true, force: true });
+  });
+
+  const loadAfterTempCleanup = async () => {
+    const { DEFAULT_BROWSER_TMP_DIR: root, DEFAULT_UPLOAD_DIR: uploads } = await import('../security.js');
+    const { ensureUploadStagingDirectory } = await import('./upload-files.js');
+    expect(dirname(root)).toBe(parent);
+    fs.rmSync(root, { recursive: true });
+    return { root, uploads, ensureUploadStagingDirectory };
+  };
+
+  it('recreates a removed staging root as private before callers stage into it', async () => {
+    const { root, uploads, ensureUploadStagingDirectory } = await loadAfterTempCleanup();
+    expect(ensureUploadStagingDirectory()).toBe(uploads);
+    expect(fs.statSync(root).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(uploads).isDirectory()).toBe(true);
+  });
+
+  it('refuses a shared staging root recreated after cleanup', async () => {
+    const { root, uploads, ensureUploadStagingDirectory } = await loadAfterTempCleanup();
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.chmodSync(root, 0o777);
+    const openFile = vi.spyOn(fs, 'openSync').mockImplementation(() => {
+      throw new Error('unexpected file open');
+    });
+    expect(() => ensureUploadStagingDirectory()).toThrow('no longer safe');
+    expect(openFile).not.toHaveBeenCalled();
   });
 });

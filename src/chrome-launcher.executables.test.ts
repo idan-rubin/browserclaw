@@ -311,6 +311,21 @@ describe('Windows discovery and Opera handoff launchers', () => {
     vi.mocked(os.homedir).mockReturnValue('C:\\Users\\test');
   });
 
+  it.each([
+    ['D:\\Win', 'D:\\Win\\System32\\reg.exe'],
+    ['', 'C:\\Windows\\System32\\reg.exe'],
+    ['Windows', 'C:\\Windows\\System32\\reg.exe'],
+  ])('runs reg.exe by absolute path, never by bare name, when SystemRoot is %j', (systemRoot, expected) => {
+    vi.stubEnv('SystemRoot', systemRoot);
+    const commands: string[] = [];
+    execMock.mockImplementation((command: string) => {
+      commands.push(command);
+      throw new Error('not installed');
+    });
+    expect(resolveBrowserExecutable()).toBeNull();
+    expect(commands).toEqual([expected, expected]);
+  });
+
   it('falls back to the HTTP command when the ProgId command is empty', () => {
     const browser = 'C:\\Browser\\chrome.exe';
     files.add(browser);
