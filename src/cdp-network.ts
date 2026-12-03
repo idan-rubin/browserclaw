@@ -210,6 +210,7 @@ export async function openPinnedCdpSocket(
     if (remaining <= 0) throw new Error('CDP WebSocket handshake timed out');
     const parsed = parseCdpUrl(current);
     if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') throw new Error('CDP socket requires WS(S)');
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const result = await new Promise<WebSocket | { location: string }>((resolve, reject) => {
       const socket = new WebSocket(stripUrlCredentials(current), {
         headers,
@@ -227,6 +228,10 @@ export async function openPinnedCdpSocket(
               }
             : false,
       });
+      timer = setTimeout(() => {
+        reject(new Error('CDP WebSocket handshake timed out'));
+        socket.terminate();
+      }, remaining);
       socket.on('error', reject);
       socket.once('open', () => {
         resolve(socket);
@@ -243,6 +248,8 @@ export async function openPinnedCdpSocket(
         response.destroy();
         socket.terminate();
       });
+    }).finally(() => {
+      clearTimeout(timer);
     });
     if (result instanceof WebSocket) return result;
     opts.onRedirect?.();

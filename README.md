@@ -240,10 +240,10 @@ if (challenge?.kind === 'cloudflare-js') {
 
 #### Isolated profiles (per-run, per-process)
 
-Pass `isolated: true` (or `isolated: 'some-label'`) to launch in a dedicated per-run profile under `$TMPDIR/browserclaw/isolated/`:
+Pass `isolated: true` (or `isolated: 'some-label'`) to launch in a dedicated per-run profile, an owner-only `$TMPDIR/browserclaw-isolated-<label>-*` directory:
 
 - A run-scoped random suffix is **always** appended — including when you pass a label string. Two concurrent launches with the same label (`isolated: 'my-run'`) each get a unique directory and never collide on Chrome's SingletonLock. The label is for identification only; it does not produce a stable profile across runs.
-- `stop()` removes the isolated user-data directory on exit (best-effort; silent on failure). If the process crashes before `stop()`, leftover directories remain under `$TMPDIR/browserclaw/isolated/` and can be deleted safely when no Chrome process is using them.
+- `stop()` removes the isolated user-data directory on exit (best-effort; silent on failure). If the process crashes before `stop()`, leftover `$TMPDIR/browserclaw-isolated-*` directories remain and can be deleted safely when no Chrome process is using them.
 - When `isolated` is set, `profileName` and `userDataDir` options are ignored.
 - Any cookies, logins, extensions, or localStorage from prior runs are not available — by design.
 
@@ -548,16 +548,15 @@ await page.highlight('e1'); // Playwright built-in highlight
 
 #### File Upload
 
-Stage files under the exported `DEFAULT_UPLOAD_DIR` before uploading. Starting in 0.21.3, BrowserClaw uses a private per-user staging root on Unix. If your integration hard-coded the old `/tmp/browserclaw/uploads` path, switch to the exported path and restage files from their original sources.
+Call `ensureUploadStagingDirectory()` right before each staging write and copy the file into the directory it returns. On Unix, the helper rechecks ownership of the private per-user staging root and recreates it if a temp cleaner removed it. On Windows, it creates the uploads directory if needed and relies on the configured temp directory's permissions. If your integration hard-coded the Unix staging path used before 0.21.3 (`/tmp/browserclaw/uploads`), switch to the helper and restage files from their original sources.
 
 ```typescript
-import { DEFAULT_UPLOAD_DIR } from 'browserclaw';
-import { copyFile, mkdir } from 'node:fs/promises';
+import { ensureUploadStagingDirectory } from 'browserclaw';
+import { copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 // Stage the file inside the sandboxed uploads directory
-await mkdir(DEFAULT_UPLOAD_DIR, { recursive: true });
-const staged = join(DEFAULT_UPLOAD_DIR, 'file.pdf');
+const staged = join(ensureUploadStagingDirectory(), 'file.pdf');
 await copyFile('/path/to/file.pdf', staged);
 
 // Direct: set files on an <input type="file">

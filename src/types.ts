@@ -135,8 +135,8 @@ export interface LaunchOptions {
    *
    * A run-scoped random suffix is always appended to guarantee that two
    * concurrent launches never share a user-data directory. Passing a string
-   * acts as a label prefix for easier identification in
-   * `$TMPDIR/browserclaw/isolated/` — it does NOT make the profile stable
+   * acts as a label for easier identification in
+   * `$TMPDIR/browserclaw-isolated-<label>-*` — it does NOT make the profile stable
    * across runs. `profileName` and `userDataDir` are ignored when this is
    * set.
    *

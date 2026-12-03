@@ -82,3 +82,24 @@ describe('coordinate click cancellation', () => {
     expect(mocks.click).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('coordinate click count ceiling', () => {
+  const options = { cdpUrl: 'local', targetId: 'tab', x: 10, y: 20, ssrfPolicy: {} };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.page.mockResolvedValue({ url: () => 'about:blank', mouse: { click: mocks.click } });
+    mocks.click.mockResolvedValue(undefined);
+    mocks.guard.mockImplementation((opts: { action: () => Promise<void> }) => opts.action());
+  });
+
+  it.each([100_000_000, 101, Infinity])('rejects clickCount %s before acquiring the page', async (clickCount) => {
+    await expect(mouseClickViaPlaywright({ ...options, clickCount })).rejects.toThrow('clickCount must be at most 100');
+    expect(mocks.page).not.toHaveBeenCalled();
+    expect(mocks.click).not.toHaveBeenCalled();
+  });
+
+  it.each([100, 4, 1, 0, -1, 1.5, NaN])('passes clickCount %s through to the mouse unchanged', async (clickCount) => {
+    await mouseClickViaPlaywright({ ...options, clickCount });
+    expect(mocks.click).toHaveBeenCalledWith(10, 20, { button: undefined, clickCount, delay: undefined });
+  });
+});

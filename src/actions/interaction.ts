@@ -46,6 +46,7 @@ type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 const MAX_CLICK_DELAY_MS = 5000;
 const MAX_HOLD_MS = 30_000;
 const MAX_MOUSE_MOVE_STEPS = 100;
+const MAX_MOUSE_CLICK_COUNT = 100;
 const WHEEL_FRAME_WAIT_MS = 250;
 const MOUSE_BUTTONS = new Set(['left', 'right', 'middle']);
 const DEFAULT_SCROLL_TIMEOUT_MS = 20_000;
@@ -130,6 +131,8 @@ export async function mouseClickViaPlaywright(opts: {
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
 }): Promise<ActionReceipt> {
+  if (opts.clickCount !== undefined && opts.clickCount > MAX_MOUSE_CLICK_COUNT)
+    throw new Error(`clickCount must be at most ${String(MAX_MOUSE_CLICK_COUNT)}`);
   opts.signal?.throwIfAborted();
   const page = await getRestoredPageForTarget(opts);
   return await runGuardedInput(page, { ...opts, fileChooser: 'mouseClick' }, async () => {

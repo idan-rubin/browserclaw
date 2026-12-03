@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isBlockedPageRef } from '../connection.js';
 import * as Security from '../security.js';
 
+import { MAX_CHECKED_ORIGINS } from './navigation-fence.js';
 import { createFakeNavigationFence, FAKE_MAIN_FRAME_ID } from './navigation-fence.test-support.js';
 import {
   assertInteractionNavigationCompletedSafely,
@@ -514,6 +515,27 @@ describe('interaction request policy enforcement', () => {
       const check = vi.spyOn(Security, 'assertBrowserNavigationAllowed');
       expect(await dispatch('http://8.8.8.8/next', { subframe: true })).toEqual({ continued: true });
       expect(check).not.toHaveBeenCalled();
+    });
+
+    it('is checked again once more origins than the tab remembers have passed after its own', async () => {
+      const { page, fence, dispatch } = fixture();
+      const check = vi.spyOn(Security, 'assertBrowserNavigationAllowed').mockResolvedValue(undefined);
+      await settleFirstAction(page);
+      expect(await dispatch('http://8.8.8.8/inner', { subframe: true })).toEqual({ continued: true });
+      fence.emit('Page.frameNavigated', { frame: { id: 'subframe', url: 'http://8.8.8.8/inner' } });
+      const passOther = async (port: number): Promise<void> => {
+        const url = `http://8.8.4.4:${String(port)}/`;
+        expect(await dispatch(url, { subframe: true })).toEqual({ continued: true });
+      };
+      for (let port = 1; port < MAX_CHECKED_ORIGINS; port++) await passOther(port);
+      check.mockClear();
+      expect(await dispatch('http://8.8.8.8/still', { subframe: true })).toEqual({ continued: true });
+      expect(check).not.toHaveBeenCalled();
+      await passOther(MAX_CHECKED_ORIGINS);
+      check.mockClear();
+      check.mockRejectedValueOnce(new InvalidBrowserNavigationUrlError('private address'));
+      expect(await dispatch('http://8.8.8.8/secret', { subframe: true })).toEqual(preserved);
+      expect(check).toHaveBeenCalledOnce();
     });
   });
 

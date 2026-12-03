@@ -62,6 +62,7 @@ export type { ActionTarget, FieldValueOutcome, PendingRequestInfo } from './erro
 export { pollTargetPresence } from './actions/target-presence.js';
 export type { TargetPresenceOptions } from './actions/target-presence.js';
 export { pressAndHoldViaCdp, uploadViaPlaywright } from './actions/interaction.js';
+export { ensureUploadStagingDirectory } from './actions/upload-files.js';
 export type { UploadOptions } from './actions/upload-files.js';
 export type { StaleRefReason, AmbiguousTargetCandidate } from './errors.js';
 export type { FrameEvalResult } from './actions/evaluate.js';

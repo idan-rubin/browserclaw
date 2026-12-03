@@ -1016,6 +1016,25 @@ export async function assertSafeOutputPath(path: string, allowedRoots?: string[]
   if (allowedRoots !== undefined && allowedRoots.length > 0) {
     const resolved = resolve(normalized);
 
+    const rootReals = await Promise.all(
+      allowedRoots.map(async (root) => {
+        try {
+          const rootStat = await lstat(resolve(root));
+          if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return undefined;
+          return await realpath(resolve(root));
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    const trustedRoots = [
+      ...allowedRoots.map((root) => resolve(root)),
+      ...rootReals.filter((rootReal) => rootReal !== undefined),
+    ];
+    if (isForeignWindowsShareOrDevicePath(resolved, trustedRoots)) {
+      throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
+    }
+
     let parentReal: string;
     try {
       parentReal = await realpath(dirname(resolved));
@@ -1032,19 +1051,10 @@ export async function assertSafeOutputPath(path: string, allowedRoots?: string[]
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
 
-    const results = await Promise.all(
-      allowedRoots.map(async (root) => {
-        try {
-          const rootStat = await lstat(resolve(root));
-          if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return false;
-          const rootReal = await realpath(resolve(root));
-          return parentReal === rootReal || parentReal.startsWith(rootReal + sep);
-        } catch {
-          return false;
-        }
-      }),
+    const inside = rootReals.some(
+      (rootReal) => rootReal !== undefined && (parentReal === rootReal || parentReal.startsWith(rootReal + sep)),
     );
-    if (!results.some(Boolean)) {
+    if (!inside) {
       throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
     }
   }

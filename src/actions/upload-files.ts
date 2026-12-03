@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, mkdirSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { basename } from 'node:path';
 
@@ -22,6 +22,13 @@ export interface UploadFilePayload {
 }
 
 const PAYLOAD_LIMIT_BYTES = 50 * 1024 * 1024;
+
+/** Call right before each staging write: a temp cleaner can remove the directory while the process runs. */
+export function ensureUploadStagingDirectory(): string {
+  ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'uploads');
+  if (process.platform === 'win32') mkdirSync(DEFAULT_UPLOAD_DIR, { recursive: true });
+  return DEFAULT_UPLOAD_DIR;
+}
 
 async function readPayloadFile(
   path: string,

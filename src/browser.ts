@@ -436,7 +436,7 @@ export class CrawlPage {
    *
    * @param x - X coordinate in pixels
    * @param y - Y coordinate in pixels
-   * @param opts - Click options (button, clickCount, delayMs)
+   * @param opts - Click options (button, clickCount up to 100, delayMs)
    *
    * @example
    * ```ts

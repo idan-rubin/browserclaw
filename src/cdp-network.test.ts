@@ -1,6 +1,7 @@
 import type * as DnsPromises from 'node:dns/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { Duplex } from 'node:stream';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
@@ -494,6 +495,35 @@ describe('pinned CDP network', () => {
     } finally {
       for (const client of sockets.clients) client.terminate();
       sockets.close();
+      await source.close();
+    }
+  });
+
+  it('bounds the whole WebSocket handshake when the endpoint drips header bytes under the idle timeout', async () => {
+    const source = await httpFixture((_req, res) => {
+      res.end();
+    });
+    const dripping = new Set<Duplex>();
+    source.server.on('upgrade', (_req, socket) => {
+      dripping.add(socket);
+      socket.on('error', () => undefined);
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nX-Drip: ');
+      const drip = setInterval(() => {
+        socket.write('a');
+      }, 20);
+      socket.once('close', () => {
+        clearInterval(drip);
+      });
+    });
+    try {
+      const started = Date.now();
+      await expect(
+        openPinnedCdpSocket({ url: source.url.replace('http:', 'ws:') }, { timeoutMs: 200 }),
+      ).rejects.toThrow('CDP WebSocket handshake timed out');
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(dripping.size).toBe(1);
+    } finally {
+      for (const socket of dripping) socket.destroy();
       await source.close();
     }
   });

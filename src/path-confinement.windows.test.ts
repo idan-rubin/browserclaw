@@ -19,6 +19,7 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
 
 import { pathForWindowsFilesystem } from './file-safety.js';
 import {
+  assertSafeOutputPath,
   resolveExistingPathsWithinRoot,
   resolvePathWithinRoot,
   resolveStrictExistingPathsWithinRoot,
@@ -193,5 +194,54 @@ describe('Windows namespace root filesystem dispatch (platform-mocked)', () => {
     }
     expect(lstat).not.toHaveBeenCalled();
     expect(realpath).not.toHaveBeenCalled();
+  });
+});
+
+describe('assertSafeOutputPath with allowedRoots (platform-mocked)', () => {
+  const allowedRoot = 'C:\\agent\\out';
+  const shareRoot = '\\\\203.0.113.7\\share\\out';
+
+  beforeEach(() => {
+    vi.mocked(lstat).mockImplementation(((value: string) => {
+      if (value === allowedRoot || value === shareRoot) {
+        return Promise.resolve({ isDirectory: () => true, isSymbolicLink: () => false });
+      }
+      return Promise.reject(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    }) as typeof lstat);
+  });
+
+  it.each([
+    '\\\\203.0.113.5\\share\\invoice.pdf',
+    '//203.0.113.5/share/invoice.pdf',
+    '\\\\?\\UNC\\203.0.113.5\\share\\invoice.pdf',
+    '\\\\203.0.113.7\\other\\invoice.pdf',
+    '\\\\.\\pipe\\invoice.pdf',
+    '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\invoice.pdf',
+  ])('rejects foreign output %s before probing it', async (path) => {
+    await expect(assertSafeOutputPath(path, [allowedRoot, shareRoot])).rejects.toThrow('outside allowed directories');
+    const probed = [...vi.mocked(realpath).mock.calls, ...vi.mocked(lstat).mock.calls].map(([value]) => value);
+    expect(probed.length).toBeGreaterThan(0);
+    expect(probed.every((value) => value === allowedRoot || value === shareRoot)).toBe(true);
+  });
+
+  it('keeps outputs below a local allowed root available (control)', async () => {
+    await expect(assertSafeOutputPath(`${allowedRoot}\\invoice.pdf`, [allowedRoot])).resolves.toBeUndefined();
+    expect(realpath).toHaveBeenCalledWith(allowedRoot);
+  });
+
+  it('keeps outputs on an allowed UNC share available (control)', async () => {
+    await expect(assertSafeOutputPath(`${shareRoot}\\invoice.pdf`, [shareRoot])).resolves.toBeUndefined();
+  });
+
+  it('keeps outputs on the share an allowed root resolves to available (control)', async () => {
+    vi.mocked(realpath).mockImplementation(((value: string) =>
+      Promise.resolve(value === allowedRoot ? shareRoot : value)) as typeof realpath);
+    await expect(assertSafeOutputPath(`${shareRoot}\\invoice.pdf`, [allowedRoot])).resolves.toBeUndefined();
+  });
+
+  it('still rejects a local output outside every allowed root (control)', async () => {
+    await expect(assertSafeOutputPath('C:\\elsewhere\\invoice.pdf', [allowedRoot])).rejects.toThrow(
+      'outside allowed directories',
+    );
   });
 });
