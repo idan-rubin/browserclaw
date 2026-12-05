@@ -1087,26 +1087,24 @@ export async function waitForTabViaPlaywright(opts: {
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
 }): Promise<BrowserTab> {
-  if (opts.urlContains === undefined && opts.titleContains === undefined)
-    throw new Error('urlContains or titleContains is required');
+  const urlContains = opts.urlContains ?? '';
+  const titleContains = opts.titleContains ?? '';
+  if (urlContains === '' && titleContains === '')
+    throw new Error('A nonempty urlContains or titleContains is required');
   const timeout = Math.max(1000, Math.min(120000, opts.timeoutMs ?? 30000));
   const start = Date.now();
   const POLL_INTERVAL_MS = 250;
 
   while (Date.now() - start < timeout) {
     const tabs = await listPagesViaPlaywright({ cdpUrl: opts.cdpUrl, ssrfPolicy: opts.ssrfPolicy });
-    const match = tabs.find((t) => {
-      if (opts.urlContains !== undefined && !t.url.includes(opts.urlContains)) return false;
-      if (opts.titleContains !== undefined && !t.title.includes(opts.titleContains)) return false;
-      return true;
-    });
+    const match = tabs.find((tab) => tab.url.includes(urlContains) && tab.title.includes(titleContains));
     if (match) return match;
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
   }
 
   const criteria: string[] = [];
-  if (opts.urlContains !== undefined) criteria.push(`url contains "${opts.urlContains}"`);
-  if (opts.titleContains !== undefined) criteria.push(`title contains "${opts.titleContains}"`);
+  if (urlContains !== '') criteria.push(`url contains "${urlContains}"`);
+  if (titleContains !== '') criteria.push(`title contains "${titleContains}"`);
   throw new Error(`Timed out waiting for tab: ${criteria.join(', ')}`);
 }
 
