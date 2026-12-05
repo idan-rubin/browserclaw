@@ -130,6 +130,21 @@ describe.skipIf(executablePath === undefined)('currentPage returns the tab in fr
     expect(await titleInFront()).toBe('three');
   }, 30_000);
 
+  it('rejects empty tab filters without switching tabs', async () => {
+    const before = (await browser.currentPage()).id;
+    for (const filters of [{}, { titleContains: '' }, { urlContains: '' }, { urlContains: '', titleContains: '' }]) {
+      await expect(browser.waitForTab(filters)).rejects.toThrow('urlContains or titleContains is required');
+    }
+    expect((await browser.currentPage()).id).toBe(before);
+  }, 30_000);
+
+  it('matches the supplied tab filter when the other is empty', async () => {
+    await withExternalTab('/window', { background: true }, async (tab) => {
+      expect((await browser.waitForTab({ urlContains: '', titleContains: ' ' })).id).toBe(tab.id);
+      expect((await browser.waitForTab({ urlContains: '/two', titleContains: '' })).id).toBe(two.id);
+    });
+  }, 30_000);
+
   it('follows a tab this handle brings to the front', async () => {
     await browser.focus(one.id);
     expect(await titleInFront()).toBe('one');
