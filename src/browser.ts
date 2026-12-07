@@ -2357,7 +2357,7 @@ export class BrowserClaw {
    *
    * Polls open tabs until one matches, then focuses it and returns a CrawlPage.
    *
-   * @param opts - Match criteria (urlContains, titleContains) and timeout
+   * @param opts - At least one nonempty URL or title substring (`urlContains`, `titleContains`), and an optional timeout
    * @returns A CrawlPage for the matched tab
    *
    * @example
