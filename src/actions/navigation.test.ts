@@ -370,6 +370,8 @@ describe('listPagesViaPlaywright browser-internal filter', () => {
   beforeEach(() => {
     mockConnectBrowser.mockReset();
     mockPageTargetId.mockReset();
+    mockAssertBrowserNavigationResultAllowed.mockReset();
+    mockAssertBrowserNavigationResultAllowed.mockResolvedValue(undefined);
   });
 
   function pageWithUrl(url: string): FakePage {
@@ -432,6 +434,43 @@ describe('listPagesViaPlaywright browser-internal filter', () => {
 
     const tabs = await listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222' });
     expect(tabs.map((t) => t.targetId)).toEqual(['t-cnt', 't-cntp', 't-enewtab', 't-bnewtab', 't-real']);
+  });
+
+  it('lists a tab the policy blocks without its title or address', async () => {
+    const blockedUrl = 'http://169.254.169.254/latest/meta-data/';
+    const blockedPage = pageWithUrl(blockedUrl);
+    const realPage = pageWithUrl('https://example.test/');
+    const browser = { contexts: () => [{ pages: () => [blockedPage, realPage] }] };
+    mockConnectBrowser.mockResolvedValue({
+      browser: browser as unknown as Browser,
+      cdpUrl: 'http://localhost:9222',
+    });
+    mockPageTargetId.mockImplementation((p: FakePage) => Promise.resolve(p === blockedPage ? 't-blocked' : 't-real'));
+    mockAssertBrowserNavigationResultAllowed.mockImplementation((opts: { url: string }) =>
+      opts.url === blockedUrl ? Promise.reject(new InvalidBrowserNavigationUrlError('blocked')) : Promise.resolve(),
+    );
+    const ssrfPolicy = { dangerouslyAllowPrivateNetwork: false };
+
+    const tabs = await listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222', ssrfPolicy });
+    expect(tabs).toEqual([
+      { targetId: 't-blocked', title: '', url: '', type: 'page' },
+      { targetId: 't-real', title: 'browser-owned title', url: 'https://example.test/', type: 'page' },
+    ]);
+    expect(mockAssertBrowserNavigationResultAllowed).toHaveBeenCalledWith(
+      expect.objectContaining({ url: blockedUrl, ssrfPolicy }),
+    );
+  });
+
+  it('fails the listing when a tab address cannot be checked', async () => {
+    const browser = { contexts: () => [{ pages: () => [pageWithUrl('https://example.test/')] }] };
+    mockConnectBrowser.mockResolvedValue({
+      browser: browser as unknown as Browser,
+      cdpUrl: 'http://localhost:9222',
+    });
+    mockPageTargetId.mockResolvedValue('t-real');
+    mockAssertBrowserNavigationResultAllowed.mockRejectedValue(new Error('policy check failed'));
+
+    await expect(listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222' })).rejects.toThrow('policy check failed');
   });
 
   it('matches prefixes case-insensitively and after trimming', async () => {

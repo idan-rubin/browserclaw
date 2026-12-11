@@ -618,7 +618,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
         expect(secretHits()).toEqual(['GET /secret-usertab']);
       });
       await sleep(500);
-      expect((await newTabs(before)).map((tab) => new URL(tab.url).pathname)).toEqual(['/secret-usertab']);
+      expect((await newTabs(before)).map(({ title, url }) => ({ title, url }))).toEqual([{ title: '', url: '' }]);
     } finally {
       other.close();
     }

@@ -2352,6 +2352,8 @@ export class BrowserClaw {
   /**
    * List all open tabs.
    *
+   * A tab whose address the navigation policy blocks is listed with an empty title and URL.
+   *
    * @returns Array of tab information objects
    */
   async tabs(): Promise<BrowserTab[]> {
@@ -2362,6 +2364,7 @@ export class BrowserClaw {
    * Wait for a tab matching the given criteria and return a page handle.
    *
    * Polls open tabs until one matches, then focuses it and returns a CrawlPage.
+   * A tab whose address the navigation policy blocks never matches.
    *
    * @param opts - At least one nonempty URL or title substring (`urlContains`, `titleContains`), and an optional timeout
    * @returns A CrawlPage for the matched tab

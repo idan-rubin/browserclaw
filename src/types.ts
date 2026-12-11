@@ -629,9 +629,9 @@ export interface CookieData {
 export interface BrowserTab {
   /** CDP target ID (used to identify this tab in API calls) */
   targetId: string;
-  /** Page title */
+  /** Page title; empty when the navigation policy blocks the tab's address */
   title: string;
-  /** Current URL */
+  /** Current URL; empty when the navigation policy blocks it */
   url: string;
   /** Target type (usually `'page'`) */
   type: string;

@@ -16,20 +16,20 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const targetInfo = { targetId: 'T1', title: 'Test', url: 'https://example.com/', type: 'page' };
+const targetInfo = { targetId: 'T1', title: 'Test', url: 'https://93.184.216.34/', type: 'page' };
 
 function exposePage(browser: Browser, url: () => string): void {
   const page = { url } as unknown as Page;
   vi.spyOn(browser, 'contexts').mockReturnValue([{ pages: () => [page] } as unknown as BrowserContext]);
 }
 
-function exposeMetadataPage(browser: Browser, closed = false): void {
+function exposeMetadataPage(browser: Browser, closed = false, url = targetInfo.url): void {
   const context = {
     newCDPSession: () => browser.newBrowserCDPSession(),
   };
   const page = {
     context: () => context,
-    url: () => 'https://example.com/',
+    url: () => url,
     isClosed: () => closed,
   } as unknown as Page;
   vi.spyOn(browser, 'contexts').mockReturnValue([{ pages: () => [page] } as unknown as BrowserContext]);
@@ -89,6 +89,20 @@ describe('page enumeration exact-connection recovery', () => {
     }
   });
 
+  it('lists a tab outside the navigation policy without its title or address', async () => {
+    const cdp = await startConnectionCdpServer();
+    try {
+      const current = await connectBrowser(cdp.httpUrl);
+      exposeMetadataPage(current.browser, false, 'http://169.254.169.254/latest/meta-data/');
+      await expect(listPagesViaPlaywright({ cdpUrl: cdp.httpUrl })).resolves.toEqual([
+        { ...targetInfo, title: '', url: '' },
+      ]);
+    } finally {
+      await disconnectBrowser();
+      await cdp.close();
+    }
+  });
+
   it('does not retire a successor when the old read fails after replacement', async () => {
     const cdp = await startConnectionCdpServer();
     const metadata = deferred<typeof targetInfo>();
@@ -99,7 +113,7 @@ describe('page enumeration exact-connection recovery', () => {
         old.browser,
         vi
           .fn()
-          .mockReturnValueOnce('https://example.com/')
+          .mockReturnValueOnce('https://93.184.216.34/')
           .mockImplementation(() => {
             throw new Error('Browser disconnected');
           }),
@@ -128,7 +142,7 @@ describe('page enumeration exact-connection recovery', () => {
     const read = vi.spyOn(pageTarget, 'pageTargetInfo').mockReturnValue(metadata.promise);
     try {
       const old = await connectBrowser(cdp.httpUrl);
-      exposePage(old.browser, () => 'https://example.com/');
+      exposePage(old.browser, () => 'https://93.184.216.34/');
       const listing = listPagesViaPlaywright({ cdpUrl: cdp.httpUrl, timeoutMs: 300 });
       const rejected = expect(listing).rejects.toThrow('enumeration timed out');
       await vi.waitFor(() => {
@@ -155,7 +169,7 @@ describe('page enumeration exact-connection recovery', () => {
     vi.spyOn(pageTarget, 'pageTargetInfo').mockReturnValue(metadata.promise);
     try {
       const connected = await connectBrowser(cdp.httpUrl);
-      exposePage(connected.browser, () => 'https://example.com/');
+      exposePage(connected.browser, () => 'https://93.184.216.34/');
       await expect(listPagesViaPlaywright({ cdpUrl: cdp.httpUrl, timeoutMs: 30 })).rejects.toThrow(
         'enumeration timed out',
       );

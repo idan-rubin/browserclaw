@@ -835,10 +835,30 @@ export async function traverseHistoryViaPlaywright(opts: {
   }
 }
 
+async function isTabUrlAllowed(
+  cdpUrl: string,
+  url: string,
+  ssrfPolicy?: SsrfPolicy,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await assertBrowserNavigationResultAllowed({
+      url,
+      ...withBrowserNavigationPolicy(ssrfPolicy, proxyModeOpts(cdpUrl)),
+      signal,
+    });
+    return true;
+  } catch (err) {
+    if (isPolicyDenyNavigationError(err)) return false;
+    throw err;
+  }
+}
+
 async function listPagesViaPlaywrightOnce(
   cdpUrl: string,
   browser: Browser,
   ssrfPolicy?: SsrfPolicy,
+  signal?: AbortSignal,
 ): Promise<BrowserTab[]> {
   const pages = getAllPages(browser);
   const results = await Promise.all(
@@ -851,10 +871,12 @@ async function listPagesViaPlaywrightOnce(
       if (info === null || isBlockedTarget(cdpUrl, info.targetId, ssrfPolicy)) return null;
       const url = page.url();
       if (isBrowserInternalTargetUrl(url)) return null;
+      // A tab outside the policy stays listed so it can be closed, without what it shows.
+      const allowed = await isTabUrlAllowed(cdpUrl, url, ssrfPolicy, signal);
       return {
         targetId: info.targetId,
-        title: info.title,
-        url,
+        title: allowed ? info.title : '',
+        url: allowed ? url : '',
         type: 'page',
       };
     }),
@@ -882,7 +904,7 @@ async function listPagesWithRecovery(
       evictStaleConnection(cdpUrl, browser);
       throw new Error('Playwright page enumeration was cancelled.');
     }
-    return await listPagesViaPlaywrightOnce(cdpUrl, browser, ssrfPolicy);
+    return await listPagesViaPlaywrightOnce(cdpUrl, browser, ssrfPolicy, attempt.signal);
   };
   try {
     return await read();
