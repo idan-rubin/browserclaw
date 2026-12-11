@@ -1,11 +1,13 @@
 import type * as DnsModule from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
+import { join } from 'node:path';
 
 import type { Page } from 'playwright-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as ConnectionModule from '../connection.js';
 import type * as SecurityModule from '../security.js';
+import { DEFAULT_DOWNLOAD_DIR } from '../security.js';
 import type { SsrfPolicy } from '../types.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn(), locator: vi.fn(), state: vi.fn(), lookup: vi.fn() }));
@@ -139,7 +141,12 @@ describe('new mutation navigation guard call sites', () => {
   it('guards the explicit download click before any network request', async () => {
     const blocked = fixture();
     await expect(
-      downloadViaPlaywright({ ...options(), ref: 'e1', path: '/tmp/bc-never-written.bin', timeoutMs: 1000 }),
+      downloadViaPlaywright({
+        ...options(),
+        ref: 'e1',
+        path: join(DEFAULT_DOWNLOAD_DIR, 'bc-never-written.bin'),
+        timeoutMs: 1000,
+      }),
     ).rejects.toThrow();
     expect(blocked.sent).not.toHaveBeenCalled();
     expect(blocked.preserved).toHaveBeenCalledOnce();
@@ -157,6 +164,7 @@ describe('new mutation navigation guard call sites', () => {
         ...options({ dangerouslyAllowPrivateNetwork: true }),
         ref: 'e1',
         path,
+        outputRoots: [directory],
         timeoutMs: 3000,
       });
       await vi.waitFor(() => {
@@ -220,6 +228,7 @@ describe('new mutation navigation guard call sites', () => {
         ...options({ dangerouslyAllowPrivateNetwork: true }),
         ref: 'e1',
         path,
+        outputRoots: [directory],
         allowedOutputRoots: [directory],
         timeoutMs: 3000,
       });
@@ -244,7 +253,11 @@ describe('new mutation navigation guard call sites', () => {
 
   it('rejects a download waiter immediately on policy denial rather than its full timeout', async () => {
     const blocked = fixture();
-    const pending = waitForDownloadViaPlaywright({ ...options(), path: '/tmp/bc-never-written.bin', timeoutMs: 30000 });
+    const pending = waitForDownloadViaPlaywright({
+      ...options(),
+      path: join(DEFAULT_DOWNLOAD_DIR, 'bc-never-written.bin'),
+      timeoutMs: 30000,
+    });
     const rejected = expect(pending).rejects.toThrow();
     await vi.waitFor(() => {
       expect(blocked.page.listenerCount('download')).toBe(1);

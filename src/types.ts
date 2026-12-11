@@ -162,6 +162,11 @@ export interface LaunchOptions {
    * Videos are saved when the page or context is closed.
    */
   recordVideo?: { dir: string; size?: { width: number; height: number } };
+  /**
+   * Directories that `download()`, `waitForDownload()` and `traceStop()` may write a caller-chosen path into.
+   * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
+   */
+  allowedOutputRoots?: string[];
 }
 
 /** Options for connecting to an existing browser instance. */
@@ -193,6 +198,11 @@ export interface ConnectOptions {
   recordVideo?: { dir: string; size?: { width: number; height: number } };
   /** Inject stealth patches. See `LaunchOptions.stealth` — same caveat applies. Default: `false`. */
   stealth?: boolean;
+  /**
+   * Directories that `download()`, `waitForDownload()` and `traceStop()` may write a caller-chosen path into.
+   * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
+   */
+  allowedOutputRoots?: string[];
 }
 
 // ── Snapshot ──

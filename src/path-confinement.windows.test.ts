@@ -225,18 +225,18 @@ describe('assertSafeOutputPath with allowedRoots (platform-mocked)', () => {
   });
 
   it('keeps outputs below a local allowed root available (control)', async () => {
-    await expect(assertSafeOutputPath(`${allowedRoot}\\invoice.pdf`, [allowedRoot])).resolves.toBeUndefined();
+    await expect(assertSafeOutputPath(`${allowedRoot}\\invoice.pdf`, [allowedRoot])).resolves.toBe(allowedRoot);
     expect(realpath).toHaveBeenCalledWith(allowedRoot);
   });
 
   it('keeps outputs on an allowed UNC share available (control)', async () => {
-    await expect(assertSafeOutputPath(`${shareRoot}\\invoice.pdf`, [shareRoot])).resolves.toBeUndefined();
+    await expect(assertSafeOutputPath(`${shareRoot}\\invoice.pdf`, [shareRoot])).resolves.toBe(shareRoot);
   });
 
   it('keeps outputs on the share an allowed root resolves to available (control)', async () => {
     vi.mocked(realpath).mockImplementation(((value: string) =>
       Promise.resolve(value === allowedRoot ? shareRoot : value)) as typeof realpath);
-    await expect(assertSafeOutputPath(`${shareRoot}\\invoice.pdf`, [allowedRoot])).resolves.toBeUndefined();
+    await expect(assertSafeOutputPath(`${shareRoot}\\invoice.pdf`, [allowedRoot])).resolves.toBe(shareRoot);
   });
 
   it('still rejects a local output outside every allowed root (control)', async () => {

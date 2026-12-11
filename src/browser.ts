@@ -181,12 +181,14 @@ export class CrawlPage {
   private readonly cdpUrl: string;
   private _targetId: string;
   private readonly ssrfPolicy: SsrfPolicy | undefined;
+  private readonly outputRoots: string[] | undefined;
 
   /** @internal */
-  constructor(cdpUrl: string, targetId: string, ssrfPolicy?: SsrfPolicy) {
+  constructor(cdpUrl: string, targetId: string, ssrfPolicy?: SsrfPolicy, outputRoots?: string[]) {
     this.cdpUrl = cdpUrl;
     this._targetId = targetId;
     this.ssrfPolicy = ssrfPolicy;
+    this.outputRoots = outputRoots;
   }
 
   /** The CDP target ID for this page. Use this to identify the page in multi-tab scenarios. */
@@ -1384,8 +1386,11 @@ export class CrawlPage {
   /**
    * Stop recording a trace and save it to a file.
    *
-   * @param path - File path to save the trace (e.g. `'trace.zip'`)
-   * @param opts - Options (allowedOutputRoots: constrain output to specific directories)
+   * The path must be inside the output directories set with `allowedOutputRoots` at
+   * `BrowserClaw.launch()` or `BrowserClaw.connect()` (default: `DEFAULT_DOWNLOAD_DIR`).
+   *
+   * @param path - File path to save the trace (e.g. `join(DEFAULT_DOWNLOAD_DIR, 'trace.zip')`)
+   * @param opts - Options (allowedOutputRoots: narrow the output directories further for this call)
    */
   async traceStop(path: string, opts?: { allowedOutputRoots?: string[] }): Promise<void> {
     assertKnownOptions('page.traceStop', path, opts);
@@ -1393,6 +1398,7 @@ export class CrawlPage {
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       path,
+      outputRoots: this.outputRoots,
       allowedOutputRoots: opts?.allowedOutputRoots,
       ssrfPolicy: this.ssrfPolicy,
     });
@@ -1690,14 +1696,17 @@ export class CrawlPage {
   /**
    * Click a ref and save the resulting file download.
    *
+   * The path must be inside the output directories set with `allowedOutputRoots` at
+   * `BrowserClaw.launch()` or `BrowserClaw.connect()` (default: `DEFAULT_DOWNLOAD_DIR`).
+   *
    * @param ref - Ref ID of the element that triggers the download (or a `loc=…` locator hint)
    * @param path - Local file path to save the download to
-   * @param opts - Timeout options
+   * @param opts - Options (timeoutMs, allowedOutputRoots: narrow the output directories further for this call)
    * @returns Download result with URL, suggested filename, and saved path
    *
    * @example
    * ```ts
-   * const result = await page.download('e7', '/tmp/report.pdf');
+   * const result = await page.download('e7', join(DEFAULT_DOWNLOAD_DIR, 'report.pdf'));
    * console.log(result.suggestedFilename); // 'report.pdf'
    * ```
    */
@@ -1713,6 +1722,7 @@ export class CrawlPage {
       ref,
       path,
       timeoutMs: opts?.timeoutMs,
+      outputRoots: this.outputRoots,
       allowedOutputRoots: opts?.allowedOutputRoots,
       signal: opts?.signal,
       ssrfPolicy: this.ssrfPolicy,
@@ -1724,7 +1734,10 @@ export class CrawlPage {
    *
    * Returns a promise — store it (don't await), trigger the download, then await it.
    *
-   * @param opts - Options (path: save location, timeoutMs)
+   * Without `path` the file is saved under a unique name in `DEFAULT_DOWNLOAD_DIR`. A `path` must be inside the
+   * output directories set with `allowedOutputRoots` at `BrowserClaw.launch()` or `BrowserClaw.connect()`.
+   *
+   * @param opts - Options (path: save location, timeoutMs, allowedOutputRoots: narrow the output directories further)
    * @returns Download result with URL, suggested filename, and saved path
    */
   async waitForDownload(opts?: {
@@ -1739,6 +1752,7 @@ export class CrawlPage {
       targetId: this._targetId,
       path: opts?.path,
       timeoutMs: opts?.timeoutMs,
+      outputRoots: this.outputRoots,
       allowedOutputRoots: opts?.allowedOutputRoots,
       signal: opts?.signal,
       ssrfPolicy: this.ssrfPolicy,
@@ -2186,6 +2200,7 @@ export class BrowserClaw {
   private readonly ssrfPolicy: SsrfPolicy | undefined;
   private readonly recordVideo: { dir: string; size?: { width: number; height: number } } | undefined;
   private readonly stealth: boolean;
+  private readonly outputRoots: string[] | undefined;
   private chrome: RunningChrome | null;
   private readonly _telemetry: RunTelemetry;
   private readonly releaseConnection: () => Promise<boolean>;
@@ -2198,6 +2213,7 @@ export class BrowserClaw {
     ssrfPolicy?: SsrfPolicy,
     recordVideo?: { dir: string; size?: { width: number; height: number } },
     stealth = false,
+    outputRoots?: string[],
   ) {
     this.cdpUrl = cdpUrl;
     this.chrome = chrome;
@@ -2205,6 +2221,7 @@ export class BrowserClaw {
     this.ssrfPolicy = ssrfPolicy;
     this.recordVideo = recordVideo;
     this.stealth = stealth;
+    this.outputRoots = outputRoots;
     this.releaseConnection = lease.release;
     bindConnectionOwner(this, lease);
   }
@@ -2254,7 +2271,16 @@ export class BrowserClaw {
         launchMs: chrome.launchMs,
         timestamps: { startedAt, launchedAt: new Date().toISOString() },
       };
-      const browser = new BrowserClaw(cdpUrl, chrome, telemetry, lease, ssrfPolicy, opts.recordVideo, stealth);
+      const browser = new BrowserClaw(
+        cdpUrl,
+        chrome,
+        telemetry,
+        lease,
+        ssrfPolicy,
+        opts.recordVideo,
+        stealth,
+        opts.allowedOutputRoots,
+      );
       if (opts.url !== undefined && opts.url !== '') {
         const navT0 = Date.now();
         if (opts.recordVideo !== undefined) {
@@ -2339,7 +2365,16 @@ export class BrowserClaw {
         connectMs: Date.now() - connectT0,
         timestamps: { startedAt, connectedAt: new Date().toISOString() },
       };
-      return new BrowserClaw(resolvedUrl, null, telemetry, lease, ssrfPolicy, opts?.recordVideo, stealth);
+      return new BrowserClaw(
+        resolvedUrl,
+        null,
+        telemetry,
+        lease,
+        ssrfPolicy,
+        opts?.recordVideo,
+        stealth,
+        opts?.allowedOutputRoots,
+      );
     } catch (error) {
       await lease.release().catch(() => undefined);
       throw error;
@@ -2469,7 +2504,7 @@ export class BrowserClaw {
    * @returns CrawlPage for the specified tab
    */
   page(targetId: string): CrawlPage {
-    return inheritConnectionOwner(this, new CrawlPage(this.cdpUrl, targetId, this.ssrfPolicy));
+    return inheritConnectionOwner(this, new CrawlPage(this.cdpUrl, targetId, this.ssrfPolicy, this.outputRoots));
   }
 
   /** The CDP endpoint URL for this browser connection. */

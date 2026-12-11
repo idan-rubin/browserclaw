@@ -17,7 +17,7 @@ import {
   sanitizeUntrustedFileName,
 } from './file-safety.js';
 import { assertConfinedFilePath } from './path-confinement.js';
-import { resolveBrowserStagingRoot } from './staging-directory.js';
+import { ensureBrowserStagingDirectory, resolveBrowserStagingRoot } from './staging-directory.js';
 import type { SsrfPolicy, PinnedHostname } from './types.js';
 
 export { sanitizeUntrustedFileName } from './file-safety.js';
@@ -1059,10 +1059,14 @@ export async function assertBrowserNavigationAllowed(
   });
 }
 
-/**
- * Validate that an output file path is safe — no directory traversal or escape.
- */
-export async function assertSafeOutputPath(path: string, allowedRoots?: string[]): Promise<void> {
+/** The directories a caller-chosen output path may land in: the configured ones, or the managed downloads directory. */
+function resolveOutputRoots(outputRoots?: string[]): string[] {
+  if (outputRoots !== undefined) return outputRoots;
+  ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'downloads');
+  return [DEFAULT_DOWNLOAD_DIR];
+}
+
+async function findContainingOutputRoot(path: string, allowedRoots: string[]): Promise<string | undefined> {
   if (!path || typeof path !== 'string') {
     throw new Error('Output path is required.');
   }
@@ -1073,51 +1077,75 @@ export async function assertSafeOutputPath(path: string, allowedRoots?: string[]
     throw new Error(`Unsafe output path: directory traversal detected in "${path}".`);
   }
 
-  if (allowedRoots !== undefined && allowedRoots.length > 0) {
-    const resolved = resolve(normalized);
+  const resolved = resolve(normalized);
 
-    const rootReals = await Promise.all(
-      allowedRoots.map(async (root) => {
-        try {
-          const rootStat = await lstat(resolve(root));
-          if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return undefined;
-          return await realpath(resolve(root));
-        } catch {
-          return undefined;
-        }
-      }),
-    );
-    const trustedRoots = [
-      ...allowedRoots.map((root) => resolve(root)),
-      ...rootReals.filter((rootReal) => rootReal !== undefined),
-    ];
-    if (isForeignWindowsShareOrDevicePath(resolved, trustedRoots)) {
-      throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
-    }
-
-    let parentReal: string;
-    try {
-      parentReal = await realpath(dirname(resolved));
-    } catch {
-      throw new Error(`Unsafe output path: parent directory is inaccessible for "${path}".`);
-    }
-
-    try {
-      const targetStat = await lstat(resolved);
-      if (targetStat.isSymbolicLink()) {
-        throw new Error(`Unsafe output path: "${path}" is a symbolic link.`);
+  const rootReals = await Promise.all(
+    allowedRoots.map(async (root) => {
+      try {
+        const rootStat = await lstat(resolve(root));
+        if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return undefined;
+        return await realpath(resolve(root));
+      } catch {
+        return undefined;
       }
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
+    }),
+  );
+  const trustedRoots = [
+    ...allowedRoots.map((root) => resolve(root)),
+    ...rootReals.filter((rootReal) => rootReal !== undefined),
+  ];
+  if (isForeignWindowsShareOrDevicePath(resolved, trustedRoots)) return undefined;
 
-    const inside = rootReals.some(
-      (rootReal) => rootReal !== undefined && (parentReal === rootReal || parentReal.startsWith(rootReal + sep)),
-    );
-    if (!inside) {
-      throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
-    }
+  let parentReal: string;
+  try {
+    parentReal = await realpath(dirname(resolved));
+  } catch {
+    throw new Error(`Unsafe output path: parent directory is inaccessible for "${path}".`);
   }
+
+  try {
+    const targetStat = await lstat(resolved);
+    if (targetStat.isSymbolicLink()) {
+      throw new Error(`Unsafe output path: "${path}" is a symbolic link.`);
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+
+  return rootReals.find(
+    (rootReal) => rootReal !== undefined && (parentReal === rootReal || parentReal.startsWith(rootReal + sep)),
+  );
+}
+
+/**
+ * Validate that an output file path is safe — no directory traversal, and inside one of `allowedRoots`.
+ * An empty list allows nothing. Returns the canonical root that contains the path.
+ */
+export async function assertSafeOutputPath(path: string, allowedRoots: string[]): Promise<string> {
+  const containingRoot = await findContainingOutputRoot(path, allowedRoots);
+  if (containingRoot === undefined) {
+    throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
+  }
+  return containingRoot;
+}
+
+/**
+ * Confine a caller-chosen output path to the configured output roots and return the root to write under.
+ * A per-call list can only narrow the configured one.
+ */
+export async function resolveConfinedOutputRoot(
+  path: string,
+  opts: { outputRoots?: string[]; allowedOutputRoots?: string[] },
+): Promise<string> {
+  const rootDir = await findContainingOutputRoot(path, resolveOutputRoots(opts.outputRoots));
+  if (rootDir === undefined) {
+    throw new Error(
+      `Unsafe output path: "${path}" is outside allowed directories. ` +
+        'Allow a directory with `allowedOutputRoots` in BrowserClaw.launch() or BrowserClaw.connect().',
+    );
+  }
+  if (opts.allowedOutputRoots !== undefined) await assertSafeOutputPath(path, opts.allowedOutputRoots);
+  return rootDir;
 }
 
 /**

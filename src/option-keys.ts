@@ -424,6 +424,7 @@ export const OPTION_SPECS = {
           isolated: '?',
           ssrfPolicy: '?',
           allowInternal: '?',
+          allowedOutputRoots: '?',
           recordVideo: '?',
         },
         { ssrfPolicy: { keys: SSRF_POLICY_KEYS } },
@@ -435,7 +436,14 @@ export const OPTION_SPECS = {
     args: [
       null,
       keys<ConnectOptions>(
-        { ssrfPolicy: '?', allowInternal: '?', authToken: '?', recordVideo: '?', stealth: '?' },
+        {
+          ssrfPolicy: '?',
+          allowInternal: '?',
+          authToken: '?',
+          recordVideo: '?',
+          stealth: '?',
+          allowedOutputRoots: '?',
+        },
         { ssrfPolicy: { keys: SSRF_POLICY_KEYS } },
       ),
     ],

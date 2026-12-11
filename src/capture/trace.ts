@@ -1,7 +1,5 @@
-import { dirname } from 'node:path';
-
 import { getPageForTargetId, ensurePageState, ensureContextState } from '../connection.js';
-import { assertSafeOutputPath, writeViaSiblingTempPath } from '../security.js';
+import { resolveConfinedOutputRoot, writeViaSiblingTempPath } from '../security.js';
 import type { SsrfPolicy } from '../types.js';
 
 export async function traceStartViaPlaywright(opts: {
@@ -33,10 +31,11 @@ export async function traceStopViaPlaywright(opts: {
   cdpUrl: string;
   targetId?: string;
   path: string;
+  outputRoots?: string[];
   allowedOutputRoots?: string[];
   ssrfPolicy?: SsrfPolicy;
 }): Promise<void> {
-  await assertSafeOutputPath(opts.path, opts.allowedOutputRoots);
+  const rootDir = await resolveConfinedOutputRoot(opts.path, opts);
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
   const context = page.context();
@@ -51,7 +50,7 @@ export async function traceStopViaPlaywright(opts: {
   // leave traceActive = true (which would block starting a new trace).
   ctxState.traceActive = false;
   await writeViaSiblingTempPath({
-    rootDir: dirname(opts.path),
+    rootDir,
     targetPath: opts.path,
     writeTemp: async (tempPath) => {
       await context.tracing.stop({ path: tempPath });

@@ -65,6 +65,7 @@ describe('download navigation ownership', () => {
       targetId: 'T1',
       ref: 'e1',
       path: join(directory, 'payload.bin'),
+      outputRoots: [directory],
       signal: controller.signal,
       timeoutMs: 5000,
     }).finally(() => {

@@ -15,6 +15,7 @@ import {
   scopeCdpPolicyToConfiguredEndpoint,
   BrowserCdpEndpointBlockedError,
   assertSafeOutputPath,
+  resolveConfinedOutputRoot,
   assertSafeUploadPaths,
   resolveStrictExistingUploadPaths,
   resolvePathWithinRoot,
@@ -1608,25 +1609,21 @@ describe('security.ts', () => {
 
   describe('assertSafeOutputPath', () => {
     it('should reject empty path', async () => {
-      await expect(assertSafeOutputPath('')).rejects.toThrow('Output path is required');
+      await expect(assertSafeOutputPath('', [])).rejects.toThrow('Output path is required');
     });
 
     it('should reject null-ish path', async () => {
-      await expect(assertSafeOutputPath(null as unknown as string)).rejects.toThrow('Output path is required');
+      await expect(assertSafeOutputPath(null as unknown as string, [])).rejects.toThrow('Output path is required');
     });
 
     it('should reject path with directory traversal', async () => {
       // normalize() resolves /safe/../../../etc/passwd to a path containing ..
-      await expect(assertSafeOutputPath('foo/../../../etc/passwd')).rejects.toThrow('directory traversal');
+      await expect(assertSafeOutputPath('foo/../../../etc/passwd', [])).rejects.toThrow('directory traversal');
     });
 
-    it('should accept simple absolute path without allowedRoots', async () => {
-      // Without allowedRoots, only the traversal check applies
-      await expect(assertSafeOutputPath('/tmp/test.txt')).resolves.toBeUndefined();
-    });
-
-    it('should accept /etc/passwd without allowedRoots (lexical check only)', async () => {
-      await expect(assertSafeOutputPath('/etc/passwd')).resolves.toBeUndefined();
+    it('rejects every path when the list of roots is empty', async () => {
+      await expect(assertSafeOutputPath(join(tmpdir(), 'test.txt'), [])).rejects.toThrow('outside allowed directories');
+      await expect(assertSafeOutputPath('/etc/passwd', [])).rejects.toThrow('outside allowed directories');
     });
   });
 
@@ -1645,10 +1642,10 @@ describe('security.ts', () => {
       await rm(tempRoot, { recursive: true, force: true });
     });
 
-    it('should accept a file within allowedRoots', async () => {
+    it('should accept a file within allowedRoots and return its root', async () => {
       const filePath = join(tempRoot, 'file.txt');
       await writeFile(filePath, 'data');
-      await expect(assertSafeOutputPath(filePath, [tempRoot])).resolves.toBeUndefined();
+      await expect(assertSafeOutputPath(filePath, [tempRoot])).resolves.toBe(tempRoot);
     });
 
     it('should reject a file outside allowedRoots', async () => {
@@ -1668,6 +1665,88 @@ describe('security.ts', () => {
       await writeFile(realFile, 'data');
       await symlink(realFile, linkPath);
       await expect(assertSafeOutputPath(linkPath, [tempRoot])).rejects.toThrow('symbolic link');
+    });
+  });
+
+  // ────────────────────────────────────────────────
+  // resolveConfinedOutputRoot — configured roots, per-call narrowing
+  // ────────────────────────────────────────────────
+
+  describe('resolveConfinedOutputRoot', () => {
+    let tempRoot: string;
+    let outsideDir: string;
+
+    beforeEach(async () => {
+      tempRoot = await createTempRoot();
+      outsideDir = await createTempRoot();
+    });
+
+    afterEach(async () => {
+      await rm(tempRoot, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    });
+
+    it('confines to the managed downloads directory when no roots are configured', async () => {
+      await expect(resolveConfinedOutputRoot(join(tempRoot, 'file.txt'), {})).rejects.toThrow(
+        /outside allowed directories.*allowedOutputRoots.*BrowserClaw\.launch\(\)/,
+      );
+      await expect(resolveConfinedOutputRoot('/etc/passwd', {})).rejects.toThrow('outside allowed directories');
+      await expect(resolveConfinedOutputRoot(join(DEFAULT_DOWNLOAD_DIR, 'file.txt'), {})).resolves.toBe(
+        await realpath(DEFAULT_DOWNLOAD_DIR),
+      );
+    });
+
+    it('accepts a path inside a configured root and rejects one outside it', async () => {
+      const outputRoots = [tempRoot];
+      await expect(resolveConfinedOutputRoot(join(tempRoot, 'file.txt'), { outputRoots })).resolves.toBe(tempRoot);
+      await expect(resolveConfinedOutputRoot(join(outsideDir, 'file.txt'), { outputRoots })).rejects.toThrow(
+        'outside allowed directories',
+      );
+      await expect(resolveConfinedOutputRoot(join(DEFAULT_DOWNLOAD_DIR, 'file.txt'), { outputRoots })).rejects.toThrow(
+        'outside allowed directories',
+      );
+    });
+
+    it('allows nothing when the configured list is empty', async () => {
+      await expect(resolveConfinedOutputRoot(join(tempRoot, 'file.txt'), { outputRoots: [] })).rejects.toThrow(
+        'outside allowed directories',
+      );
+      await expect(
+        resolveConfinedOutputRoot(join(DEFAULT_DOWNLOAD_DIR, 'file.txt'), { outputRoots: [] }),
+      ).rejects.toThrow('outside allowed directories');
+    });
+
+    it('lets a per-call list narrow the configured roots but never widen them', async () => {
+      const inner = join(tempRoot, 'inner');
+      await mkdir(inner);
+      const outputRoots = [tempRoot];
+      await expect(
+        resolveConfinedOutputRoot(join(inner, 'file.txt'), { outputRoots, allowedOutputRoots: [inner] }),
+      ).resolves.toBe(tempRoot);
+      await expect(
+        resolveConfinedOutputRoot(join(tempRoot, 'file.txt'), { outputRoots, allowedOutputRoots: [inner] }),
+      ).rejects.toThrow('outside allowed directories');
+      await expect(
+        resolveConfinedOutputRoot(join(tempRoot, 'file.txt'), { outputRoots, allowedOutputRoots: [] }),
+      ).rejects.toThrow('outside allowed directories');
+      await expect(
+        resolveConfinedOutputRoot(join(outsideDir, 'file.txt'), { outputRoots, allowedOutputRoots: [outsideDir] }),
+      ).rejects.toThrow('outside allowed directories');
+    });
+
+    it('rejects a path that leaves the root through a symlinked directory', async () => {
+      await symlink(outsideDir, join(tempRoot, 'link'));
+      await expect(
+        resolveConfinedOutputRoot(join(tempRoot, 'link', 'file.txt'), { outputRoots: [tempRoot] }),
+      ).rejects.toThrow('outside allowed directories');
+    });
+
+    it('rejects a root that is itself a symbolic link', async () => {
+      const linkedRoot = join(tempRoot, 'linked-root');
+      await symlink(outsideDir, linkedRoot);
+      await expect(
+        resolveConfinedOutputRoot(join(linkedRoot, 'file.txt'), { outputRoots: [linkedRoot] }),
+      ).rejects.toThrow('outside allowed directories');
     });
   });
 
@@ -2112,24 +2191,35 @@ describe('security.ts', () => {
   // ────────────────────────────────────────────────
 
   describe('assertSafeOutputPath — traversal detection', () => {
+    let tempRoot: string;
+
+    beforeEach(async () => {
+      tempRoot = await createTempRoot();
+    });
+
+    afterEach(async () => {
+      await rm(tempRoot, { recursive: true, force: true });
+    });
+
     it('rejects relative path whose traversal survives normalize', async () => {
       // normalize('foo/../../../etc/passwd') === '../../etc/passwd' — '..' remains
-      await expect(assertSafeOutputPath('foo/../../../etc/passwd')).rejects.toThrow('directory traversal');
+      await expect(assertSafeOutputPath('foo/../../../etc/passwd', [tempRoot])).rejects.toThrow('directory traversal');
     });
 
-    it('accepts foo/bar/../baz (normalize collapses it cleanly)', async () => {
-      // normalize('foo/bar/../baz') === 'foo/baz' — no '..' left, not a traversal
-      await expect(assertSafeOutputPath('foo/bar/../baz')).resolves.toBeUndefined();
+    it('accepts <root>/bar/../baz (normalize collapses it cleanly)', async () => {
+      // normalize('<root>/bar/../baz') === '<root>/baz' — no '..' left, not a traversal
+      await expect(assertSafeOutputPath(`${tempRoot}/bar/../baz`, [tempRoot])).resolves.toBe(tempRoot);
     });
 
-    it('accepts /tmp/../etc/passwd without allowedRoots (normalize strips .., security via allowedRoots)', async () => {
-      // normalize('/tmp/../etc/passwd') === '/etc/passwd' — no '..' left.
-      // Without allowedRoots there is no containment guarantee; callers must pass allowedRoots.
-      await expect(assertSafeOutputPath('/tmp/../etc/passwd')).resolves.toBeUndefined();
+    it('rejects /tmp/../etc/passwd through containment (normalize strips the ..)', async () => {
+      // normalize('/tmp/../etc/passwd') === '/etc/passwd' — no '..' left, so the roots decide.
+      await expect(assertSafeOutputPath('/tmp/../etc/passwd', [tempRoot])).rejects.toThrow(
+        'outside allowed directories',
+      );
     });
 
     it('still accepts a clean absolute path with no traversal', async () => {
-      await expect(assertSafeOutputPath('/tmp/output.zip')).resolves.toBeUndefined();
+      await expect(assertSafeOutputPath(join(tempRoot, 'output.zip'), [tempRoot])).resolves.toBe(tempRoot);
     });
   });
 

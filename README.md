@@ -193,6 +193,7 @@ const browser = await BrowserClaw.launch({
   isolated: true, // fresh per-run profile, auto-cleaned on stop()
   stealth: false, // default: false — inject JS patches (navigator.webdriver, plugins, WebGL vendor, …)
   ciDefaults: false, // default: false — adds CI-deterministic Chrome flags (may fingerprint as automation)
+  allowedOutputRoots: ['./out'], // optional: directories download/waitForDownload/traceStop may write to
   recordVideo: { dir: './videos' }, // optional: record every page; videos flushed on page/context close
 });
 
@@ -658,11 +659,16 @@ Screenshots and PDFs tolerate ads and other allowed child frames refreshing. If 
 Capture Playwright traces (screenshots, DOM snapshots, network) for debugging.
 
 ```typescript
+import { join } from 'node:path';
+import { DEFAULT_DOWNLOAD_DIR } from 'browserclaw';
+
 await page.traceStart({ screenshots: true, snapshots: true, sources: true }); // sources defaults to false
 // ... perform actions ...
-await page.traceStop('trace.zip');
-// Open with: npx playwright show-trace trace.zip
+await page.traceStop(join(DEFAULT_DOWNLOAD_DIR, 'trace.zip'));
+// Open with: npx playwright show-trace <path>
 ```
+
+The trace path follows the same rule as download paths: see [Output directories](#output-directories).
 
 #### Response Body
 
@@ -736,16 +742,35 @@ await page.storageGet('local', undefined, { timeoutMs: 15000 }); // storage call
 When BrowserClaw runs in WSL2 and connects directly to Windows Chrome over loopback, it uses `wslpath` to translate Playwright’s temporary download directory for Chrome. This includes Chrome’s user-approved `/devtools/browser` socket. Pass your usual WSL paths to `download` and `waitForDownload`. BrowserClaw keeps the original path if discovery or the WebSocket connection redirects, if the advertised socket differs in port or TLS from the configured endpoint, or if Chromium’s native metadata cannot identify Windows.
 
 ```typescript
+import { join } from 'node:path';
+import { DEFAULT_DOWNLOAD_DIR } from 'browserclaw';
+
 // Click a download link and save the file
-const result = await page.download('e7', '/tmp/report.pdf');
+const result = await page.download('e7', join(DEFAULT_DOWNLOAD_DIR, 'report.pdf'));
 console.log(result.suggestedFilename); // 'report.pdf'
 // Returns: { url, suggestedFilename, path }
 
 // Arm pattern: wait for next download (call before triggering)
-const dlPromise = page.waitForDownload({ path: '/tmp/file.pdf' });
+const dlPromise = page.waitForDownload({ path: join(DEFAULT_DOWNLOAD_DIR, 'file.pdf') });
 await page.click('e8'); // triggers download
 const dl = await dlPromise;
+
+// No path: saved in the managed downloads directory under a unique name
+const { path } = await page.waitForDownload();
 ```
+
+#### Output directories
+
+`download()`, `waitForDownload()` and `traceStop()` only write a path you choose inside the output directories set once with `allowedOutputRoots` in `BrowserClaw.launch()` or `BrowserClaw.connect()`. Without that option the only output directory is the managed downloads directory, `DEFAULT_DOWNLOAD_DIR`. A path anywhere else, including a relative one that resolves outside them, is rejected before anything is written.
+
+```typescript
+const browser = await BrowserClaw.launch({ allowedOutputRoots: ['/srv/exports'] });
+const page = await browser.currentPage();
+await page.download('e7', '/srv/exports/report.pdf');
+await page.traceStop('/srv/exports/trace.zip');
+```
+
+Each directory must already exist and must not be a symbolic link. An empty list allows no caller-chosen path. The per-call `allowedOutputRoots` option of the three methods can only narrow the configured directories for that call, never add to them. Listing directories replaces the default, so include `DEFAULT_DOWNLOAD_DIR` to keep it.
 
 ### Emulation
 
