@@ -857,7 +857,10 @@ export class CrawlPage {
     });
   }
 
-  /** Click a ref and complete its file chooser as one operation. */
+  /**
+   * Click a ref and complete its file chooser as one operation.
+   * Throws without sending files when the chooser is opened by a document whose origin was not in the page before the click.
+   */
   async upload(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
     assertKnownOptions('page.upload', ref, paths, opts);
     return uploadViaPlaywright({
@@ -948,6 +951,9 @@ export class CrawlPage {
    *      is armed. Only then is it safe to trigger the picker.
    *   2. The returned `done` promise resolves after the files have been set on
    *      the chooser (or rejects on timeout or invalid paths).
+   *
+   * Files go only to a chooser opened by a document whose origin was in the page
+   * when the upload was armed; any other chooser is dismissed and `done` rejects.
    *
    * The outer await closes a previously-present race where the listener was
    * registered after `armFileUpload` had already returned to the caller.

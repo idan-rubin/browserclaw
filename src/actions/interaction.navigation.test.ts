@@ -56,7 +56,7 @@ function fixture(
   chooserOnly = false,
   requestUrl = 'http://169.254.169.254/latest/meta-data/',
 ) {
-  const frame = {};
+  const frame = { url: () => 'about:blank', parentFrame: () => null };
   const sent = vi.fn();
   const preserved = vi.fn();
   const fence = createFakeNavigationFence({ url: () => page.url() });
@@ -66,10 +66,12 @@ function fixture(
     else if (outcome.errorReason === 'Aborted') preserved();
     await afterDispatch?.();
   });
-  const chooser = { setFiles: dispatch, element: () => null };
+  const input = { ownerFrame: () => Promise.resolve(frame), evaluate: () => Promise.resolve() };
+  const chooser = { setFiles: dispatch, element: () => input };
   const page = Object.assign(new EventEmitter(), {
     url: (): string => 'about:blank',
     mainFrame: () => frame,
+    frames: () => [frame],
     isClosed: () => false,
     context: () => ({ newCDPSession: fence.newCDPSession }),
     waitForFunction: async () => {

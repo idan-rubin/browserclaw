@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import type { Locator, Page } from 'playwright-core';
+import type { Frame, Locator, Page } from 'playwright-core';
 
 import {
   getPageForTargetId,
@@ -1050,6 +1050,14 @@ export async function uploadViaPlaywright(
   }
 }
 
+function documentOrigin(frame: Frame): string {
+  const url = frame.url();
+  const origin = URL.canParse(url) ? new URL(url).origin : 'null';
+  if (origin !== 'null') return origin;
+  const parent = frame.parentFrame();
+  return parent ? documentOrigin(parent) : url;
+}
+
 async function armFileChooserUpload(
   opts: FileChooserUploadOptions,
   clickRef?: string,
@@ -1098,6 +1106,7 @@ async function armFileChooserUpload(
           }),
         );
         void fileChooserPromise.catch(() => undefined);
+        const armedOrigins = new Set(page.frames().map(documentOrigin));
         markArmed();
         if (clickRef !== undefined) {
           await lifetime.run(
@@ -1116,6 +1125,16 @@ async function armFileChooserUpload(
         if (opts.paths === undefined || opts.paths.length === 0) {
           await dismiss();
           return;
+        }
+
+        const input = fileChooser.element();
+        const owner = await lifetime.run(input.ownerFrame());
+        assertCurrent();
+        if (owner === null || !armedOrigins.has(documentOrigin(owner))) {
+          await dismiss();
+          throw new Error(
+            'armFileUpload: the file chooser was opened by a document that was not in the page when the upload was armed. No file was sent.',
+          );
         }
 
         let resolvedFiles: Awaited<ReturnType<typeof resolveUploadFiles>>;
@@ -1147,15 +1166,10 @@ async function armFileChooserUpload(
               assertCurrent();
 
               try {
-                const input =
-                  typeof fileChooser.element === 'function' ? await Promise.resolve(fileChooser.element()) : null;
-                assertCurrent();
-                if (input !== null) {
-                  await input.evaluate((el: Element) => {
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                  });
-                }
+                await input.evaluate((el: Element) => {
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                });
               } catch (e: unknown) {
                 lifetime.assertCurrent();
                 console.warn(
