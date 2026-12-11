@@ -176,19 +176,21 @@ export function cdpEndpointAuthority(url: string): string {
   return `${usesTls ? 'tls' : 'plain'}://${parsed.hostname}:${port}`;
 }
 
+function keepsConfiguredCdpAuthority(discoveredUrl: string, configuredUrl: string): boolean {
+  try {
+    return cdpEndpointAuthority(discoveredUrl) === cdpEndpointAuthority(configuredUrl);
+  } catch {
+    return false;
+  }
+}
+
 function assertDiscoveredCdpEndpointMatchesConfigured(
   discoveredUrl: string,
   configuredUrl: string,
   ssrfPolicy?: SsrfPolicy,
 ): void {
   if (allowsDiscoveredCdpAuthorityChange(ssrfPolicy)) return;
-  let matches: boolean;
-  try {
-    matches = cdpEndpointAuthority(discoveredUrl) === cdpEndpointAuthority(configuredUrl);
-  } catch {
-    matches = false;
-  }
-  if (matches) return;
+  if (keepsConfiguredCdpAuthority(discoveredUrl, configuredUrl)) return;
   throw new BrowserCdpEndpointBlockedError(
     'CDP endpoint blocked: discovered CDP endpoint changed configured authority',
   );
@@ -201,7 +203,8 @@ export interface CdpEndpointSourceOptions {
 }
 
 /**
- * Validate a CDP endpoint URL against an SSRF policy. No-op without a policy.
+ * Validate a CDP endpoint URL against an SSRF policy. No-op without a policy, except that a
+ * discovered endpoint on another authority than the configured one is held to the default policy.
  * Loopback hostnames (`localhost`, `127.0.0.1`, `[::1]`) are allowed by default
  * when no explicit `allowedHostnames` or `hostnameAllowlist` is provided.
  * To reach a non-loopback private/internal endpoint, add its hostname to
@@ -226,7 +229,12 @@ export async function resolveCdpEndpointPin(
 ): Promise<PinnedHostname | undefined> {
   if (options?.source === 'discovered' && options.configuredUrl !== undefined)
     assertDiscoveredCdpEndpointMatchesConfigured(cdpUrl, options.configuredUrl, ssrfPolicy);
-  if (!ssrfPolicy) return;
+  const leavesConfiguredAuthority =
+    options?.source === 'discovered' &&
+    options.configuredUrl !== undefined &&
+    !keepsConfiguredCdpAuthority(cdpUrl, options.configuredUrl);
+  const policy = ssrfPolicy ?? (leavesConfiguredAuthority ? {} : undefined);
+  if (!policy) return;
   let parsed: URL;
   try {
     parsed = new URL(cdpUrl);
@@ -238,14 +246,14 @@ export async function resolveCdpEndpointPin(
     throw new BrowserCdpEndpointBlockedError('CDP endpoint blocked: unsupported protocol (use http/https/ws/wss)');
   }
   const isLoopback = isCdpLoopbackHostname(parsed.hostname.replace(/\.+$/, ''));
-  const hasExplicitAllowlist = hasExplicitCdpAllowlist(ssrfPolicy);
+  const hasExplicitAllowlist = hasExplicitCdpAllowlist(policy);
   const effectivePolicy =
     isLoopback && !hasExplicitAllowlist && options?.source !== 'discovered'
       ? {
-          ...ssrfPolicy,
-          allowedHostnames: Array.from(new Set([...(ssrfPolicy.allowedHostnames ?? []), parsed.hostname])),
+          ...policy,
+          allowedHostnames: Array.from(new Set([...(policy.allowedHostnames ?? []), parsed.hostname])),
         }
-      : ssrfPolicy;
+      : policy;
   try {
     return await resolvePinnedHostnameWithPolicy(parsed.hostname, { policy: effectivePolicy, signal });
   } catch (error) {
@@ -640,6 +648,22 @@ function matchesHostnameAllowlist(hostname: string, allowlist: string[]): boolea
   return allowlist.some((pattern) => isHostnameAllowedByPattern(hostname, pattern));
 }
 
+function ipAddressKey(raw: string): string | undefined {
+  const parsed = parseLooseIpAddress(raw);
+  if (!parsed) return;
+  const embedded = parsed.kind() === 'ipv6' ? extractEmbeddedIpv4FromIpv6(parsed as ipaddr.IPv6) : undefined;
+  return (embedded ?? parsed).toNormalizedString();
+}
+
+function matchesHostnameBlocklist(hostnameOrAddress: string, blocklist: string[]): boolean {
+  const addressKey = ipAddressKey(hostnameOrAddress);
+  return blocklist.some(
+    (pattern) =>
+      isHostnameAllowedByPattern(hostnameOrAddress, pattern) ||
+      (addressKey !== undefined && ipAddressKey(pattern) === addressKey),
+  );
+}
+
 function isIpLiteralHostname(hostname: string): boolean {
   return isIP(normalizeHostname(hostname)) !== 0;
 }
@@ -737,6 +761,7 @@ export function createPinnedLookup(params: {
 // ── DNS Resolution Cache (short-lived) ──
 
 const DNS_CACHE_TTL_MS = 30_000;
+const DNS_LOOKUP_TIMEOUT_MS = 10_000;
 const MAX_DNS_CACHE_SIZE = 100;
 const dnsCache = new Map<string, { result: PinnedHostname; expiresAt: number }>();
 
@@ -807,11 +832,8 @@ export async function resolvePinnedHostnameWithPolicy(
   const isExplicitlyAllowed = allowedHostnames.has(normalized);
   const skipPrivateNetworkChecks = allowPrivateNetwork || isExplicitlyAllowed;
 
-  if (
-    normalizeHostnameAllowlist(params.policy?.blockedHostnames).some((pattern) =>
-      isHostnameAllowedByPattern(normalized, pattern),
-    )
-  ) {
+  const blockedHostnames = normalizeHostnameAllowlist(params.policy?.blockedHostnames);
+  if (matchesHostnameBlocklist(normalized, blockedHostnames)) {
     throw new InvalidBrowserNavigationUrlError(
       `Navigation blocked: hostname "${hostname}" is in the configured blocklist.`,
     );
@@ -838,12 +860,13 @@ export async function resolvePinnedHostnameWithPolicy(
   if (cached) return cached;
 
   const lookupFn = params.lookupFn ?? dnsLookup;
+  const lookupDeadline = AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS);
   let results: { address: string; family: number }[];
   try {
-    results = (await runAbortablePreflight(() => lookupFn(normalized, { all: true }), params.signal)) as unknown as {
-      address: string;
-      family: number;
-    }[];
+    results = (await runAbortablePreflight(
+      () => lookupFn(normalized, { all: true }),
+      params.signal ? AbortSignal.any([params.signal, lookupDeadline]) : lookupDeadline,
+    )) as unknown as { address: string; family: number }[];
   } catch {
     params.signal?.throwIfAborted();
     throw new InvalidBrowserNavigationUrlError(
@@ -858,11 +881,17 @@ export async function resolvePinnedHostnameWithPolicy(
     );
   }
 
+  if (results.some((r) => matchesHostnameBlocklist(r.address, blockedHostnames))) {
+    throw new InvalidBrowserNavigationUrlError(
+      `Navigation blocked: hostname "${hostname}" resolves to an address in the configured blocklist.`,
+    );
+  }
+
   if (!skipPrivateNetworkChecks) {
     for (const r of results) {
       if (isBlockedHostnameOrIp(r.address, params.policy)) {
         throw new InvalidBrowserNavigationUrlError(
-          `Navigation to internal/loopback address blocked: "${hostname}" resolves to "${r.address}". ssrfPolicy.dangerouslyAllowPrivateNetwork is false (strict mode).`,
+          `Navigation to internal/loopback address blocked: "${hostname}" resolves to an internal address. ssrfPolicy.dangerouslyAllowPrivateNetwork is false (strict mode).`,
         );
       }
     }
@@ -872,22 +901,22 @@ export async function resolvePinnedHostnameWithPolicy(
     for (const r of results) {
       if (isUnspecifiedIpAddressIncludingEmbeddedIpv4(r.address)) {
         throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to an unspecified address "${r.address}".`,
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to an unspecified address.`,
         );
       }
       if (!loopbackAllowed && isLoopbackIpAddressIncludingEmbeddedIpv4(r.address)) {
         throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a loopback address "${r.address}".`,
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a loopback address.`,
         );
       }
       if (isCloudMetadataOrLinkLocalAddress(r.address)) {
         throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a cloud-metadata/link-local address "${r.address}".`,
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a cloud-metadata/link-local address.`,
         );
       }
       if (isBlockedTrustedResolvedIpv6Address(r.address)) {
         throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a special-use IPv6 address "${r.address}".`,
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a special-use IPv6 address.`,
         );
       }
     }

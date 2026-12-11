@@ -2258,13 +2258,25 @@ describe('security.ts', () => {
       ).resolves.toBeDefined();
     });
 
-    it('does not enforce discovered-authority matching without a policy', async () => {
-      await expect(
-        assertCdpEndpointAllowed('ws://192.168.1.100:9222/devtools/browser/abc', undefined, {
-          source: 'discovered',
-          configuredUrl: 'http://127.0.0.1:9222',
-        }),
-      ).resolves.toBeUndefined();
+    it('holds a discovered endpoint on another authority to the default policy when none is passed', async () => {
+      const configuredUrl = 'http://192.168.1.50:9222';
+      for (const discoveredUrl of [
+        'ws://192.168.1.100:9222/devtools/browser/abc',
+        'ws://192.168.1.50:6379/devtools/browser/abc',
+        'ws://169.254.169.254/devtools/browser/abc',
+      ]) {
+        await expect(
+          assertCdpEndpointAllowed(discoveredUrl, undefined, { source: 'discovered', configuredUrl }),
+        ).rejects.toThrow(BrowserCdpEndpointBlockedError);
+      }
+      for (const discoveredUrl of [
+        'ws://192.168.1.50:9222/devtools/browser/abc',
+        'ws://93.184.216.34:9222/devtools/browser/abc',
+      ]) {
+        await expect(
+          assertCdpEndpointAllowed(discoveredUrl, undefined, { source: 'discovered', configuredUrl }),
+        ).resolves.toBeUndefined();
+      }
     });
 
     it('does not enforce discovered-authority matching when private network is allowed', async () => {
@@ -2494,6 +2506,62 @@ describe('OpenClaw 2026.9.6 SSRF hardening', () => {
         policy: { allowedHostnames: [hostname] },
       }),
     ).rejects.toThrow('special-use IPv6');
+  });
+
+  it.each(['127.0.0.1', '::ffff:127.0.0.1', '2130706433', '0x7f.0.0.1'])(
+    'matches a blocked address written as %s',
+    async (hostname) => {
+      await expect(
+        resolvePinnedHostnameWithPolicy(hostname, {
+          lookupFn: mockLoopbackLookup(),
+          policy: { ...PERMISSIVE_POLICY, blockedHostnames: ['127.0.0.1'] },
+        }),
+      ).rejects.toThrow('configured blocklist');
+    },
+  );
+
+  it('blocks a hostname that resolves to a blocked address', async () => {
+    const hostname = `alias-${randomUUID()}.example`;
+    for (const blocked of ['10.0.0.5', '::ffff:10.0.0.5']) {
+      await expect(
+        resolvePinnedHostnameWithPolicy(hostname, {
+          lookupFn: mockPrivateLookup(),
+          policy: { ...PERMISSIVE_POLICY, blockedHostnames: [blocked] },
+        }),
+      ).rejects.toThrow('resolves to an address in the configured blocklist');
+    }
+    await expect(
+      resolvePinnedHostnameWithPolicy(hostname, {
+        lookupFn: mockPrivateLookup(),
+        policy: { ...PERMISSIVE_POLICY, blockedHostnames: ['10.0.0.6'] },
+      }),
+    ).resolves.toMatchObject({ addresses: ['10.0.0.5'] });
+  });
+
+  it('keeps the resolved address out of the denial message', async () => {
+    const hostname = `internal-${randomUUID()}.example`;
+    const denial = await resolvePinnedHostnameWithPolicy(hostname, {
+      lookupFn: mockPrivateLookup(),
+      policy: STRICT_POLICY,
+    }).catch((error: unknown) => error);
+    expect(denial).toBeInstanceOf(InvalidBrowserNavigationUrlError);
+    expect((denial as Error).message).toContain('resolves to an internal address');
+    expect((denial as Error).message).not.toContain('10.0.0.5');
+  });
+
+  it('gives up on a DNS lookup that never answers', async () => {
+    const deadline = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort());
+    try {
+      await expect(
+        resolvePinnedHostnameWithPolicy(`slow-${randomUUID()}.example`, {
+          lookupFn: (() => new Promise(() => undefined)) as unknown as LookupFn,
+          policy: STRICT_POLICY,
+        }),
+      ).rejects.toThrow('unable to resolve');
+      expect(deadline).toHaveBeenCalledWith(10_000);
+    } finally {
+      deadline.mockRestore();
+    }
   });
 
   it('makes the blocklist override exemptions and previously cached DNS results', async () => {

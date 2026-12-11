@@ -39,7 +39,10 @@ export interface SsrfPolicy {
    * `dangerouslyAllowPrivateNetwork: true`.
    */
   hostnameAllowlist?: string[];
-  /** Hostname patterns to deny (supports `*.example.com`); takes precedence over all private-network exemptions. */
+  /**
+   * Hostname patterns (supports `*.example.com`) or IP addresses to deny. An address also denies every
+   * hostname that resolves to it. Takes precedence over all private-network exemptions.
+   */
   blockedHostnames?: string[];
   /**
    * Require every navigation to target an IP-literal URL, an exact `allowedHostnames`
