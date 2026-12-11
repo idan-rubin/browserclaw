@@ -135,6 +135,8 @@ import type {
   RunTelemetry,
 } from './types.js';
 
+const LAUNCHED_BROWSER_EXITED_MESSAGE = 'The browser this handle launched has exited.';
+
 // Adapted from ego lite (MIT): src/page-model.ts
 function validateSnapshotScope(opts: SnapshotOptions = {}): SnapshotScope {
   const { root, scope } = opts;
@@ -2260,6 +2262,13 @@ export class BrowserClaw {
       const cdpUrl = `http://127.0.0.1:${String(chrome.cdpPort)}`;
       const lease = acquireBrowserConnectionLease(cdpUrl, {});
       releaseConnectionOnLaunchFailure = lease.release;
+      // Once the launched browser is gone, its port can belong to any other local process.
+      const releaseOnExit = (): void => {
+        void lease.release(LAUNCHED_BROWSER_EXITED_MESSAGE).catch(() => undefined);
+      };
+      chrome.proc.once('exit', releaseOnExit);
+      if (chrome.proc.exitCode !== null || chrome.proc.signalCode !== null)
+        throw new Error(LAUNCHED_BROWSER_EXITED_MESSAGE);
       /* eslint-disable @typescript-eslint/no-deprecated -- backward-compat bridge for allowInternal */
       const ssrfPolicy =
         opts.allowInternal === true ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true } : opts.ssrfPolicy;
