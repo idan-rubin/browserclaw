@@ -37,20 +37,21 @@ describe('connectBrowser discovery under a strict policy', () => {
     }
   });
 
-  it('control: without a policy the advertised endpoint is dialed', async () => {
+  it('never dials a discovered endpoint on another local port when no policy is provided', async () => {
     const advertised = await startTcpSink();
     advertised.release();
     const cdp = await startFakeCdpServer({
       versionWsUrl: () => `ws://127.0.0.1:${String(advertised.port)}/devtools/browser/x`,
     });
     try {
-      await expect(connectBrowser(cdp.httpUrl)).rejects.toThrow();
-      expect(advertised.connections).toBeGreaterThan(0);
+      await expect(connectBrowser(cdp.httpUrl)).rejects.toThrow(BrowserCdpEndpointBlockedError);
+      await sleep(50);
+      expect(advertised.connections).toBe(0);
     } finally {
       await cdp.close();
       await advertised.close();
     }
-  }, 20_000);
+  });
 });
 
 describe('acquireBrowserConnectionLease release', () => {
