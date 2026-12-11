@@ -183,7 +183,7 @@ const browser = await BrowserClaw.launch({
   url: 'https://demo.playwright.dev/todomvc', // navigate initial tab (no extra tabs)
   headless: false, // default: false (visible window)
   executablePath: '...', // optional: specific browser path
-  cdpPort: 9222, // default: first free of 9222-9226, 9229; a busy explicit port throws
+  cdpPort: 9222, // default: a free port picked by the OS; a busy explicit port throws
   noSandbox: false, // default: false (set true for Docker/CI)
   ignoreHTTPSErrors: false, // default: false (set true for expired local dev certs)
   userDataDir: '...', // optional: custom user data directory
@@ -251,6 +251,8 @@ Pass `isolated: true` (or `isolated: 'some-label'`) to launch in a dedicated per
 For a stable, shared profile across runs (persistent login state, preserved history), omit `isolated` and use `profileName` / `userDataDir` instead. Browserclaw disables network prediction in its managed profiles. An explicit `userDataDir` retains its existing prediction preference, so Chrome may perform speculative networking outside page-request guards.
 
 #### Stale-lock recovery (persistent profiles)
+
+`launch()` binds Chrome's debugging port to loopback on a port the operating system picks, unless you pass `cdpPort`, and connects only to the endpoint that the browser it started reports. `connect()` auto-discovery therefore finds a launched browser only if it was given one of the common ports. The debugging port has no authentication: while the browser runs, any process on the same machine that finds the port can control it.
 
 When a launch fails because Chrome reports the profile is in use by another process, browserclaw removes the `Singleton*` lock files and retries once — unless the lock is held by a live process on the same machine, in which case the launch fails so the running browser is left alone. A lock recorded under a different hostname is treated as stale: that's the normal state after a container restart with a persisted profile volume, where each run gets a fresh hostname and the old lock would otherwise block launches forever. The trade-off is deliberate and worth knowing: sharing one **live** profile directory across machines or containers (e.g. over a network filesystem) is unsupported — cross-host liveness can't be verified, so recovery will usurp the other session's lock. A warning is logged whenever locks are removed.
 

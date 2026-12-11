@@ -111,7 +111,7 @@ export interface LaunchOptions {
   headless?: boolean;
   /** Path to a specific browser executable. Auto-detected if omitted. */
   executablePath?: string;
-  /** CDP port to use; launch throws if it is already in use. Default: the first free port of 9222-9226 and 9229 */
+  /** CDP port to use; launch throws if it is already in use. Default: a free port picked by the operating system */
   cdpPort?: number;
   /** Disable Chrome's sandbox (needed in some Docker/CI environments). Default: `false` */
   noSandbox?: boolean;
