@@ -436,7 +436,7 @@ export class CrawlPage {
    *
    * @param x - X coordinate in pixels
    * @param y - Y coordinate in pixels
-   * @param opts - Click options (button, clickCount up to 100, delayMs)
+   * @param opts - Click options (button, clickCount up to 100, delayMs up to 5000)
    *
    * @example
    * ```ts
@@ -1007,7 +1007,7 @@ export class CrawlPage {
    * Uses Playwright's key names. Supports combinations with `+`.
    *
    * @param key - Key to press (e.g. `'Enter'`, `'Tab'`, `'Control+a'`, `'Meta+c'`)
-   * @param opts - Options (delayMs: hold time between keydown and keyup)
+   * @param opts - Options (delayMs: hold time between keydown and keyup, up to 5000)
    *
    * @example
    * ```ts

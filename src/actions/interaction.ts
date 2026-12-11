@@ -133,13 +133,17 @@ export async function mouseClickViaPlaywright(opts: {
 }): Promise<ActionReceipt> {
   if (opts.clickCount !== undefined && opts.clickCount > MAX_MOUSE_CLICK_COUNT)
     throw new Error(`clickCount must be at most ${String(MAX_MOUSE_CLICK_COUNT)}`);
+  const delay =
+    opts.delayMs === undefined
+      ? undefined
+      : resolveBoundedDelayMs(opts.delayMs, 'mouseClick delayMs', MAX_CLICK_DELAY_MS);
   opts.signal?.throwIfAborted();
   const page = await getRestoredPageForTarget(opts);
   return await runGuardedInput(page, { ...opts, fileChooser: 'mouseClick' }, async () => {
     await page.mouse.click(opts.x, opts.y, {
       button: opts.button,
       clickCount: opts.clickCount,
-      delay: opts.delayMs,
+      delay,
     });
   });
 }
