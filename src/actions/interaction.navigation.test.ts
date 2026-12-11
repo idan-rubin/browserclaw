@@ -186,6 +186,26 @@ describe('new mutation navigation guard call sites', () => {
     expect(dispatch).toHaveBeenCalledOnce();
   });
 
+  it('matches a wildcard url wait without regex backtracking', async () => {
+    const { page } = fixture();
+    const waitForURL = vi.fn().mockResolvedValue(undefined);
+    Object.assign(page, { waitForURL });
+    const policy = { dangerouslyAllowPrivateNetwork: true };
+    await waitForViaPlaywright({ ...options(policy), url: '**/checkout/*' });
+    const matcher = waitForURL.mock.calls[0]?.[0] as (url: URL) => boolean;
+    expect(matcher(new URL('https://shop.example/checkout/success'))).toBe(true);
+    expect(matcher(new URL('https://shop.example/cart'))).toBe(false);
+
+    await waitForViaPlaywright({ ...options(policy), url: `${'*a'.repeat(28)}b` });
+    const adversarial = waitForURL.mock.calls[1]?.[0] as (url: URL) => boolean;
+    const started = Date.now();
+    expect(adversarial(new URL(`https://shop.example/${'a'.repeat(2000)}`))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1000);
+
+    await waitForViaPlaywright({ ...options(policy), url: 'https://shop.example/cart' });
+    expect(waitForURL.mock.calls[2]?.[0]).toBe('https://shop.example/cart');
+  });
+
   it('saves to the literal path it validated instead of a trimmed one', async () => {
     const { mkdtemp, readFile, rm, stat, writeFile } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');

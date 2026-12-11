@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import type { Frame, JSHandle } from 'playwright-core';
 
+import { matchUrlPattern } from '../capture/url-pattern.js';
 import { pendingRequestsForState } from '../cdp-network-log.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, resolveBoundedDelayMs } from '../connection.js';
 import { LoadStateTimeoutError } from '../errors.js';
@@ -198,9 +199,11 @@ export async function waitForViaPlaywright(
     }
     const url = typeof opts.url === 'string' ? opts.url.trim() : opts.url;
     if (url !== undefined && url !== '') {
+      const matcher =
+        typeof url === 'string' && url.includes('*') ? (current: URL) => matchUrlPattern(url, current.href) : url;
       await step(async () => {
         try {
-          await page.waitForURL(url, waitOptions());
+          await page.waitForURL(matcher, waitOptions());
         } catch (error) {
           if (!isTimeoutError(error) || opts.signal?.aborted === true) throw error;
           throw urlWaitTimeoutError(url, page.url(), totalTimeout, error);
