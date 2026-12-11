@@ -639,7 +639,8 @@ const jpeg = await page.screenshot({ type: 'jpeg' }); // JPEG format
 const noTimeout = await page.screenshot({ timeoutMs: 0 }); // disable the default 20s screenshot timeout
 
 // PDF
-const pdf = await page.pdf(); // PDF export (headless only)
+const pdf = await page.pdf(); // PDF export (headless only); allows 30s and 64 MiB by default
+const large = await page.pdf({ timeoutMs: 60000, maxBytes: 256 * 1024 * 1024 });
 
 // Labeled screenshot — numbered badges on each ref for visual debugging
 const { buffer, labels, skipped } = await page.screenshotWithLabels(['e1', 'e2', 'e3']);
@@ -727,6 +728,7 @@ const values = await page.storageGet('local');
 const token = await page.storageGet('local', 'authToken');
 await page.storageSet('local', 'key', 'value');
 await page.storageClear('session');
+await page.storageGet('local', undefined, { timeoutMs: 15000 }); // storage calls allow the page 8s by default
 ```
 
 ### Downloads

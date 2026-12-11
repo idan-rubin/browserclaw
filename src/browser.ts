@@ -1303,14 +1303,24 @@ export class CrawlPage {
   /**
    * Export the page as a PDF.
    *
-   * Only works in headless mode.
+   * Only works in headless mode. Throws when the export takes longer than
+   * `timeoutMs` or the document is larger than `maxBytes`.
    *
+   * @param opts - Options (timeoutMs, maxBytes)
    * @returns PDF document as a Buffer
    */
-  async pdf(): Promise<Buffer> {
+  async pdf(opts?: {
+    /** Time allowed for the export in milliseconds. Default: `30000` (500–120000) */
+    timeoutMs?: number;
+    /** Largest PDF to return, in bytes. Default: `67108864` (64 MiB) */
+    maxBytes?: number;
+  }): Promise<Buffer> {
+    assertKnownOptions('page.pdf', opts);
     const result = await pdfViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
+      timeoutMs: opts?.timeoutMs,
+      maxBytes: opts?.maxBytes,
       ssrfPolicy: this.ssrfPolicy,
     });
     return result.buffer;
@@ -1600,14 +1610,24 @@ export class CrawlPage {
    *
    * @param kind - `'local'` for localStorage, `'session'` for sessionStorage
    * @param key - Optional specific key to retrieve (returns all if omitted)
+   * @param opts - Options (timeoutMs)
    * @returns Key-value map of storage entries
    */
-  async storageGet(kind: StorageKind, key?: string): Promise<Record<string, string>> {
+  async storageGet(
+    kind: StorageKind,
+    key?: string,
+    opts?: {
+      /** Time allowed for the page to answer in milliseconds. Default: `8000` (500–60000) */
+      timeoutMs?: number;
+    },
+  ): Promise<Record<string, string>> {
+    assertKnownOptions('page.storageGet', kind, key, opts);
     const result = await storageGetViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       kind,
       key,
+      timeoutMs: opts?.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
     });
     return result.values;
@@ -1619,14 +1639,25 @@ export class CrawlPage {
    * @param kind - `'local'` for localStorage, `'session'` for sessionStorage
    * @param key - Storage key
    * @param value - Storage value
+   * @param opts - Options (timeoutMs)
    */
-  async storageSet(kind: StorageKind, key: string, value: string): Promise<void> {
+  async storageSet(
+    kind: StorageKind,
+    key: string,
+    value: string,
+    opts?: {
+      /** Time allowed for the page to answer in milliseconds. Default: `8000` (500–60000) */
+      timeoutMs?: number;
+    },
+  ): Promise<void> {
+    assertKnownOptions('page.storageSet', kind, key, value, opts);
     return storageSetViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       kind,
       key,
       value,
+      timeoutMs: opts?.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
     });
   }
@@ -1635,12 +1666,21 @@ export class CrawlPage {
    * Clear all entries in localStorage or sessionStorage.
    *
    * @param kind - `'local'` for localStorage, `'session'` for sessionStorage
+   * @param opts - Options (timeoutMs)
    */
-  async storageClear(kind: StorageKind): Promise<void> {
+  async storageClear(
+    kind: StorageKind,
+    opts?: {
+      /** Time allowed for the page to answer in milliseconds. Default: `8000` (500–60000) */
+      timeoutMs?: number;
+    },
+  ): Promise<void> {
+    assertKnownOptions('page.storageClear', kind, opts);
     return storageClearViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       kind,
+      timeoutMs: opts?.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
     });
   }

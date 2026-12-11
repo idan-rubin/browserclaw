@@ -67,6 +67,44 @@ describe.each(captures)('%s document admission', (_name, capture) => {
   );
 });
 
+describe('PDF limits', () => {
+  it('refuses a document over the requested size and returns one within it', async () => {
+    const { render } = fixture();
+    render.mockResolvedValue(Buffer.alloc(11));
+    await expect(pdfViaPlaywright({ cdpUrl, maxBytes: 10 })).rejects.toThrow('PDF is 11 bytes, over the 10 byte limit');
+    await expect(pdfViaPlaywright({ cdpUrl, maxBytes: 11 })).resolves.toMatchObject({ buffer: Buffer.alloc(11) });
+  });
+
+  it('caps a document at 64 MiB by default', async () => {
+    const { render } = fixture();
+    const limit = 64 * 1024 * 1024;
+    render.mockResolvedValueOnce({ byteLength: limit + 1 } as Buffer);
+    await expect(pdfViaPlaywright({ cdpUrl })).rejects.toThrow(`over the ${String(limit)} byte limit`);
+    const allowed = { byteLength: limit } as Buffer;
+    render.mockResolvedValueOnce(allowed);
+    await expect(pdfViaPlaywright({ cdpUrl })).resolves.toEqual({ buffer: allowed });
+  });
+
+  it('stops waiting for an export that never finishes', async () => {
+    const { page, render } = fixture();
+    render.mockReturnValue(new Promise<Buffer>(() => undefined));
+    vi.useFakeTimers();
+    try {
+      const byDefault = expect(pdfViaPlaywright({ cdpUrl })).rejects.toThrow('timed out');
+      const shortened = expect(pdfViaPlaywright({ cdpUrl, timeoutMs: 500 })).rejects.toThrow('timed out');
+      await vi.advanceTimersByTimeAsync(500);
+      await shortened;
+      expect(page.listenerCount('framenavigated')).toBe(2);
+      await vi.advanceTimersByTimeAsync(29500);
+      await byDefault;
+      expect(render).toHaveBeenCalledTimes(2);
+      expect(page.listenerCount('framenavigated')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 it('removes the original label overlay when an extension and its blob frame attach during capture', async () => {
   const { page, render, overlay } = fixture();
   mocks.bounds.mockResolvedValue({ x: 5, y: 5, width: 20, height: 20 });
