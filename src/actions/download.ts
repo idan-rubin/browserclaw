@@ -137,7 +137,6 @@ function createPageDownloadWaiter(
 }
 
 async function assertDownloadUrlAllowed(download: Download, cdpUrl: string, ssrfPolicy?: SsrfPolicy): Promise<void> {
-  if (!ssrfPolicy) return;
   await assertBrowserNavigationResultAllowed({
     url: download.url(),
     ...withBrowserNavigationPolicy(ssrfPolicy, {

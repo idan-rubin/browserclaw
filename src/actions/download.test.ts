@@ -213,7 +213,25 @@ describe('download URL validation before saving bytes', () => {
     expect(saveAs).not.toHaveBeenCalled();
   });
 
-  it('saves the same download when no policy is provided (control)', async () => {
+  it('rejects the same download when no policy is provided', async () => {
+    const { page, emit } = pageWithDownloadEmitter();
+    mockGetPageForTargetId.mockResolvedValue(page);
+    mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
+    mockBumpDownloadArmId.mockReturnValue(1);
+    mockNormalizeTimeoutMs.mockReturnValue(1000);
+    const saveAs = vi.fn(() => Promise.resolve());
+
+    const pending = waitForDownloadViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      path: '/tmp/browserclaw-download-validate.bin',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    emit({ url: () => 'data:text/plain,exfiltrated', suggestedFilename: () => 'file.bin', saveAs });
+    await expect(pending).rejects.toThrow('Navigation result blocked');
+    expect(saveAs).not.toHaveBeenCalled();
+  });
+
+  it('saves a public download when no policy is provided (control)', async () => {
     const { mkdtempSync, writeFileSync, existsSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
@@ -230,7 +248,7 @@ describe('download URL validation before saving bytes', () => {
       return Promise.resolve();
     });
     const fakeDownload = {
-      url: () => 'data:text/plain,exfiltrated',
+      url: () => 'http://93.184.216.34/file.bin',
       suggestedFilename: () => 'file.bin',
       saveAs,
     };
@@ -331,7 +349,7 @@ describe('download save deadline', () => {
         expect(page.listenerCount('download')).toBe(1);
       });
       page.emit('download', {
-        url: () => 'https://example.test/file',
+        url: () => 'https://93.184.216.34/file',
         suggestedFilename: () => 'file',
         cancel,
         saveAs: async (path: string) => {
@@ -379,7 +397,7 @@ describe('download save deadline', () => {
         expect(page.listenerCount('download')).toBe(2);
       });
       page.emit('download', {
-        url: () => 'https://example.com/file',
+        url: () => 'https://93.184.216.34/file',
         suggestedFilename: () => 'file',
         cancel,
         saveAs: (tempPath: string) => writeFile(tempPath, 'owned payload'),
@@ -421,7 +439,7 @@ describe('download save deadline', () => {
     const rejected = expect(pending).rejects.toThrow('Timeout waiting for download');
     await new Promise((resolve) => setTimeout(resolve, 0));
     emit?.({
-      url: () => 'https://example.com/file',
+      url: () => 'https://93.184.216.34/file',
       suggestedFilename: () => 'file',
       cancel,
       saveAs: (tempPath: string) =>
@@ -589,7 +607,7 @@ describe('waitForDownloadViaPlaywright — no-path default location', () => {
 
     const pending = waitForDownloadViaPlaywright({ cdpUrl: 'http://localhost:9222' });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    emit({ url: () => 'https://example.com/report.pdf', suggestedFilename: () => 'report.pdf', saveAs });
+    emit({ url: () => 'https://93.184.216.34/report.pdf', suggestedFilename: () => 'report.pdf', saveAs });
     const result = await pending;
 
     expect(result.path.startsWith(DEFAULT_DOWNLOAD_DIR)).toBe(true);
