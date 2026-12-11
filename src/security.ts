@@ -810,6 +810,72 @@ function cacheDnsResult(hostname: string, policy: SsrfPolicy | undefined, result
   }
 }
 
+function assertResolvedAddressesAllowed(hostname: string, addresses: string[], policy?: SsrfPolicy): void {
+  const normalized = normalizeHostname(hostname);
+  const allowPrivateNetwork = isPrivateNetworkAllowedByPolicy(policy);
+  const isExplicitlyAllowed = normalizeHostnameSet(policy?.allowedHostnames).has(normalized);
+  const blockedHostnames = normalizeHostnameAllowlist(policy?.blockedHostnames);
+
+  if (addresses.some((address) => matchesHostnameBlocklist(address, blockedHostnames))) {
+    throw new InvalidBrowserNavigationUrlError(
+      `Navigation blocked: hostname "${hostname}" resolves to an address in the configured blocklist.`,
+    );
+  }
+
+  if (!allowPrivateNetwork && !isExplicitlyAllowed) {
+    for (const address of addresses) {
+      if (isBlockedHostnameOrIp(address, policy)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation to internal/loopback address blocked: "${hostname}" resolves to an internal address. ssrfPolicy.dangerouslyAllowPrivateNetwork is false (strict mode).`,
+        );
+      }
+    }
+  } else if (isExplicitlyAllowed && !allowPrivateNetwork) {
+    // Private IPs may be allow-listed on purpose; unspecified/metadata/link-local/loopback never are (DNS rebinding).
+    const loopbackAllowed = isExplicitLoopbackHostname(normalized);
+    for (const address of addresses) {
+      if (isUnspecifiedIpAddressIncludingEmbeddedIpv4(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to an unspecified address.`,
+        );
+      }
+      if (!loopbackAllowed && isLoopbackIpAddressIncludingEmbeddedIpv4(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a loopback address.`,
+        );
+      }
+      if (isCloudMetadataOrLinkLocalAddress(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a cloud-metadata/link-local address.`,
+        );
+      }
+      if (isBlockedTrustedResolvedIpv6Address(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a special-use IPv6 address.`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Assert that the address a URL's host was actually reached at is allowed under the given SSRF policy.
+ * Holds a connected address to the same checks as a DNS answer for that host.
+ */
+export function assertBrowserServerAddressAllowed(opts: {
+  url: string;
+  address: string;
+  ssrfPolicy?: SsrfPolicy;
+}): void {
+  let hostname: string;
+  try {
+    hostname = new URL(opts.url).hostname;
+  } catch {
+    throw new InvalidBrowserNavigationUrlError('Navigation blocked: server address belongs to an invalid URL.');
+  }
+  assertResolvedAddressesAllowed(hostname, [normalizeHostname(opts.address)], opts.ssrfPolicy);
+}
+
 /**
  * Resolve DNS for a hostname and validate resolved addresses against SSRF policy.
  * Returns a PinnedHostname with pre-resolved addresses and a pinned lookup function.
@@ -881,46 +947,11 @@ export async function resolvePinnedHostnameWithPolicy(
     );
   }
 
-  if (results.some((r) => matchesHostnameBlocklist(r.address, blockedHostnames))) {
-    throw new InvalidBrowserNavigationUrlError(
-      `Navigation blocked: hostname "${hostname}" resolves to an address in the configured blocklist.`,
-    );
-  }
-
-  if (!skipPrivateNetworkChecks) {
-    for (const r of results) {
-      if (isBlockedHostnameOrIp(r.address, params.policy)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation to internal/loopback address blocked: "${hostname}" resolves to an internal address. ssrfPolicy.dangerouslyAllowPrivateNetwork is false (strict mode).`,
-        );
-      }
-    }
-  } else if (isExplicitlyAllowed && !allowPrivateNetwork) {
-    // Private IPs may be allow-listed on purpose; unspecified/metadata/link-local/loopback never are (DNS rebinding).
-    const loopbackAllowed = isExplicitLoopbackHostname(normalized);
-    for (const r of results) {
-      if (isUnspecifiedIpAddressIncludingEmbeddedIpv4(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to an unspecified address.`,
-        );
-      }
-      if (!loopbackAllowed && isLoopbackIpAddressIncludingEmbeddedIpv4(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a loopback address.`,
-        );
-      }
-      if (isCloudMetadataOrLinkLocalAddress(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a cloud-metadata/link-local address.`,
-        );
-      }
-      if (isBlockedTrustedResolvedIpv6Address(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a special-use IPv6 address.`,
-        );
-      }
-    }
-  }
+  assertResolvedAddressesAllowed(
+    hostname,
+    results.map((r) => r.address),
+    params.policy,
+  );
 
   const addresses = dedupeAndPreferIpv4(results);
   if (addresses.length === 0) {

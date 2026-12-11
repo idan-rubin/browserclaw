@@ -1385,6 +1385,9 @@ export class CrawlPage {
   /**
    * Wait for a network response matching a URL pattern and return its body.
    *
+   * Throws when the response, a redirect hop before it, or the address that served it
+   * is outside the navigation policy.
+   *
    * @param url - URL string or pattern to match
    * @param opts - Options (timeoutMs, maxChars)
    * @returns Response body, status, headers, and truncation info
@@ -1416,6 +1419,9 @@ export class CrawlPage {
    *
    * Unlike `networkRequests()` which only captures metadata, this method captures
    * the full request body (POST data) and response body.
+   *
+   * Throws when the response, a redirect hop before it, or the address that served it
+   * is outside the navigation policy.
    *
    * @param url - URL string or pattern to match (supports `*` wildcards and substring matching)
    * @param opts - Options (method filter, timeoutMs, maxChars for response body)

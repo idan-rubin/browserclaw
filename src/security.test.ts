@@ -10,6 +10,7 @@ import {
   createPinnedLookup,
   resolvePinnedHostnameWithPolicy,
   assertBrowserNavigationAllowed,
+  assertBrowserServerAddressAllowed,
   assertCdpEndpointAllowed,
   scopeCdpPolicyToConfiguredEndpoint,
   BrowserCdpEndpointBlockedError,
@@ -2452,6 +2453,58 @@ describe('security.ts', () => {
         }),
       ).resolves.toBeUndefined();
     });
+  });
+});
+
+describe('assertBrowserServerAddressAllowed', () => {
+  const url = 'https://example.com/data';
+
+  it.each(['127.0.0.1', '[::1]', '10.0.0.5', '169.254.169.254'])('rejects a public host served from %s', (address) => {
+    expect(() => {
+      assertBrowserServerAddressAllowed({ url, address });
+    }).toThrow(InvalidBrowserNavigationUrlError);
+    expect(() => {
+      assertBrowserServerAddressAllowed({ url, address, ssrfPolicy: { dangerouslyAllowPrivateNetwork: false } });
+    }).toThrow('resolves to an internal address');
+  });
+
+  it('accepts a public serving address (control)', () => {
+    expect(() => {
+      assertBrowserServerAddressAllowed({ url, address: '93.184.216.34' });
+    }).not.toThrow();
+  });
+
+  it('accepts a private serving address when the policy allows private networks', () => {
+    expect(() => {
+      assertBrowserServerAddressAllowed({
+        url,
+        address: '127.0.0.1',
+        ssrfPolicy: { dangerouslyAllowPrivateNetwork: true },
+      });
+    }).not.toThrow();
+  });
+
+  it('accepts a private address for an allow-listed hostname but never loopback or metadata', () => {
+    const ssrfPolicy = { allowedHostnames: ['example.com'] };
+    expect(() => {
+      assertBrowserServerAddressAllowed({ url, address: '10.0.0.5', ssrfPolicy });
+    }).not.toThrow();
+    expect(() => {
+      assertBrowserServerAddressAllowed({ url, address: '127.0.0.1', ssrfPolicy });
+    }).toThrow('resolves to a loopback address');
+    expect(() => {
+      assertBrowserServerAddressAllowed({ url, address: '169.254.169.254', ssrfPolicy });
+    }).toThrow('cloud-metadata/link-local');
+  });
+
+  it('rejects a serving address in the blocklist even when private networks are allowed', () => {
+    expect(() => {
+      assertBrowserServerAddressAllowed({
+        url,
+        address: '::ffff:10.0.0.5',
+        ssrfPolicy: { dangerouslyAllowPrivateNetwork: true, blockedHostnames: ['10.0.0.5'] },
+      });
+    }).toThrow('resolves to an address in the configured blocklist');
   });
 });
 
