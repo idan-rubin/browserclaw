@@ -167,6 +167,88 @@ describe('redactAiSnapshotFieldValues', () => {
     expect(isSensitive.mock.calls.map(([ref]) => ref)).toEqual(['e1', 'e5']);
   });
 
+  it('masks the name of every enclosing line that repeats a sensitive field value', async () => {
+    const table = [
+      '- table [ref=e1]:',
+      '  - rowgroup [ref=e2]:',
+      '    - row "Password hunter2" [ref=e3]:',
+      '      - cell "Password hunter2" [ref=e4]:',
+      '        - generic [ref=e5]: Password',
+      '        - textbox [ref=e6]: hunter2',
+      '    - row "City Lisbon" [ref=e7]:',
+      '      - cell "City Lisbon" [ref=e8]:',
+      '        - textbox [ref=e9]: Lisbon',
+      '    - row "Notes hunter2" [ref=e10]:',
+      '      - cell "Notes" [ref=e11]:',
+      '        - textbox [ref=e12]: 246810',
+      '    - row "Unbound orphan" [ref=e13]:',
+      '      - textbox: orphan',
+    ].join('\n');
+    const isSensitive = vi.fn((ref: string) => Promise.resolve(ref !== 'e9'));
+    expect((await redactAiSnapshotFieldValues(table, isSensitive)).split('\n')).toEqual([
+      '- table [ref=e1]:',
+      '  - rowgroup [ref=e2]:',
+      '    - row "[redacted]" [ref=e3]:',
+      '      - cell "[redacted]" [ref=e4]:',
+      '        - generic [ref=e5]: Password',
+      '        - textbox [ref=e6]: [redacted]',
+      '    - row "City Lisbon" [ref=e7]:',
+      '      - cell "City Lisbon" [ref=e8]:',
+      '        - textbox [ref=e9]: Lisbon',
+      '    - row "Notes hunter2" [ref=e10]:',
+      '      - cell "Notes" [ref=e11]:',
+      '        - textbox [ref=e12]: [redacted]',
+      '    - row "[redacted]" [ref=e13]:',
+      '      - textbox: [redacted]',
+    ]);
+  });
+
+  it('matches a quoted, escaped or respaced value against the enclosing name', async () => {
+    const printed = [
+      '- row "PIN 12: 34 \\"x\\"" [ref=e1]:',
+      '  - \'cell "PIN 12: 34 \\"x\\"" [ref=e2]\':',
+      '    - textbox "PIN" [ref=e3]: "12:  34 \\"x\\""',
+      '- cell "Code a b" [ref=e4]:',
+      '  - textbox [ref=e5]: "a\\x09b "',
+      '- cell /saved 4242/ [ref=e6]:',
+      '  - combobox [ref=e7]:',
+      '    - option "4242" [selected]',
+      '- cell "Reset 246 810" [ref=e8]:',
+      '  - textbox [ref=e9]:',
+      '    - paragraph [ref=e10]: "246"',
+      '    - link "810" [ref=e11]',
+    ].join('\n');
+    expect((await redactAiSnapshotFieldValues(printed, () => Promise.resolve(true))).split('\n')).toEqual([
+      '- row "[redacted]" [ref=e1]:',
+      '  - cell "[redacted]" [ref=e2]:',
+      '    - textbox "PIN" [ref=e3]: [redacted]',
+      '- cell "[redacted]" [ref=e4]:',
+      '  - textbox [ref=e5]: [redacted]',
+      '- cell "[redacted]" [ref=e6]:',
+      '  - combobox [ref=e7]:',
+      '    - option "[redacted]" [selected]',
+      '- cell "[redacted]" [ref=e8]:',
+      '  - textbox [ref=e9]:',
+      '    - paragraph [ref=e10]: [redacted]',
+      '    - link "[redacted]" [ref=e11]',
+    ]);
+  });
+
+  it('control: keeps enclosing names when the sensitive field is empty or ordinary', async () => {
+    const printed = [
+      '- cell "Password" [ref=e1]:',
+      '  - textbox [ref=e2]: ""',
+      '- cell "City Lisbon" [ref=e3]:',
+      '  - textbox [ref=e4]: Lisbon',
+    ].join('\n');
+    expect((await redactAiSnapshotFieldValues(printed, (ref) => Promise.resolve(ref === 'e2'))).split('\n')).toEqual([
+      '- cell "Password" [ref=e1]:',
+      '  - textbox [ref=e2]: [redacted]',
+      '- cell "City Lisbon" [ref=e3]:',
+      '  - textbox [ref=e4]: Lisbon',
+    ]);
+  });
+
   it('control: leaves every value in place when no field is sensitive', async () => {
     const redacted = await redactAiSnapshotFieldValues(snapshot, () => Promise.resolve(false));
     expect(redacted).toBe(snapshot.replace('orphan-value', '[redacted]'));
@@ -454,6 +536,54 @@ describe('redactSensitiveAXNodeValues', () => {
       '[redacted]',
       'Hint',
       'Billed monthly',
+    ]);
+  });
+
+  it('masks the name of every node above a sensitive field that repeats what the field prints', async () => {
+    const nodes: AXNode[] = [
+      { nodeId: '1', childIds: ['2', '6'], role: { value: 'RootWebArea' }, name: { value: 'Checkout' } },
+      { nodeId: '2', childIds: ['3'], role: { value: 'row' }, name: { value: 'Card 4111  1111' } },
+      {
+        nodeId: '3',
+        childIds: ['4'],
+        role: { value: 'cell' },
+        name: { value: 'Card 4111 1111' },
+        description: { value: 'Saved 4111 1111' },
+      },
+      {
+        nodeId: '4',
+        childIds: ['5'],
+        backendDOMNodeId: 40,
+        role: { value: 'textbox' },
+        name: { value: 'Card' },
+        value: { value: ' 4111 1111' },
+      },
+      { nodeId: '5', role: { value: 'StaticText' }, name: { value: '4111 1111' } },
+      { nodeId: '6', childIds: ['7'], role: { value: 'cell' }, name: { value: 'City Lisbon' } },
+      {
+        nodeId: '7',
+        backendDOMNodeId: 70,
+        role: { value: 'textbox' },
+        name: { value: 'City' },
+        value: { value: 'Lisbon' },
+      },
+    ];
+    await redactSensitiveAXNodeValues(
+      session((backendNodeId) =>
+        Promise.resolve({
+          node: { nodeName: 'INPUT', attributes: backendNodeId === 40 ? ['autocomplete', 'cc-number'] : [] },
+        }),
+      ),
+      nodes,
+    );
+    expect(nodes.map((node) => [node.name?.value, node.value?.value, node.description?.value])).toEqual([
+      ['Checkout', undefined, undefined],
+      ['[redacted]', undefined, undefined],
+      ['[redacted]', undefined, '[redacted]'],
+      ['Card', '[redacted]', undefined],
+      ['[redacted]', undefined, undefined],
+      ['City Lisbon', undefined, undefined],
+      ['City', 'Lisbon', undefined],
     ]);
   });
 
