@@ -66,6 +66,15 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
     expect(pdf.subarray(-16).toString()).toContain('%%EOF');
   });
 
+  it('exports an untagged PDF even for structured content', async () => {
+    await page.setContent('<main><h1>Report</h1><p>Body</p></main>');
+    const target = new CrawlPage('test', 'target');
+    const pdf = await target.pdf();
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf.includes('/StructTreeRoot')).toBe(false);
+    expect(pdf.includes('/MarkInfo')).toBe(false);
+  });
+
   it('captures a page with an embedded Chromium PDF viewer', async () => {
     await page.setContent('<p>Embedded document</p>');
     const pdf = await page.pdf();

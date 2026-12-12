@@ -104,27 +104,32 @@ describe.skipIf(executablePath === undefined)('output paths (real Chromium)', ()
     ).rejects.toThrow('outside allowed directories');
   }, 60_000);
 
-  it('refuses a download the page builds itself when no policy is passed', async () => {
-    await page.route('http://93.184.216.34/reports', (route) =>
-      route.fulfill({ contentType: 'text/html', body: '<a download="report.txt">Report</a>' }),
-    );
-    await page.goto('http://93.184.216.34/reports');
-    const target = new CrawlPage('test', 'target');
-    const path = join(managed, 'built.txt');
-    const refused = expect(target.waitForDownload({ path, timeoutMs: 15_000 })).rejects.toThrow(
-      '"blob:" URLs are not allowed',
-    );
-    await page.evaluate(() => {
-      const link = document.querySelector('a');
-      if (link === null) return;
-      link.href = URL.createObjectURL(new Blob(['built in the page']));
-      setTimeout(() => {
-        link.click();
-      }, 500);
-    });
-    await refused;
-    expect(existsSync(path)).toBe(false);
-  }, 60_000);
+  it.each(['blob', 'data'] as const)(
+    'saves page-generated %s downloads by click and by event',
+    async (scheme) => {
+      await page.route('http://93.184.216.34/reports', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<a download="report.txt">Report</a>' }),
+      );
+      await page.goto('http://93.184.216.34/reports');
+      const target = new CrawlPage('test', 'target');
+      await page.locator('a').evaluate((link, kind) => {
+        const href = kind === 'blob' ? URL.createObjectURL(new Blob(['report'])) : 'data:text/plain,report';
+        link.setAttribute('href', href);
+      }, scheme);
+      const clicked = join(managed, scheme + '-click.txt');
+      await target.download(await linkRef(target, 'Report'), clicked, { timeoutMs: 5000 });
+      expect(await readFile(clicked, 'utf8')).toBe('report');
+
+      const path = join(managed, scheme + '-event.txt');
+      const [result] = await Promise.all([
+        target.waitForDownload({ path, timeoutMs: 5000 }),
+        page.locator('a').click(),
+      ]);
+      expect(result.suggestedFilename).toBe('report.txt');
+      expect(await readFile(path, 'utf8')).toBe('report');
+    },
+    30_000,
+  );
 
   it('writes a trace only inside the managed directory', async () => {
     await page.setContent('<p>Traced</p>');
