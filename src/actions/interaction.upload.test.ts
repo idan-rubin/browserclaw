@@ -14,8 +14,18 @@ const mocks = vi.hoisted(() => ({
   locator: vi.fn(),
   files: vi.fn(),
   origin: vi.fn((frame: { origin: string }) => Promise.resolve(frame.origin)),
+  origins: vi.fn((page: { frames: () => { origin: string }[] }) =>
+    Promise.resolve(
+      new Set(
+        page
+          .frames()
+          .map((frame) => frame.origin)
+          .filter((origin) => origin !== 'null'),
+      ),
+    ),
+  ),
 }));
-vi.mock('./frame-origin.js', () => ({ frameSecurityOrigin: mocks.origin }));
+vi.mock('./frame-origin.js', () => ({ frameSecurityOrigin: mocks.origin, pageSecurityOrigins: mocks.origins }));
 vi.mock('../connection.js', async (importOriginal) => ({
   ...(await importOriginal<typeof Connection>()),
   getPageForTargetId: mocks.page,

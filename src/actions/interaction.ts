@@ -33,7 +33,7 @@ import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
 import { fillAndVerify } from './fill-verification.js';
-import { frameSecurityOrigin } from './frame-origin.js';
+import { frameSecurityOrigin, pageSecurityOrigins } from './frame-origin.js';
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
 import { clickStrictTarget, type StrictTargetSearch } from './strict-target.js';
@@ -1021,6 +1021,8 @@ interface FileChooserUploadOptions extends UploadOptions {
   ssrfPolicy?: SsrfPolicy;
 }
 
+const ARMED_ORIGINS_READ_MS = 5000;
+
 // Invocation order must survive asynchronous page lookup and completed uploads.
 // The public arm counters remain Page-local; this sequence only orders admission.
 let nextUploadRequestSequence = 0;
@@ -1090,9 +1092,11 @@ async function armFileChooserUpload(
           // Dismissal is best-effort, but aborts must still terminate the upload.
         });
       };
-      const armedFrames = new Set<Frame>();
+      const armedFrames = new Map<Frame, string>();
+      // A move within a document is reported as a navigation too, and only changes the part after the #.
+      const documentUrl = (frame: Frame) => frame.url().split('#', 1)[0];
       const forgetFrame = (frame: Frame) => {
-        armedFrames.delete(frame);
+        if (armedFrames.get(frame) !== documentUrl(frame)) armedFrames.delete(frame);
       };
       try {
         assertCurrent();
@@ -1103,12 +1107,11 @@ async function armFileChooserUpload(
           }),
         );
         void fileChooserPromise.catch(() => undefined);
-        const armedOrigins = new Set<string>();
-        for (const frame of page.frames()) {
-          armedFrames.add(frame);
-          if (URL.canParse(frame.url())) armedOrigins.add(new URL(frame.url()).origin);
-        }
-        armedOrigins.delete('null');
+        const armedOrigins = await lifetime.run(
+          pageSecurityOrigins(page, Math.min(lifetime.remainingMs(), ARMED_ORIGINS_READ_MS)),
+        );
+        assertCurrent();
+        for (const frame of page.frames()) armedFrames.set(frame, documentUrl(frame));
         page.on('framenavigated', forgetFrame);
         markArmed();
         if (clickRef !== undefined) {
