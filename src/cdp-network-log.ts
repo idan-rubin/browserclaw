@@ -30,6 +30,7 @@ interface TargetLog {
   requestKeys: WeakMap<NetworkRequest, string>;
   inFlight: Map<string, InFlightRequest>;
   frameParents: Map<string, string | undefined>;
+  history?: (method: string, params: Record<string, unknown>) => void;
   lastActivityAt: number;
   popupSeq: number;
   popups: PopupRecord[];
@@ -45,6 +46,44 @@ const POPUP_PAIRING_WINDOW_MS = 1000;
 
 const pendingByState = new WeakMap<PageState, Map<string, NetworkRequest>>();
 const logByState = new WeakMap<PageState, { log: TargetLog; isOpen: (targetId: string) => boolean }>();
+
+// Playwright waits for a main-frame commit even when Chromium traverses only a child frame.
+export function watchFrameHistory(state: PageState) {
+  const log = logByState.get(state)?.log;
+  if (!log) return undefined;
+  const controller = new AbortController();
+  let child: { id: string; loaderId?: string } | undefined;
+  const observe = (method: string, params: Record<string, unknown>): void => {
+    if (method === 'Page.frameStartedNavigating') {
+      const id = optionalString(params.frameId);
+      if (id === log.targetId) {
+        delete log.history;
+        return;
+      }
+      const type = params.navigationType;
+      if (id === undefined) return;
+      if (type === 'historySameDocument') child = { id };
+      else if (type === 'historyDifferentDocument' && typeof params.loaderId === 'string')
+        child = { id, loaderId: params.loaderId };
+      else if (child?.id === id) child = undefined;
+      return;
+    }
+    if (!child || params.frameId !== child.id) return;
+    if (
+      child.loaderId === undefined
+        ? method === 'Page.navigatedWithinDocument'
+        : method === 'Page.lifecycleEvent' && params.name === 'load' && params.loaderId === child.loaderId
+    )
+      controller.abort();
+  };
+  log.history = observe;
+  return {
+    signal: controller.signal,
+    stop() {
+      if (log.history === observe) delete log.history;
+    },
+  };
+}
 
 export function clearNetworkRequests(state: PageState): void {
   state.requests = [];
@@ -151,6 +190,9 @@ const OBSERVED_METHODS = new Set([
   'Network.responseReceived',
   'Network.loadingFailed',
   'Network.loadingFinished',
+  'Page.frameStartedNavigating',
+  'Page.navigatedWithinDocument',
+  'Page.lifecycleEvent',
   'Page.frameAttached',
   'Page.frameNavigated',
   'Page.frameDetached',
@@ -272,6 +314,7 @@ export function createCdpNetworkLog() {
   }
 
   function page(method: string, params: Record<string, unknown>, sessionId: string, log: TargetLog): void {
+    log.history?.(method, params);
     if (method === 'Page.frameAttached') {
       const frameId = optionalString(params.frameId);
       if (frameId !== undefined) log.frameParents.set(frameId, optionalString(params.parentFrameId));

@@ -1,6 +1,7 @@
 import type { Browser, BrowserContext, Page, Frame } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
+import { watchFrameHistory } from '../cdp-network-log.js';
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import {
   BrowserTabNotFoundError,
@@ -814,11 +815,23 @@ export async function traverseHistoryViaPlaywright(opts: {
   ssrfPolicy?: SsrfPolicy;
 }): Promise<void> {
   const page = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: opts.ssrfPolicy });
-  ensurePageState(page);
+  const state = ensurePageState(page);
   const commit = watchMainFrameCommit(page);
   try {
     await assertInteractionNavigationCompletedSafely({
-      action: () => page[opts.move]({ timeout: opts.timeoutMs }),
+      action: async () => {
+        if (opts.move === 'reload') return await page.reload({ timeout: opts.timeoutMs });
+        const history = watchFrameHistory(state);
+        try {
+          return await page[opts.move]({ timeout: opts.timeoutMs, signal: history?.signal });
+        } catch (error) {
+          if (history?.signal.aborted === true && error instanceof Error && error.cause === history.signal.reason)
+            return null;
+          throw error;
+        } finally {
+          history?.stop();
+        }
+      },
       cdpUrl: opts.cdpUrl,
       page,
       previousUrl: page.url(),

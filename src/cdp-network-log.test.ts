@@ -12,6 +12,7 @@ import {
   pendingRequestsForState,
   popupMarkForState,
   popupsForState,
+  watchFrameHistory,
 } from './cdp-network-log.js';
 import { ensurePageState } from './page-utils.js';
 
@@ -40,6 +41,35 @@ function fixture() {
 }
 
 describe('network metadata from the existing CDP transport', () => {
+  it('only finishes frame history for the matching history load', () => {
+    const { log, state, event } = fixture();
+    log.bind('tab', state);
+    const history = watchFrameHistory(state);
+    const child = { frameId: 'child', loaderId: 'new' };
+    const load = { ...child, name: 'load' };
+    event('Page.frameStartedNavigating', 'main', '', { ...child, navigationType: 'differentDocument' });
+    event('Page.lifecycleEvent', 'main', '', load);
+    expect(history?.signal.aborted).toBe(false);
+    event('Page.frameStartedNavigating', 'main', '', { ...child, navigationType: 'historyDifferentDocument' });
+    event('Page.lifecycleEvent', 'main', '', { ...load, loaderId: 'old' });
+    event('Page.lifecycleEvent', 'main', '', { ...load, frameId: 'other' });
+    expect(history?.signal.aborted).toBe(false);
+    event('Page.lifecycleEvent', 'main', '', load);
+    expect(history?.signal.aborted).toBe(true);
+    history?.stop();
+  });
+
+  it('keeps waiting for a top-level move while a child traverses history', () => {
+    const { log, state, event } = fixture();
+    log.bind('tab', state);
+    const history = watchFrameHistory(state);
+    for (const frameId of ['tab', 'child'])
+      event('Page.frameStartedNavigating', 'main', '', { frameId, navigationType: 'historySameDocument' });
+    event('Page.navigatedWithinDocument', 'main', '', { frameId: 'child' });
+    expect(history?.signal.aborted).toBe(false);
+    history?.stop();
+  });
+
   it('correlates redirects and cross-session completions, isolates pages, and ignores auxiliary sessions', () => {
     const { log, state, attach, request, event } = fixture();
     attach('other', 'page', 'other-tab');

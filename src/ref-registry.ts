@@ -209,6 +209,14 @@ export class RefRegistry {
       const current = await race(record.doc.evaluate((doc) => doc === document)).catch((error: unknown) => {
         // A deadline or an abort says nothing about the document, so only a lost context counts as replaced.
         if (error instanceof Error && DOCUMENT_GONE.test(error.message)) return false;
+        if (
+          error instanceof Error &&
+          error.message.includes('Target page, context or browser has been closed') &&
+          record.checkedSeq !== navSeq &&
+          !frame.isDetached() &&
+          !frame.page().isClosed()
+        )
+          return false;
         throw error;
       });
       if (current) {
