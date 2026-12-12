@@ -369,6 +369,29 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     30_000,
   );
 
+  it.each(['type', 'type slowly'] as const)(
+    'is not shown when the page drops the mark and shows the field as soon as browserclaw goes to enter it with %s',
+    async (entry) => {
+      await page.setContent('<input aria-label="Password" type="password">');
+      await page.locator('input').evaluate((input) => {
+        new MutationObserver(() => {
+          input.removeAttribute('data-bc-password');
+          input.setAttribute('type', 'text');
+        }).observe(input, { attributes: true, attributeFilter: ['data-bc-password'] });
+      });
+      const enter = () =>
+        typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly: entry === 'type slowly' }).catch(
+          (error: unknown) => String(error),
+        );
+      await enter();
+      if ((await page.locator('input').inputValue()) !== SECRET) await enter();
+
+      expect(await page.locator('input').inputValue()).toBe(SECRET);
+      for (const mode of Object.keys(captures) as (keyof typeof captures)[]) expectNotShown(await captured(mode));
+    },
+    30_000,
+  );
+
   it.each(['type', 'type slowly', 'fill'] as const)(
     'stays masked when browserclaw entered it with %s and the page showed it before any snapshot',
     async (entry) => {
