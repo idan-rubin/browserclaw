@@ -102,6 +102,23 @@ describe('password fields kept between captures', () => {
     expect(marked()).toEqual([`kept-${String(PASSWORD_FIELD)}`]);
   });
 
+  it('forgets the documents shown longest ago once a tab has shown many with password fields', async () => {
+    const { state, capture, resolved } = renderer();
+    const shown = page();
+    await capture(shown);
+    for (let later = 0; later < 100; later++) {
+      state.loaderId = `later-document-${String(later)}`;
+      await capture(shown);
+    }
+    state.fresh = 0;
+    await capture(shown);
+    expect(resolved()).toEqual([PASSWORD_FIELD]);
+
+    state.loaderId = 'first-document';
+    await capture(shown);
+    expect(resolved()).toEqual([]);
+  });
+
   it('forgets a password field whose node is gone', async () => {
     const { state, capture, resolved, marked } = renderer();
     const shown = page();
