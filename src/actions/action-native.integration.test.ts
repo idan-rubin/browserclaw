@@ -61,7 +61,9 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
     expect(result.snapshot).toContain('Data frame');
     expect(result.snapshot).toContain('Blob frame');
     expect((await target.screenshot()).subarray(1, 4).toString()).toBe('PNG');
-    expect((await target.pdf()).subarray(0, 5).toString()).toBe('%PDF-');
+    const pdf = await target.pdf();
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf.subarray(-16).toString()).toContain('%%EOF');
   });
 
   it('captures a page with an embedded Chromium PDF viewer', async () => {
@@ -108,7 +110,9 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
     await page.goto('http://localhost/app');
     const target = new CrawlPage('test', 'target', { allowedHostnames: ['localhost'] });
     await expect(target.pdf({ maxBytes: 16 })).rejects.toThrow('over the 16 byte limit');
-    expect((await target.pdf()).subarray(0, 5).toString()).toBe('%PDF-');
+    const pdf = await target.pdf();
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf.subarray(-16).toString()).toContain('%%EOF');
     await target.storageSet('local', 'plan', 'monthly', { timeoutMs: 5000 });
     expect(await target.storageGet('local', 'plan', { timeoutMs: 5000 })).toEqual({ plan: 'monthly' });
     await target.storageClear('local', { timeoutMs: 5000 });

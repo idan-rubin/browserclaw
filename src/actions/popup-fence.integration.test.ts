@@ -1,8 +1,9 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { chromium, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
@@ -793,6 +794,31 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
       } finally {
         for (const targetId of opened) await other.send('Target.closeTarget', { targetId });
         other.close();
+      }
+    });
+
+    it('lists a tab on a local file without its title or address', async () => {
+      const other = await connectRawCdp(cdpUrl);
+      const dir = mkdtempSync(join(tmpdir(), 'browserclaw-local-file-'));
+      const file = join(dir, 'notes.html');
+      writeFileSync(file, '<title>secret-file-title</title>');
+      let targetId = '';
+      try {
+        targetId = (await other.send('Target.createTarget', { url: pathToFileURL(file).href })).targetId as string;
+        await vi.waitFor(
+          async () => {
+            const { targetInfos } = (await other.send('Target.getTargets')) as {
+              targetInfos: { targetId: string; title: string }[];
+            };
+            expect(targetInfos.find((info) => info.targetId === targetId)?.title).toBe('secret-file-title');
+          },
+          { timeout: 5000 },
+        );
+        expect((await handle.tabs()).find((tab) => tab.targetId === targetId)).toMatchObject({ title: '', url: '' });
+      } finally {
+        if (targetId !== '') await other.send('Target.closeTarget', { targetId });
+        other.close();
+        rmSync(dir, { recursive: true, force: true });
       }
     });
 

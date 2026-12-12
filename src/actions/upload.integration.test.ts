@@ -17,6 +17,9 @@ vi.mock('../connection.js', async (importOriginal) => ({
 }));
 import { armFileUploadViaPlaywright, setInputFilesViaPlaywright, uploadViaPlaywright } from './interaction.js';
 
+const picker = '<input id="file" type="file"><button onclick="document.querySelector(\'#file\').click()">Pick</button>';
+const pickedFile = (input: HTMLInputElement) => input.files?.[0]?.name;
+
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
 );
@@ -38,6 +41,11 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     await browser.close();
     await rm(directory, { recursive: true, force: true });
   });
+
+  const openForm = async (body = picker) => {
+    await page.route('http://93.184.216.34/form', (route) => route.fulfill({ contentType: 'text/html', body }));
+    await page.goto('http://93.184.216.34/form');
+  };
 
   it('uploads byte payloads atomically and preserves basename, MIME, and events', async () => {
     await page.setContent(
@@ -73,8 +81,6 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
   });
 
   it('refuses an armed upload when a frame added after arming opens the chooser', async () => {
-    const picker =
-      '<input id="file" type="file"><button onclick="document.querySelector(\'#file\').click()">Pick</button>';
     await page.route('http://93.184.216.34/form', (route) => route.fulfill({ contentType: 'text/html', body: picker }));
     await page.route('http://93.184.216.35/collect', (route) =>
       route.fulfill({ contentType: 'text/html', body: picker }),
@@ -102,5 +108,50 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     expect(await page.locator('#file').evaluate((input: HTMLInputElement) => input.files?.[0]?.name)).toBe(
       'report.txt',
     );
+  });
+
+  it.each<[string, Record<string, string>]>([
+    ['a data document', { src: `data:text/html,${encodeURIComponent(picker)}` }],
+    ['a sandboxed copy of the page', { src: 'http://93.184.216.34/form', sandbox: 'allow-scripts' }],
+  ])('refuses an armed upload when %s added after arming opens the chooser', async (_name, attributes) => {
+    await openForm();
+    const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    const outcome = armed.done.then(
+      () => 'sent',
+      (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    );
+    await page.evaluate((added: Record<string, string>) => {
+      const frame = document.createElement('iframe');
+      for (const [name, value] of Object.entries(added)) frame.setAttribute(name, value);
+      document.body.append(frame);
+    }, attributes);
+    const late = page.frameLocator('iframe');
+    await late.getByRole('button', { name: 'Pick' }).click();
+    expect(await outcome).toContain('not in the page when the upload was armed');
+    expect(await late.locator('#file').evaluate((input: HTMLInputElement) => input.files?.length)).toBe(0);
+  });
+
+  it('answers a chooser from a data document that was in the page when the upload was armed', async () => {
+    await openForm(`<iframe src="data:text/html,${encodeURIComponent(picker)}"></iframe>`);
+    const embedded = page.frameLocator('iframe');
+    await embedded.getByRole('button', { name: 'Pick' }).waitFor();
+    const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    await embedded.getByRole('button', { name: 'Pick' }).click();
+    await armed.done;
+    expect(await embedded.locator('#file').evaluate(pickedFile)).toBe('report.txt');
+  });
+
+  it('answers a chooser from a frame the page fills in itself after arming', async () => {
+    await openForm();
+    const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    await page.evaluate((html) => {
+      const frame = document.createElement('iframe');
+      frame.srcdoc = html;
+      document.body.append(frame);
+    }, picker);
+    const added = page.frameLocator('iframe');
+    await added.getByRole('button', { name: 'Pick' }).click();
+    await armed.done;
+    expect(await added.locator('#file').evaluate(pickedFile)).toBe('report.txt');
   });
 });

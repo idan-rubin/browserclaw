@@ -328,16 +328,17 @@ describe.skipIf(process.platform === 'win32')('launchChrome when the spawned bro
     }
   });
 
-  it('does not adopt the endpoint named by a port file left from an earlier browser', async () => {
+  it('neither adopts nor removes a port file that another browser wrote before the launch', async () => {
     const other = await startConnectionCdpServer();
     const { userDataDir, executablePath } = fakeBrowser('sleep 1.5\nexit 7');
     const portFile = path.join(userDataDir, 'DevToolsActivePort');
-    fs.writeFileSync(portFile, `${new URL(other.httpUrl).port}\n/devtools/browser/fake`);
+    const written = `${new URL(other.httpUrl).port}\n/devtools/browser/fake`;
+    fs.writeFileSync(portFile, written);
     try {
       await expect(launchChrome({ executablePath, userDataDir })).rejects.toThrow(
         /^Failed to start Chrome CDP\. Chrome process exited before CDP became ready \(code 7, signal null\)/,
       );
-      expect(fs.existsSync(portFile)).toBe(false);
+      expect(fs.readFileSync(portFile, 'utf8')).toBe(written);
       expect(other.connections).toBe(0);
     } finally {
       await other.close();

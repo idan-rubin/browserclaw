@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -48,6 +48,16 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
     expect([9222, 9223, 9224, 9225, 9226, 9229]).not.toContain(Number(new URL(launched.url).port));
     expect(await launched.tabs()).not.toHaveLength(0);
   });
+
+  it('keeps its endpoint file when a second launch on the same profile fails', async () => {
+    const portFile = path.join(userDataDir, 'DevToolsActivePort');
+    const written = readFileSync(portFile, 'utf8');
+    await expect(
+      BrowserClaw.launch({ headless: true, userDataDir, noSandbox: process.platform === 'linux', executablePath }),
+    ).rejects.toThrow('Failed to start Chrome CDP');
+    expect(readFileSync(portFile, 'utf8')).toBe(written);
+    expect(await launched.tabs()).not.toHaveLength(0);
+  }, 60_000);
 
   it('ends when its browser exits and leaves the freed port alone', async () => {
     const port = Number(new URL(launched.url).port);
