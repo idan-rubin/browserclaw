@@ -1,11 +1,9 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png" />
-    <img src="assets/logo.png" alt="BrowserClaw" width="300" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-tagline-dark.png" />
+    <img src="assets/logo-tagline.png" alt="browserclaw: efficient browsing for AI agents" width="480" />
   </picture>
 </p>
-
-<h1 align="center">The efficient way for your AI agent to browse the web.</h1>
 
 <p align="center">
   <b>Snapshot in, ref out.</b> browserclaw turns any page into text with numbered refs.<br />
@@ -15,8 +13,10 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/browserclaw"><img src="https://img.shields.io/npm/v/browserclaw.svg" alt="npm version" /></a>
+  <a href="https://www.npmjs.com/package/browserclaw"><img src="https://img.shields.io/npm/dw/browserclaw" alt="npm downloads" /></a>
   <a href="https://github.com/idan-rubin/browserclaw/actions/workflows/ci.yml"><img src="https://github.com/idan-rubin/browserclaw/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="https://github.com/idan-rubin/browserclaw/stargazers"><img src="https://img.shields.io/github/stars/idan-rubin/browserclaw" alt="GitHub stars" /></a>
 </p>
 
 <p align="center">
@@ -43,7 +43,10 @@ await browser.stop();
 ## How it works
 
 <p align="center">
-  <img src="assets/how-it-works.svg" alt="How browserclaw works: snapshot() turns the page into text where every control has a numbered ref, your model reads it and picks refs, and browserclaw acts on exactly those elements through Playwright locators" width="880" />
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/how-it-works-narrow.svg" />
+    <img src="assets/how-it-works.svg" alt="How browserclaw works: snapshot() turns the page into text where every control has a numbered ref, your model reads it and picks refs, and browserclaw acts on exactly those elements through Playwright locators" width="880" />
+  </picture>
 </p>
 
 ## Why browserclaw
@@ -54,29 +57,31 @@ browserclaw is the browser tool, not the agent. Your model reads text, the thing
 
 <table>
   <tr>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
       <b>Deterministic</b><br />
       One ref, one element. Same page state, same ref, same result. No coordinate guessing, no LLM re-interpreting which element it meant.
     </td>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
       <b>Cheap and fast</b><br />
       A text snapshot is a fraction of the tokens of a screenshot, and there is no vision API round-trip in the targeting loop.
     </td>
-    <td width="33%" valign="top">
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <b>Refs that fail loudly</b><br />
       A ref stays with its element across snapshots and is never reused. Once the element is gone, the ref fails at once instead of clicking whatever took its place.
     </td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
       <b>Secure by default</b><br />
       Private-network addresses are blocked, including through redirects and in tabs a page opens. Password, one-time-code and card values reach your model as <code>[redacted]</code>.
     </td>
-    <td width="33%" valign="top">
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <b>Built on Playwright</b><br />
       Playwright's auto-wait and locator engine, not homegrown DOM poking. Need something browserclaw doesn't wrap? <code>page.playwrightPage()</code> hands you the raw page.
     </td>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
       <b>Yours to compose</b><br />
       No framework opinions, no agent loop, no hosted platform. An npm library that runs headless on a server, in CI, or in a container, with your code deciding every action.
     </td>
