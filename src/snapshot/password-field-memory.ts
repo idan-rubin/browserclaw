@@ -22,10 +22,6 @@ export function passwordFieldMemory(page: Page): PasswordFieldMemory {
   return memory;
 }
 
-export function remembersPasswordFields(page: Page): boolean {
-  return (memoryByPage.get(page)?.size ?? 0) > 0;
-}
-
 export function rememberedPasswordFields(memory: PasswordFieldMemory, frame: string, loaderId: string): number[] {
   const document = documentKey(frame, loaderId);
   const entry = memory.get(document);

@@ -1,4 +1,4 @@
-import type { Locator, Page } from 'playwright-core';
+import type { Frame, Locator, Page } from 'playwright-core';
 
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
@@ -101,6 +101,25 @@ async function readFieldState(
   return undefined;
 }
 
+async function framesHolding(page: Page, locator: Locator, deadline: ActionDeadline): Promise<Set<Frame> | undefined> {
+  if (page.frames().length === 1) return undefined;
+  try {
+    const field = await locator.elementHandle({ timeout: deadline.remaining() });
+    try {
+      const frames = new Set<Frame>();
+      for (let frame = await field.ownerFrame(); frame; frame = frame.parentFrame()) frames.add(frame);
+      return frames.size > 0 ? frames : undefined;
+    } finally {
+      void field.dispose().catch(() => undefined);
+    }
+  } catch (error) {
+    console.warn(
+      `[browserclaw] could not tell the frame of a password field: ${error instanceof Error ? error.message.split('\n', 1)[0] : String(error)}`,
+    );
+    return undefined;
+  }
+}
+
 /** Read a field about to be typed into. A password field is kept first, so what is typed stays masked without its mark. */
 export async function readFieldBeforeEntry(
   page: Page,
@@ -111,7 +130,13 @@ export async function readFieldBeforeEntry(
 ): Promise<FieldState | undefined> {
   const state = await readFieldState(locator, deadline, label, signal);
   if (state?.type === 'password')
-    await raceDeadline(rememberPasswordFields(page, deadline.remaining()), deadline, { signal });
+    await raceDeadline(
+      framesHolding(page, locator, deadline).then((frames) =>
+        rememberPasswordFields(page, deadline.remaining(), frames),
+      ),
+      deadline,
+      { signal },
+    );
   return state;
 }
 

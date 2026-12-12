@@ -156,7 +156,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
       for (const record of records) {
         if (record.type === 'attributes') {
           if (record.attributeName === marker) {
-            if (record.oldValue !== null && !Element.prototype.hasAttribute.call(record.target, marker)) sensitivityChanged = true;
+            if (record.oldValue !== null && !Element.prototype.matches.call(record.target, selector)) sensitivityChanged = true;
             continue;
           }
           const previous = (record.oldValue || '').toLowerCase();
@@ -503,6 +503,10 @@ export async function withPageFieldSensitivity<T>(
 }
 
 /** Mark the page's password fields and keep them, so one stays masked after its page drops the mark and shows it. */
-export async function rememberPasswordFields(page: Page, timeoutMs: number): Promise<void> {
-  await withPageFieldSensitivity(page, timeoutMs, () => Promise.resolve());
+export async function rememberPasswordFields(
+  page: Page,
+  timeoutMs: number,
+  frames?: ReadonlySet<Frame>,
+): Promise<void> {
+  await withPageFieldSensitivity(page, timeoutMs, () => Promise.resolve(), frames);
 }
