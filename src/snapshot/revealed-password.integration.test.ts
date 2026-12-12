@@ -270,6 +270,65 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     30_000,
   );
 
+  const strippingField = (strips: string) =>
+    `<script>
+      customElements.define('stripping-field', class extends HTMLInputElement {
+        static observedAttributes = ['data-bc-password'];
+        attributeChangedCallback(name, previous, value) {
+          if (value !== null && ${strips}) this.removeAttribute(name);
+        }
+      }, { extends: 'input' });
+    </script><input is="stripping-field" aria-label="Password" type="password" value="${SECRET}">`;
+  const captured = (mode: keyof typeof captures) => captures[mode]().catch((error: unknown) => String(error));
+  const expectNotShown = (outcome: string) => {
+    expect(outcome).not.toContain(SECRET);
+    expect(outcome).toMatch(/\[redacted\]|Field sensitivity changed/);
+  };
+
+  it.each(['aria refs', 'role', 'aria tree'] as const)(
+    'is not shown in a %s snapshot when the page removes the mark again as soon as it is put back',
+    async (mode) => {
+      await page.setContent(PASSWORD);
+      expect(await captures[mode]()).not.toContain(SECRET);
+
+      await page.locator('input').evaluate((input) => {
+        input.removeAttribute('data-bc-password');
+        input.setAttribute('type', 'text');
+        new MutationObserver(() => {
+          input.removeAttribute('data-bc-password');
+        }).observe(input, { attributes: true, attributeFilter: ['data-bc-password'] });
+      });
+      expectNotShown(await captured(mode));
+      expectNotShown(await captured(mode));
+    },
+  );
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'is not shown in a %s snapshot when the field itself drops the mark the moment it is put back',
+    async (mode) => {
+      await page.setContent(strippingField("this.type === 'text'"));
+      expect(await captures[mode]()).not.toContain(SECRET);
+      expect(await page.locator('input').getAttribute('data-bc-password')).toBe('');
+
+      await dropMarkAndShow(page.locator('input'));
+      expectNotShown(await captured(mode));
+      expectNotShown(await captured(mode));
+    },
+  );
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'is not shown in a %s snapshot when the field itself drops every mark the moment it is set',
+    async (mode) => {
+      await page.setContent(strippingField('true'));
+      expect(await captured(mode)).not.toContain(SECRET);
+      expect(await page.locator('input').getAttribute('data-bc-password')).toBeNull();
+
+      await dropMarkAndShow(page.locator('input'));
+      expectNotShown(await captured(mode));
+      expectNotShown(await captured(mode));
+    },
+  );
+
   it('lets the page free a password field it has removed', async () => {
     await page.setContent(PASSWORD);
     await captures.role();
