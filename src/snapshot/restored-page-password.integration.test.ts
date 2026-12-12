@@ -61,8 +61,10 @@ describe.skipIf(realBrowserExecutable === undefined)(
           await tab.goto(`${next === 'the same site' ? site.origin : site.crossOrigin}/elsewhere`);
           expect((await tab.snapshot(options)).snapshot).toContain('elsewhere');
 
-          await tab.goBack();
-          expect(await tab.evaluate('() => document.title')).toBe('restored');
+          await tab.evaluate('() => { setTimeout(() => history.back(), 50); }');
+          await expect
+            .poll(() => tab.evaluate('() => document.title').catch(() => undefined), { timeout: 10_000 })
+            .toBe('restored');
           expect(await tab.evaluate('() => document.querySelector("input").type')).toBe('text');
           const restored = (await tab.snapshot(options)).snapshot;
           expect(restored).not.toContain(SECRET);
