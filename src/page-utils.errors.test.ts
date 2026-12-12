@@ -81,4 +81,36 @@ describe('actionable error diagnostics', () => {
     const error = new Error('unrelated failure');
     expect(toAIFriendlyError(error, 'e1')).toBe(error);
   });
+
+  it.each([
+    'locator.fill: Error: Element is not attached to the DOM',
+    'locator.pressSequentially: Target page, context or browser has been closed',
+    'locator.fill: ',
+  ])('drops the call log, and the typed value in it, from an unrecognised failure: %s', (headline) => {
+    const error = new Error(
+      [
+        headline,
+        'Call log:',
+        "  - waiting for locator('aria-ref=e5')",
+        '    - locator resolved to <input type="password"/>',
+        '    - fill("hunter2")',
+        '  - elementHandle.type("hunter2")',
+      ].join('\n'),
+    );
+    const result = toAIFriendlyError(error, 'e5');
+    expect(result).not.toBe(error);
+    expect(result.cause).toBeUndefined();
+    expect(result.message).not.toContain('Call log');
+    expect(`${result.message}\n${String(result.stack)}`).not.toContain('hunter2');
+    expect(result.message.length).toBeGreaterThan(0);
+  });
+
+  it('drops a colourised call log without a locator to strip', () => {
+    const error = new Error(
+      'locator.fill: Error: Frame was detached\n\u001b[2mCall log:\n  - fill("hunter2")\u001b[22m\n',
+    );
+    const result = toAIFriendlyError(error, 'e5');
+    expect(result).not.toBe(error);
+    expect(result.message).toBe('locator.fill: Error: Frame was detached');
+  });
 });

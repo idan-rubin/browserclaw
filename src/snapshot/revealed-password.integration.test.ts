@@ -1,0 +1,90 @@
+import { existsSync } from 'node:fs';
+
+import { chromium, type Browser, type Page } from 'playwright-core';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { CrawlPage } from '../browser.js';
+import type * as Connection from '../connection.js';
+
+import { snapshotAi } from './ai-snapshot.js';
+import { snapshotAria, snapshotRole } from './aria-snapshot.js';
+
+const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
+vi.mock('../connection.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof Connection>()),
+  getPageForTargetId: mocks.page,
+  getRestoredPageForTarget: mocks.page,
+}));
+
+const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
+  existsSync,
+);
+
+const SECRET = 'hunter2-secret';
+const SHOW = "<button onclick=\"document.querySelector('input').type = 'text'\">Show</button>";
+
+describe.skipIf(executablePath === undefined)('a revealed password field (real Chromium)', () => {
+  let browser: Browser;
+  let page: Page;
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true, executablePath });
+  });
+  beforeEach(async () => {
+    page = await browser.newPage();
+    mocks.page.mockResolvedValue(page);
+  });
+  afterEach(async () => {
+    await page.close();
+  });
+  afterAll(async () => {
+    await browser.close();
+  });
+
+  const captures = {
+    ai: async () => (await snapshotAi({ cdpUrl: 'test' })).snapshot,
+    'aria refs': async () => (await snapshotRole({ cdpUrl: 'test', refsMode: 'aria' })).snapshot,
+    role: async () => (await snapshotRole({ cdpUrl: 'test' })).snapshot,
+    'aria tree': async () => JSON.stringify((await snapshotAria({ cdpUrl: 'test' })).nodes),
+  };
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'stays masked in a %s snapshot after the page shows the password',
+    async (mode) => {
+      await page.setContent(
+        `<input aria-label="Password" type="password" value="${SECRET}">` +
+          `<input aria-label="City" value="Lisbon-visible">${SHOW}`,
+      );
+      expect(await captures[mode]()).not.toContain(SECRET);
+
+      await page.getByRole('button', { name: 'Show' }).click();
+      expect(await page.locator('input').first().getAttribute('type')).toBe('text');
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+      expect(revealed).toContain('Lisbon-visible');
+      expect(revealed).not.toContain('data-bc-password');
+    },
+  );
+
+  it.each(['type', 'type slowly', 'fill'] as const)(
+    'stays masked when browserclaw entered it with %s and the page showed it before any snapshot',
+    async (entry) => {
+      await page.setContent(`<input aria-label="Password" type="password">${SHOW}`);
+      const target = new CrawlPage('test', 'target');
+      const { refs } = await target.snapshot({ interactive: true, compact: true });
+      const ref = (role: string): string => Object.entries(refs).find(([, info]) => info.role === role)?.[0] ?? '';
+      if (entry === 'fill') await target.fill([{ ref: ref('textbox'), type: 'text', value: SECRET }]);
+      else await target.type(ref('textbox'), SECRET, { slowly: entry === 'type slowly' });
+
+      await target.click(ref('button'));
+      expect(await page.locator('input').getAttribute('type')).toBe('text');
+      expect(await page.locator('input').inputValue()).toBe(SECRET);
+      for (const mode of ['aria', 'role'] as const) {
+        const { snapshot } = await target.snapshot({ mode });
+        expect(snapshot).not.toContain(SECRET);
+        expect(snapshot).toContain('[redacted]');
+      }
+    },
+    30_000,
+  );
+});

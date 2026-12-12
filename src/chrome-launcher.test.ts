@@ -1,6 +1,5 @@
 import type * as ChildProcess from 'node:child_process';
 import fs from 'node:fs';
-import type * as Net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -43,7 +42,6 @@ const {
   CHROME_SINGLETON_IN_USE_PATTERN,
   buildChromeLaunchArgs,
   wipeChromeSessionState,
-  reserveFreePortFromList,
   activateMacOsWindowByPid,
   readJsonResponseBounded,
   getChromeWebSocketUrl,
@@ -99,6 +97,37 @@ describe('bounded Chrome launch stderr', () => {
     expect(diagnostics.hasSingletonConflict()).toBe(false);
     diagnostics.append(Buffer.from('unrelated Chrome error'));
     expect(diagnostics.hasSingletonConflict()).toBe(false);
+  });
+
+  it('retains the announced debugging endpoint when its line is split and its text is evicted', () => {
+    const diagnostics = createChromeLaunchStderrDiagnostics(64);
+    expect(diagnostics.devToolsEndpoint()).toBeUndefined();
+    diagnostics.append(Buffer.from('\nDevTools listening on ws://127.0.0.1:41873/devtools/bro'));
+    expect(diagnostics.devToolsEndpoint()).toBeUndefined();
+    diagnostics.append(Buffer.from('wser/0f1e2d3c-4b5a-6978-8695-a4b3c2d1e0f9'));
+    expect(diagnostics.devToolsEndpoint()).toBeUndefined();
+    diagnostics.append(Buffer.from('\r\n' + 'x'.repeat(1000)));
+    expect(diagnostics.text()).toBe('x'.repeat(64));
+    expect(diagnostics.devToolsEndpoint()).toEqual({
+      port: 41873,
+      browserPath: '/devtools/browser/0f1e2d3c-4b5a-6978-8695-a4b3c2d1e0f9',
+    });
+    diagnostics.append(Buffer.from('\nDevTools listening on ws://127.0.0.1:9222/devtools/browser/later\n'));
+    expect(diagnostics.devToolsEndpoint()?.port).toBe(41873);
+    diagnostics.clear();
+    expect(diagnostics.devToolsEndpoint()).toBeUndefined();
+  });
+
+  it.each([
+    'DevTools listening on ws://127.0.0.1:0/devtools/browser/fake\n',
+    'DevTools listening on ws://127.0.0.1:70000/devtools/browser/fake\n',
+    'DevTools listening on ws://127.0.0.1:9222/devtools/page/fake\n',
+    'DevTools listening on ws://127.0.0.1:9222/devtools/browser/a/../b\n',
+    'note: DevTools listening on ws://127.0.0.1:9222/devtools/browser/fake\n',
+  ])('does not take %j as an announced debugging endpoint', (line) => {
+    const diagnostics = createChromeLaunchStderrDiagnostics();
+    diagnostics.append(Buffer.from(line));
+    expect(diagnostics.devToolsEndpoint()).toBeUndefined();
   });
 
   it('does not split UTF-8 characters at either end of the retained tail', () => {
@@ -777,88 +806,6 @@ describe('wipeChromeSessionState', () => {
       wipeChromeSessionState(tmpRoot);
     }).not.toThrow();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// reserveFreePortFromList
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('reserveFreePortFromList', () => {
-  it('does not select a port occupied only on the IPv4 CDP address', async () => {
-    const net = await import('node:net');
-    const blocker = net.createServer();
-    await new Promise<void>((resolve, reject) => {
-      blocker.once('error', reject).listen(0, '127.0.0.1', resolve);
-    });
-    const address = blocker.address();
-    if (address === null || typeof address === 'string') {
-      throw new Error('Expected an ephemeral TCP port');
-    }
-    try {
-      await expect(reserveFreePortFromList([address.port])).rejects.toThrow(/No free port/);
-    } finally {
-      await new Promise<void>((resolve, reject) => {
-        blocker.close((error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-    }
-  });
-
-  it('returns the first free port from the candidate list', async () => {
-    const start = 39000 + Math.floor(Math.random() * 1000);
-    const candidates = [start, start + 1, start + 2];
-    const port = await reserveFreePortFromList(candidates);
-    expect(candidates).toContain(port);
-  });
-
-  it('skips a held port and returns the next free candidate', async () => {
-    const net = await import('node:net');
-    const start = 39000 + Math.floor(Math.random() * 1000);
-    const blocker = await new Promise<Net.Server>((resolve, reject) => {
-      const s = net
-        .createServer()
-        .once('error', reject)
-        .once('listening', () => {
-          resolve(s);
-        })
-        .listen(start, '127.0.0.1');
-    });
-    try {
-      const port = await reserveFreePortFromList([start, start + 1]);
-      expect(port).toBe(start + 1);
-    } finally {
-      await new Promise<void>((resolve) => {
-        blocker.close(() => {
-          resolve();
-        });
-      });
-    }
-  });
-
-  it('throws when no candidate is free', async () => {
-    const net = await import('node:net');
-    const start = 39000 + Math.floor(Math.random() * 1000);
-    const blocker = await new Promise<Net.Server>((resolve, reject) => {
-      const s = net
-        .createServer()
-        .once('error', reject)
-        .once('listening', () => {
-          resolve(s);
-        })
-        .listen(start, '127.0.0.1');
-    });
-    try {
-      await expect(reserveFreePortFromList([start])).rejects.toThrow(/No free port/);
-    } finally {
-      await new Promise<void>((resolve) => {
-        blocker.close(() => {
-          resolve();
-        });
-      });
-    }
   });
 });
 

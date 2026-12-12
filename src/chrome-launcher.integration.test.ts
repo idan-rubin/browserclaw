@@ -24,6 +24,7 @@ describe.skipIf(executablePath === undefined)('launchChrome (real Chromium)', ()
       });
       try {
         expect(running.proc.exitCode).toBeNull();
+        expect([9222, 9223, 9224, 9225, 9226, 9229]).not.toContain(running.cdpPort);
         expect(await isChromeCdpReady(`http://127.0.0.1:${String(running.cdpPort)}`)).toBe(true);
       } finally {
         await stopChrome(running);

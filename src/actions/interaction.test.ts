@@ -122,6 +122,7 @@ interface FakePage {
   isClosed: () => boolean;
   on: ReturnType<typeof vi.fn>;
   mainFrame: () => object;
+  frames: () => object[];
   waitForEvent: ReturnType<typeof vi.fn>;
   once: ReturnType<typeof vi.fn>;
   off: ReturnType<typeof vi.fn>;
@@ -148,6 +149,7 @@ function buildFakePage(): {
     isClosed: () => false,
     on: vi.fn(),
     mainFrame: () => ({}),
+    frames: () => [],
     waitForEvent: vi.fn((eventName: string) => {
       // Mark the listener as armed at the moment waitForEvent is called.
       if (eventName === 'filechooser') signalRegistered();

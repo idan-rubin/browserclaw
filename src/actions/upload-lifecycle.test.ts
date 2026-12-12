@@ -34,11 +34,18 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+const frame = { url: () => 'about:blank', parentFrame: () => null };
+
+function chooserWith(setFiles: unknown, evaluate: unknown = vi.fn().mockResolvedValue(undefined)) {
+  return { setFiles, element: () => ({ ownerFrame: () => Promise.resolve(frame), evaluate }) };
+}
+
 function fixture() {
   const emitter = new EventEmitter();
   const choosers: ReturnType<typeof deferred<unknown>>[] = [];
   const page = Object.assign(emitter, {
     url: () => 'about:blank',
+    frames: () => [frame],
     isClosed: () => false,
     keyboard: { press: vi.fn().mockResolvedValue(undefined) },
     waitForEvent: vi.fn((_event: string, opts: { signal: AbortSignal }) => {
@@ -83,7 +90,7 @@ describe('armed upload lifetime', () => {
     const setFiles = vi.fn().mockReturnValue(pending.promise);
     const { done } = await armFileUploadViaPlaywright(options);
     expect(page.waitForEvent).toHaveBeenCalledTimes(1);
-    choosers[0].resolve({ setFiles, element: () => ({ evaluate }) });
+    choosers[0].resolve(chooserWith(setFiles, evaluate));
     await flush();
     let complete = false;
     void done.then(() => {
@@ -109,7 +116,7 @@ describe('armed upload lifetime', () => {
     const rejected = expect(done).rejects.toThrow('completing file upload');
     await vi.advanceTimersByTimeAsync(700);
     vi.setSystemTime(Date.now() - 60_000);
-    choosers[0].resolve({ setFiles, element: () => null });
+    choosers[0].resolve(chooserWith(setFiles));
     await flush();
     expect(setFiles).toHaveBeenCalledWith(options.paths, expect.objectContaining({ timeout: 300 }));
     const signal = (setFiles.mock.calls[0][1] as { signal: AbortSignal }).signal;
@@ -153,7 +160,7 @@ describe('armed upload lifetime', () => {
     const setFiles = vi.fn();
     mocks.validate.mockResolvedValue({ ok: false, error: 'outside root' });
     const first = await armFileUploadViaPlaywright(options);
-    choosers[0].resolve({ setFiles, element: () => null });
+    choosers[0].resolve(chooserWith(setFiles));
     await expect(first.done).rejects.toThrow('path validation failed: outside root');
     expect(page.keyboard.press).toHaveBeenCalledWith('Escape');
     const second = await armFileUploadViaPlaywright({ ...options, paths: [] });
@@ -170,7 +177,7 @@ describe('armed upload lifetime', () => {
     const oldSetFiles = vi.fn();
     const first = await armFileUploadViaPlaywright(options);
     const superseded = expect(first.done).rejects.toThrow('superseded');
-    choosers[0].resolve({ setFiles: oldSetFiles, element: () => null });
+    choosers[0].resolve(chooserWith(oldSetFiles));
     await flush();
     const second = await armFileUploadViaPlaywright({ ...options, paths: [] });
     await superseded;
@@ -188,7 +195,7 @@ describe('armed upload lifetime', () => {
     const pending = deferred<undefined>();
     const setFiles = vi.fn().mockReturnValue(pending.promise);
     const first = await armFileUploadViaPlaywright(options);
-    choosers[0].resolve({ setFiles, element: () => null });
+    choosers[0].resolve(chooserWith(setFiles));
     await flush();
     const superseded = expect(first.done).rejects.toThrow('superseded');
     const next = armFileUploadViaPlaywright({ ...options, paths: [] });

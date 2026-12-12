@@ -122,7 +122,9 @@ describe('assertKnownOptions', () => {
       assertKnownOptions('BrowserClaw.launch', { headles: true, ssrfPolicy: { allowedHostname: ['localhost'] } });
     });
     expect(both.options).toEqual(['headles', 'ssrfPolicy.allowedHostname']);
-    expect(both.expected).toMatch(/^BrowserClaw\.launch\(\{ url\?, headless\?, .*recordVideo\? \}\); ssrfPolicy: \{ /);
+    expect(both.expected).toMatch(
+      /^BrowserClaw\.launch\(\{ url\?, headless\?, .*allowedOutputRoots\? \}\); ssrfPolicy: \{ /,
+    );
     expect(both.message).toContain('Expected: BrowserClaw.launch({ url?, ');
   });
 

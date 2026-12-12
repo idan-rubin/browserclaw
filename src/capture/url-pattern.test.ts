@@ -23,6 +23,14 @@ describe('capture URL patterns', () => {
     expect(matchUrlPattern(pattern, url)).toBe(expected);
   });
 
+  it('checks a long run of wildcards in one pass over the address', () => {
+    const pattern = `*${'a*'.repeat(10_000)}b`;
+    const url = `https://example.com/${'a'.repeat(100_000)}b`;
+    const started = performance.now();
+    expect(matchUrlPattern(pattern, url)).toBe(true);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
   it('rejects an adversarial wildcard near-match without blocking the process', () => {
     // Isolate the old failure mode: synchronous regex backtracking would prevent
     // even a test timeout from running in this process.
