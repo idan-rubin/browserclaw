@@ -9,6 +9,7 @@ import type * as Connection from '../connection.js';
 
 import { snapshotAi } from './ai-snapshot.js';
 import { snapshotAria, snapshotRole } from './aria-snapshot.js';
+import { SnapshotFormChangedError } from './sensitivity-guard.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
 vi.mock('../connection.js', async (importOriginal) => ({
@@ -164,6 +165,30 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
       expect(revealed).toContain('[redacted]');
     },
   );
+
+  it('masks a remembered password when the page immediately removes every restored marker', async () => {
+    await page.setContent(PASSWORD);
+    expect(await captures.ai()).not.toContain(SECRET);
+    await page.locator('input').evaluate((field) => {
+      field.removeAttribute('data-bc-password');
+      field.setAttribute('type', 'text');
+      new MutationObserver(() => {
+        if (field.hasAttribute('data-bc-password')) {
+          field.removeAttribute('data-bc-password');
+          field.setAttribute('data-restored', 'yes');
+        }
+      }).observe(field, { attributes: true, attributeFilter: ['data-bc-password'] });
+    });
+    const revealed = await captures.ai().catch((error: unknown) => {
+      if (!(error instanceof SnapshotFormChangedError)) throw error;
+      return error;
+    });
+    if (typeof revealed === 'string') {
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    }
+    expect(await page.locator('input').getAttribute('data-restored')).toBe('yes');
+  });
 
   const closedPasswordField = (dropsMark: boolean) =>
     page.locator('#host').evaluate(

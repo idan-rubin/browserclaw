@@ -663,11 +663,13 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(attach).not.toHaveBeenCalled();
     });
 
-    it('marks an empty password field after its sample, with one read of each frame', async () => {
+    it('checks each frame once and remembers an empty password field through CDP', async () => {
       await page.setContent('<input aria-label="Password" type="password"><iframe srcdoc="<p>Offer</p>"></iframe>');
       const reads = page.frames().map((frame) => vi.spyOn(frame, 'locator'));
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
       expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 1]);
+      expect(attach).toHaveBeenCalled();
       expect(await page.locator('input').getAttribute(PASSWORD_FIELD_MARKER_ATTRIBUTE)).toBe('');
     });
 
