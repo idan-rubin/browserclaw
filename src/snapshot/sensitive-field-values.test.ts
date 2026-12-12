@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { FieldWatchHandover } from './field-watch-handover.js';
 import type { AXNode } from './native-tree.js';
+import { passwordFieldMemory, rememberPasswordField } from './password-field-memory.js';
 import {
   isSensitiveFieldDescriptor,
   redactAiSnapshotFieldValues,
@@ -12,12 +13,14 @@ import {
 } from './sensitive-field-values.js';
 
 const guarded = vi.hoisted(() => vi.fn());
+const remembered = vi.hoisted(() => vi.fn<(page: Page, timeoutMs: number) => Promise<void>>(() => Promise.resolve()));
 vi.mock(import('./sensitivity-guard.js'), async (original) => ({
   ...(await original()),
   withPageFieldSensitivity: (_page, _timeout, capture) => {
     guarded();
     return capture();
   },
+  rememberPasswordFields: remembered,
 }));
 
 describe('isSensitiveFieldDescriptor', () => {
@@ -289,74 +292,57 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(guarded).not.toHaveBeenCalled();
   });
 
-  function pageKeepingFields() {
-    const calls: string[] = [];
-    const sets: object[] = [];
-    const evaluateAll = vi.fn<(mark: unknown, arg: { fields: object }) => Promise<void>>(() => {
-      calls.push('mark');
-      return Promise.resolve();
-    });
-    const page = singleFramePage({
+  function pageShowingField(count: () => Promise<number>): Page {
+    return singleFramePage({
       url: () => 'about:blank',
-      ariaSnapshot: () => {
-        calls.push('sample');
-        return Promise.resolve('- textbox "Password" [ref=e1]');
-      },
-      locator: () => ({ evaluateAll }),
-      evaluateHandle: () => {
-        calls.push('keep');
-        sets.push({ dispose: () => Promise.resolve() });
-        return Promise.resolve(sets.at(-1));
-      },
+      ariaSnapshot: () => Promise.resolve('- textbox "Password" [ref=e1]'),
+      locator: () => ({ count }),
     });
-    const markedThrough = () => evaluateAll.mock.calls.map(([, arg]) => arg.fields);
-    return { page, calls, sets, evaluateAll, markedThrough };
   }
 
-  it('marks a frame before and after its next sample, through the set of fields kept for it outside the page', async () => {
-    const { page, calls, sets, markedThrough } = pageKeepingFields();
-    await takeRedactedAiSnapshotText(page, 1000);
-    expect(calls).toEqual(['sample', 'keep', 'mark']);
-    await takeRedactedAiSnapshotText(page, 1000);
-    expect(calls.slice(3)).toEqual(['mark', 'sample', 'mark']);
-    expect(sets).toHaveLength(1);
-    expect(markedThrough()).toEqual([sets[0], sets[0], sets[0]]);
+  it.each([
+    ['shows a password field', (): Promise<number> => Promise.resolve(1)],
+    ['cannot be read', (): Promise<number> => Promise.reject(new Error('Frame was detached'))],
+  ])('keeps the password fields of a page that %s, once its sample is taken', async (_name, count) => {
+    guarded.mockClear();
+    remembered.mockClear();
+    const page = pageShowingField(count);
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- textbox "Password" [ref=e1]');
+    expect(remembered.mock.calls.map(([kept]) => kept)).toEqual([page]);
+    expect(guarded).not.toHaveBeenCalled();
   });
 
-  it('keeps a new set of fields for a frame whose document was replaced', async () => {
-    const { page, sets, evaluateAll, markedThrough } = pageKeepingFields();
-    await takeRedactedAiSnapshotText(page, 1000);
-    evaluateAll.mockRejectedValueOnce(new Error('Execution context was destroyed'));
-    await takeRedactedAiSnapshotText(page, 1000);
-    expect(sets).toHaveLength(2);
-    expect(markedThrough()).toEqual([sets[0], sets[0], sets[1]]);
-    await takeRedactedAiSnapshotText(page, 1000);
-    expect(markedThrough().slice(3)).toEqual([sets[1], sets[1]]);
+  it('control: keeps nothing for a page whose fields are not password fields', async () => {
+    remembered.mockClear();
+    await takeRedactedAiSnapshotText(
+      pageShowingField(() => Promise.resolve(0)),
+      1000,
+    );
+    expect(remembered).not.toHaveBeenCalled();
   });
 
-  it('holds the fields it keeps weakly and forgets one the page has freed', async () => {
-    const { page, evaluateAll } = pageKeepingFields();
+  it('guards every sample of a page whose password fields are kept, without looking for them again', async () => {
+    guarded.mockClear();
+    remembered.mockClear();
+    const count = vi.fn(() => Promise.resolve(1));
+    const page = pageShowingField(count);
+    rememberPasswordField(passwordFieldMemory(page), 'frame', 'document', 7);
     await takeRedactedAiSnapshotText(page, 1000);
-    const mark = evaluateAll.mock.calls[0][0] as (
-      found: object[],
-      arg: { fields: Set<WeakRef<object>>; marker: string },
-    ) => void;
-    const attributes = new Set<string>();
-    const field = {
-      hasAttribute: (name: string) => attributes.has(name),
-      setAttribute: (name: string) => attributes.add(name),
-    };
-    const freed = { deref: () => undefined } as WeakRef<object>;
-    const fields = new Set([freed]);
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(guarded).toHaveBeenCalledTimes(2);
+    expect(count).not.toHaveBeenCalled();
+    expect(remembered).not.toHaveBeenCalled();
+  });
 
-    mark([field], { fields, marker: 'data-bc-password' });
-    mark([field], { fields, marker: 'data-bc-password' });
-    expect([...fields].map((kept) => kept.deref())).toEqual([field]);
-    expect([...fields][0]).toBeInstanceOf(WeakRef);
-
-    attributes.clear();
-    mark([], { fields, marker: 'data-bc-password' });
-    expect([...attributes]).toEqual(['data-bc-password']);
+  it('returns the sample and says why when its password fields could not be kept', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    remembered.mockRejectedValueOnce(new Error('Field observation could not start.'));
+    const page = pageShowingField(() => Promise.resolve(1));
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- textbox "Password" [ref=e1]');
+    expect(warn.mock.calls.map(([message]) => String(message))).toEqual([
+      '[browserclaw] could not keep a password field masked for later snapshots (Field observation could not start.)',
+    ]);
+    warn.mockRestore();
   });
 
   it('guards a page from the sample that prints a field value until a sample prints none', async () => {

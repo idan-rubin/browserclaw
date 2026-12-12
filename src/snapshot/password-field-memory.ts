@@ -1,53 +1,45 @@
-import type { Frame, JSHandle } from 'playwright-core';
+import type { Page } from 'playwright-core';
 
-import { PASSWORD_FIELD_MARKER_ATTRIBUTE, PASSWORD_FIELD_SELECTOR } from './field-descriptor.js';
-
-const KNOWN_PASSWORD_FIELD_SELECTOR = `${PASSWORD_FIELD_SELECTOR}, input[${PASSWORD_FIELD_MARKER_ATTRIBUTE}]`;
-
-// Held from this side, outside the page's DOM, so a page that drops the mark from a field does not unmask it.
-const fieldsByFrame = new WeakMap<Frame, JSHandle<Set<WeakRef<Element>>>>();
-
-export function remembersPasswordFields(frame: Frame): boolean {
-  return fieldsByFrame.has(frame);
+interface DocumentFields {
+  loaderId: string;
+  ids: Set<number>;
 }
 
-async function markFrame(frame: Frame): Promise<void> {
-  const fields = fieldsByFrame.get(frame) ?? (await frame.evaluateHandle(() => new Set<WeakRef<Element>>()));
-  fieldsByFrame.set(frame, fields);
-  try {
-    await frame.locator(KNOWN_PASSWORD_FIELD_SELECTOR).evaluateAll(
-      (found, { fields, marker }) => {
-        const kept = new Set<Element>();
-        for (const ref of fields) {
-          const field = ref.deref();
-          if (field) kept.add(field);
-          else fields.delete(ref);
-        }
-        for (const field of found) if (!kept.has(field)) fields.add(new WeakRef(field));
-        for (const field of [...kept, ...found]) if (!field.hasAttribute(marker)) field.setAttribute(marker, '');
-      },
-      { fields, marker: PASSWORD_FIELD_MARKER_ATTRIBUTE },
-    );
-  } catch (error) {
-    // The fields belong to a document the frame no longer shows.
-    fieldsByFrame.delete(frame);
-    await fields.dispose().catch(() => undefined);
-    throw error;
+/**
+ * The backend node ids of a page's password fields, by frame, for the document each frame shows.
+ * Held on this side only, so no page script can reach it; an id does not keep its node alive.
+ */
+export type PasswordFieldMemory = Map<string, DocumentFields>;
+
+const memoryByPage = new WeakMap<Page, PasswordFieldMemory>();
+
+export function passwordFieldMemory(page: Page): PasswordFieldMemory {
+  let memory = memoryByPage.get(page);
+  if (!memory) {
+    memory = new Map();
+    memoryByPage.set(page, memory);
   }
+  return memory;
 }
 
-/** Mark every password field of the frames, and every field that was one at an earlier call. */
-export async function markPasswordFields(frames: Frame[], timeoutMs: number): Promise<void> {
-  if (frames.length === 0) return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      Promise.allSettled(frames.map(markFrame)),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+export function remembersPasswordFields(page: Page): boolean {
+  return (memoryByPage.get(page)?.size ?? 0) > 0;
+}
+
+export function rememberedPasswordFields(memory: PasswordFieldMemory, frame: string, loaderId: string): number[] {
+  const fields = memory.get(frame);
+  if (fields?.loaderId === loaderId) return [...fields.ids];
+  memory.delete(frame);
+  return [];
+}
+
+export function rememberPasswordField(memory: PasswordFieldMemory, frame: string, loaderId: string, id: number): void {
+  const fields = memory.get(frame);
+  if (fields?.loaderId === loaderId) fields.ids.add(id);
+  else memory.set(frame, { loaderId, ids: new Set([id]) });
+}
+
+export function forgetPasswordField(memory: PasswordFieldMemory, frame: string, id: number): void {
+  const fields = memory.get(frame);
+  if (fields?.ids.delete(id) === true && fields.ids.size === 0) memory.delete(frame);
 }

@@ -7,6 +7,8 @@ import { withPlaywrightPageCdpSession } from '../connection.js';
 export interface ObservationTopology {
   mainFrame: string;
   roots: { id: number; frame: string; closed: boolean; openHost?: string }[];
+  /** The loader of the document each frame shows. */
+  documents: Map<string, string>;
   textNodeIds?: Set<number>;
 }
 

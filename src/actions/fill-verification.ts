@@ -3,7 +3,7 @@ import type { Locator, Page } from 'playwright-core';
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
 import { PASSWORD_FIELD_MARKER_ATTRIBUTE } from '../snapshot/field-descriptor.js';
-import { markPasswordFields } from '../snapshot/password-field-memory.js';
+import { rememberPasswordFields } from '../snapshot/sensitivity-guard.js';
 
 const VERIFY_READS = 5;
 const VERIFY_INTERVAL_MS = 50;
@@ -104,7 +104,7 @@ async function readFieldState(
   return undefined;
 }
 
-/** Read a field about to be typed into. A password field is remembered, so its value stays masked without its mark. */
+/** Read a field about to be typed into. A password field is kept first, so what is typed stays masked without its mark. */
 export async function readFieldBeforeEntry(
   page: Page,
   locator: Locator,
@@ -113,7 +113,8 @@ export async function readFieldBeforeEntry(
   signal?: AbortSignal,
 ): Promise<FieldState | undefined> {
   const state = await readFieldState(locator, deadline, label, signal);
-  if (state?.type === 'password') await markPasswordFields(page.frames(), deadline.remaining());
+  if (state?.type === 'password')
+    await raceDeadline(rememberPasswordFields(page, deadline.remaining()), deadline, { signal });
   return state;
 }
 
