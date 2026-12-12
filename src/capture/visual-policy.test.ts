@@ -94,11 +94,11 @@ describe('PDF limits', () => {
       const shortened = expect(pdfViaPlaywright({ cdpUrl, timeoutMs: 500 })).rejects.toThrow('timed out');
       await vi.advanceTimersByTimeAsync(500);
       await shortened;
-      expect(page.listenerCount('framenavigated')).toBe(2);
+      expect(page.listenerCount('frameattached')).toBe(1);
       await vi.advanceTimersByTimeAsync(29500);
       await byDefault;
       expect(render).toHaveBeenCalledTimes(2);
-      expect(page.listenerCount('framenavigated')).toBe(0);
+      expect(page.listenerCount('frameattached')).toBe(0);
     } finally {
       vi.useRealTimers();
     }

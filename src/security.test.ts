@@ -2349,11 +2349,10 @@ describe('security.ts', () => {
       ).resolves.toBeDefined();
     });
 
-    it('holds a discovered endpoint on another authority to the default policy when none is passed', async () => {
+    it('holds a discovered endpoint on another host to the default policy when none is passed', async () => {
       const configuredUrl = 'http://192.168.1.50:9222';
       for (const discoveredUrl of [
         'ws://192.168.1.100:9222/devtools/browser/abc',
-        'ws://192.168.1.50:6379/devtools/browser/abc',
         'ws://169.254.169.254/devtools/browser/abc',
       ]) {
         await expect(
@@ -2362,6 +2361,7 @@ describe('security.ts', () => {
       }
       for (const discoveredUrl of [
         'ws://192.168.1.50:9222/devtools/browser/abc',
+        'ws://192.168.1.50:9333/devtools/browser/abc',
         'ws://93.184.216.34:9222/devtools/browser/abc',
       ]) {
         await expect(

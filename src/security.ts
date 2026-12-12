@@ -184,6 +184,14 @@ function keepsConfiguredCdpAuthority(discoveredUrl: string, configuredUrl: strin
   }
 }
 
+function keepsConfiguredCdpHost(discoveredUrl: string, configuredUrl: string): boolean {
+  try {
+    return normalizeHostname(new URL(discoveredUrl).hostname) === normalizeHostname(new URL(configuredUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function assertDiscoveredCdpEndpointMatchesConfigured(
   discoveredUrl: string,
   configuredUrl: string,
@@ -204,7 +212,7 @@ export interface CdpEndpointSourceOptions {
 
 /**
  * Validate a CDP endpoint URL against an SSRF policy. No-op without a policy, except that a
- * discovered endpoint on another authority than the configured one is held to the default policy.
+ * discovered endpoint on another host than the configured one is held to the default policy.
  * Loopback hostnames (`localhost`, `127.0.0.1`, `[::1]`) are allowed by default
  * when no explicit `allowedHostnames` or `hostnameAllowlist` is provided.
  * To reach a non-loopback private/internal endpoint, add its hostname to
@@ -229,11 +237,11 @@ export async function resolveCdpEndpointPin(
 ): Promise<PinnedHostname | undefined> {
   if (options?.source === 'discovered' && options.configuredUrl !== undefined)
     assertDiscoveredCdpEndpointMatchesConfigured(cdpUrl, options.configuredUrl, ssrfPolicy);
-  const leavesConfiguredAuthority =
+  const leavesConfiguredHost =
     options?.source === 'discovered' &&
     options.configuredUrl !== undefined &&
-    !keepsConfiguredCdpAuthority(cdpUrl, options.configuredUrl);
-  const policy = ssrfPolicy ?? (leavesConfiguredAuthority ? {} : undefined);
+    !keepsConfiguredCdpHost(cdpUrl, options.configuredUrl);
+  const policy = ssrfPolicy ?? (leavesConfiguredHost ? {} : undefined);
   if (!policy) return;
   let parsed: URL;
   try {

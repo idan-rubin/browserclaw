@@ -23,7 +23,7 @@ it.skipIf(executablePath === undefined)(
     try {
       const page = await browser.newPage();
       getPage.mockResolvedValue(page);
-      const url = 'http://fixture.test/data';
+      const url = 'http://93.184.216.34/data';
       await page.route(url, (route) => route.fulfill({ contentType: 'text/plain', body: 'ready' }));
       const options = { cdpUrl: 'test', url, timeoutMs: 3000 };
       const [request, response] = await Promise.all([
