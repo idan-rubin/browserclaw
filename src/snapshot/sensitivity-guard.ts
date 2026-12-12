@@ -5,9 +5,9 @@ import { withPlaywrightPageCdpSession } from '../connection.js';
 import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
-  PASSWORD_FIELD_SELECTOR,
   SENSITIVE_AUTOCOMPLETE_TOKENS,
   SENSITIVE_FIELD_SELECTOR,
+  UNMARKED_PASSWORD_FIELD_SELECTOR,
 } from './field-descriptor.js';
 import {
   rememberTextNode,
@@ -141,6 +141,10 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
     try {
       for (const record of records) {
         if (record.type === 'attributes') {
+          if (record.attributeName === marker) {
+            if (record.oldValue !== null && !Element.prototype.hasAttribute.call(record.target, marker)) sensitivityChanged = true;
+            continue;
+          }
           const previous = (record.oldValue || '').toLowerCase();
           const wasSensitive = record.attributeName === 'type'
             ? record.target instanceof HTMLInputElement && previous === 'password'
@@ -166,7 +170,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
     }
   }
   const observer = new MutationObserver(inspect);
-  for (const root of roots) observer.observe(root, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['type', 'autocomplete'] });
+  for (const root of roots) observer.observe(root, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['type', 'autocomplete', marker] });
   const timer = setTimeout(() => {
     observer.disconnect();
     detached.clear();
@@ -303,7 +307,7 @@ async function observeFieldSensitivity<T>(
           arguments: [
             { value: SENSITIVE_FIELD_SELECTOR },
             { value: [...SENSITIVE_AUTOCOMPLETE_TOKENS] },
-            { value: `${PASSWORD_FIELD_SELECTOR}:not([${PASSWORD_FIELD_MARKER_ATTRIBUTE}])` },
+            { value: UNMARKED_PASSWORD_FIELD_SELECTOR },
             { value: PASSWORD_FIELD_MARKER_ATTRIBUTE },
             { value: timeoutMs },
             { value: [...new Set(groupRoots.flatMap((root) => (root.openHost !== undefined ? [root.openHost] : [])))] },

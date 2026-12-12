@@ -7,6 +7,7 @@ import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
   SENSITIVE_FIELD_SELECTOR,
+  UNMARKED_PASSWORD_FIELD_SELECTOR,
   type FieldDescriptor,
 } from './field-descriptor.js';
 import type { FieldWatchHandover } from './field-watch-handover.js';
@@ -208,6 +209,27 @@ async function ordinaryFieldCount(
   }
 }
 
+// A frame that prints no field value is not observed, so an empty password field in it is marked here.
+async function markPasswordFields(frames: Frame[], timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(
+        frames.map(async (frame) => {
+          await frame.locator(UNMARKED_PASSWORD_FIELD_SELECTOR).evaluateAll((fields, marker) => {
+            for (const field of fields) field.setAttribute(marker, '');
+          }, PASSWORD_FIELD_MARKER_ATTRIBUTE);
+        }),
+      ),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function takeRedactedAiSnapshotText(
   page: Page,
   timeoutMs: number,
@@ -217,6 +239,7 @@ export async function takeRedactedAiSnapshotText(
   const until = Date.now() + timeoutMs;
   const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
   let warned = false;
+  let showsField = false;
   const sample = async (guarded: ReadonlySet<Frame>): Promise<{ text: string; printed?: Set<Frame> }> => {
     const covered = guarded.size > 0 && page.frames().every((frame) => guarded.has(frame)) ? undefined : guarded;
     const mainDocumentOnly = covered?.size === 1 && covered.has(page.mainFrame());
@@ -225,6 +248,7 @@ export async function takeRedactedAiSnapshotText(
     const capture = async (): Promise<string> => {
       printed.clear();
       raw = await takeAiSnapshotText(page, remaining(), opts);
+      showsField ||= raw.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''));
       if (opts.fieldWatch && mainDocumentOnly) opts.signal?.throwIfAborted();
       return await redactAiSnapshotFieldValues(raw, async (ref) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -270,10 +294,15 @@ export async function takeRedactedAiSnapshotText(
   };
   const known = fieldFramesByPage.get(page);
   const guarded = new Set(known?.url === page.url() ? page.frames().filter((frame) => known.frames.has(frame)) : []);
+  const marked = async (text: string): Promise<string> => {
+    const unobserved = page.frames().filter((frame) => !guarded.has(frame));
+    if (showsField && unobserved.length > 0) await markPasswordFields(unobserved, remaining());
+    return text;
+  };
   for (let last = false; ; last = true) {
     opts.signal?.throwIfAborted();
     const { text, printed } = await sample(guarded);
-    if (!printed) return text;
+    if (!printed) return await marked(text);
     const frames = new Set<Frame>();
     for (const frame of printed)
       for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) frames.add(owner);
@@ -281,7 +310,7 @@ export async function takeRedactedAiSnapshotText(
     if (unguarded.length === 0 || last) {
       if (frames.size > 0) fieldFramesByPage.set(page, { url: page.url(), frames });
       else fieldFramesByPage.delete(page);
-      return text;
+      return await marked(text);
     }
     for (const frame of unguarded) guarded.add(frame);
     fieldFramesByPage.set(page, { url: page.url(), frames });
