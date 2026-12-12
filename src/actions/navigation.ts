@@ -532,32 +532,50 @@ export async function assertInteractionNavigationCompletedSafely<T>(opts: {
   }
 }
 
-const READY_STATE_READ_MS = 1000;
+const PAGE_READ_MS = 1000;
 
 function isPlaywrightTimeout(error: unknown): boolean {
   return error instanceof Error && error.name === 'TimeoutError';
 }
 
-async function readReadyState(page: Page): Promise<string> {
-  if (page.isClosed()) return 'unknown';
+async function readFromPage<T>(page: Page, what: string, read: () => Promise<T>, unread: T): Promise<T> {
+  if (page.isClosed()) return unread;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      (async () => await page.evaluate(() => document.readyState))().catch((error: unknown) => {
-        console.warn(
-          `[browserclaw] could not read document.readyState: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        return 'unknown';
+      (async () => await read())().catch((error: unknown) => {
+        console.warn(`[browserclaw] could not read ${what}: ${error instanceof Error ? error.message : String(error)}`);
+        return unread;
       }),
-      new Promise<string>((resolve) => {
+      new Promise<T>((resolve) => {
         timer = setTimeout(() => {
-          resolve('unknown');
-        }, READY_STATE_READ_MS);
+          resolve(unread);
+        }, PAGE_READ_MS);
       }),
     ]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function readReadyState(page: Page): Promise<string> {
+  return await readFromPage(
+    page,
+    'document.readyState',
+    async () => await page.evaluate(() => document.readyState),
+    'unknown',
+  );
+}
+
+/** Playwright drops the frames of a page the browser restores, and the browser does not announce them again. */
+async function hasUnseenFrames(page: Page): Promise<boolean> {
+  if (page.mainFrame().childFrames().length > 0) return false;
+  return await readFromPage(
+    page,
+    'the frames in the page',
+    async () => (await page.locator('iframe, frame').count()) > 0,
+    false,
+  );
 }
 
 /** Track whether the main frame committed a new document while `run` was in progress. */
@@ -817,18 +835,9 @@ export async function traverseHistoryViaPlaywright(opts: {
   ensurePageState(page);
   const deadline = Date.now() + opts.timeoutMs;
   const commit = watchMainFrameCommit(page);
-  try {
+  const guarded = async <T>(action: () => Promise<T>): Promise<T> =>
     await assertInteractionNavigationCompletedSafely({
-      action: async () => {
-        if (opts.move === 'reload') {
-          await page.reload({ timeout: opts.timeoutMs });
-          return;
-        }
-        await page[opts.move]({ timeout: opts.timeoutMs, waitUntil: 'commit' });
-        // The browser fires no load event for a page it restores from its back/forward cache.
-        if (commit.committed() && (await readReadyState(page)) !== 'complete')
-          await page.waitForLoadState('load', { timeout: Math.max(1, deadline - Date.now()) });
-      },
+      action,
       cdpUrl: opts.cdpUrl,
       page,
       previousUrl: page.url(),
@@ -837,6 +846,21 @@ export async function traverseHistoryViaPlaywright(opts: {
       // A committed document is the user's page now; only an uncommitted move is still ours to stop.
       stopLoadingOnActionError: (error) => isPlaywrightTimeout(error) && !commit.committed(),
     });
+  const remaining = (): number => Math.max(1, deadline - Date.now());
+  try {
+    const alreadyLoaded = await guarded(async () => {
+      if (opts.move === 'reload') {
+        await page.reload({ timeout: opts.timeoutMs });
+        return false;
+      }
+      await page[opts.move]({ timeout: opts.timeoutMs, waitUntil: 'commit' });
+      if (!commit.committed()) return false;
+      // The browser fires no load event for a page it restores from its back/forward cache.
+      if ((await readReadyState(page)) === 'complete') return true;
+      await page.waitForLoadState('load', { timeout: remaining() });
+      return false;
+    });
+    if (alreadyLoaded && (await hasUnseenFrames(page))) await guarded(() => page.reload({ timeout: remaining() }));
   } catch (error) {
     if (!isPlaywrightTimeout(error)) throw error;
     throw await navigationTimeoutError({
