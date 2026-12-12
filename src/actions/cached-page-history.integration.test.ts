@@ -83,6 +83,56 @@ describe.skipIf(realBrowserExecutable === undefined)(
       }
     }, 30_000);
 
+    const changes = (['goBack', 'goForward'] as const).flatMap((move) =>
+      (['removes', 'replaces', 'redirects'] as const).map((change) => ({ move, change })),
+    );
+
+    it.each(changes)(
+      '$move completes when pageshow $change a cross-site frame',
+      async ({ move, change }) => {
+        site.page('/fresh', `<!doctype html><button onclick="this.textContent='Clicked'">Fresh button</button>`, {
+          cacheable: true,
+        });
+        const tab = await browser.open(site.origin + '/elsewhere');
+        try {
+          await tab.goto(site.origin + '/host-another-site');
+          await tab.waitFor({ loadState: 'load' });
+          await tab.evaluate(`() => {
+            window.draft = 'unsaved';
+            addEventListener('pageshow', (event) => {
+              if (!event.persisted) return;
+              const frame = document.querySelector('iframe');
+              if ('${change}' === 'removes') setTimeout(() => frame.remove(), 0);
+              else if ('${change}' === 'redirects') frame.src = '/fresh';
+              else {
+                const fresh = document.createElement('iframe');
+                fresh.src = '${site.crossOrigin}/fresh';
+                setTimeout(() => frame.replaceWith(fresh), 0);
+              }
+            });
+          }`);
+          if (move === 'goBack') await tab.goto(site.origin + '/plain');
+          else await tab.goBack({ timeoutMs: 3000 });
+          await tab[move]({ timeoutMs: 3000 });
+          expect(await title(tab)).toBe('restored');
+          expect(await tab.evaluate('() => window.draft')).toBe('unsaved');
+          if (change === 'removes') {
+            await expect.poll(async () => (await tab.snapshot()).snapshot).not.toContain('Inner button');
+            return;
+          }
+          await expect.poll(async () => (await tab.snapshot()).snapshot).toContain('Fresh button');
+          const { refs } = await tab.snapshot();
+          const ref = Object.keys(refs).find((id) => refs[id].name === 'Fresh button');
+          expect.assert(ref !== undefined);
+          await tab.click(ref);
+          expect((await tab.snapshot()).snapshot).toContain('Clicked');
+        } finally {
+          await browser.close(tab.id);
+        }
+      },
+      30_000,
+    );
+
     const modes: [string, SnapshotOptions][] = [
       ['ai', {}],
       ['aria refs', { mode: 'role', refsMode: 'aria' }],

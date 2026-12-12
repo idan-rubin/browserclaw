@@ -247,11 +247,13 @@ export async function connectOverPinnedCdp(
         clearTimeout(timer);
         if (closeReason === undefined) receive(record(reply.result)?.frameTree as FrameTree | undefined);
       });
-      const timer = setTimeout(() => {
-        internalReplies.delete(id);
-        receive(undefined);
-      }, 5000);
+      const cancel = (): void => {
+        clearTimeout(timer);
+        if (internalReplies.delete(id)) receive(undefined);
+      };
+      const timer = setTimeout(cancel, 5000);
       timer.unref();
+      return cancel;
     },
     resetRefs(sessionId, uniqueContextId) {
       sendInternal(
@@ -329,8 +331,8 @@ export async function connectOverPinnedCdp(
           });
         }
       }
-      deliver(message);
       restore.receive(message);
+      deliver(message);
     } catch {
       close();
     }

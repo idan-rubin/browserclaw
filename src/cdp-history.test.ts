@@ -10,7 +10,9 @@ const world = '__playwright_utility_world_test';
 function setup() {
   const emit = vi.fn();
   const resetRefs = vi.fn();
-  const readTree = vi.fn<(session: string, receive: (tree: FrameTree | undefined) => void) => void>();
+  const readTree = vi.fn((_session: string, receive: (tree: FrameTree | undefined) => void) => () => {
+    receive(undefined);
+  });
   const history = createHistoryRestore({ emit, resetRefs, readTree });
   history.receive({
     method: 'Target.attachedToTarget',
@@ -67,6 +69,25 @@ it('only clears refs in the registered isolated world and finishes children befo
     method: 'Page.lifecycleEvent',
     params: { frameId: child.id, loaderId: child.loaderId, name: 'load' },
   });
+  expect(emit).toHaveBeenLastCalledWith({
+    sessionId: 's',
+    method: 'Page.lifecycleEvent',
+    params: { frameId: frame.id, loaderId: frame.loaderId, name: 'load' },
+  });
+});
+
+it.each(['pending', 'complete'])('finishes the live page when a child detaches with its tree read %s', (state) => {
+  const { send, restore, emit, readTree } = setup();
+  send('Target.attachedToTarget', { sessionId: 'child-session', targetInfo: { type: 'iframe', targetId: child.id } });
+  restore();
+  const [, readMain] = readTree.mock.calls[0];
+  const [, readChild] = readTree.mock.calls[1];
+  if (state === 'complete') readChild({ frame: child });
+  else readMain({ frame });
+  expect(emit).not.toHaveBeenCalled();
+  send('Target.detachedFromTarget', { sessionId: 'child-session' });
+  if (state === 'complete') readMain({ frame });
+  expect(emit).toHaveBeenCalledTimes(2);
   expect(emit).toHaveBeenLastCalledWith({
     sessionId: 's',
     method: 'Page.lifecycleEvent',

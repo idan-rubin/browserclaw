@@ -19,7 +19,7 @@ interface Context {
 interface Params {
   type?: string;
   sessionId?: string;
-  targetInfo?: { type: string; targetId: string };
+  targetInfo?: { type: string; targetId: string; parentFrameId?: string };
   frame?: Frame;
   frameId?: string;
   context?: Context;
@@ -30,15 +30,17 @@ interface Renderer {
   id: string;
   target: string;
   parent?: Renderer;
+  parentFrameId?: string;
   children: Set<Renderer>;
   utilityWorld?: string;
   contexts?: Map<number, Context>;
   restoring?: Set<string>;
+  cancelRead?: () => void;
 }
 
 interface Transport {
   emit: (message: object) => void;
-  readTree: (session: string, receive: (tree: FrameTree | undefined) => void) => void;
+  readTree: (session: string, receive: (tree: FrameTree | undefined) => void) => () => void;
   resetRefs: (session: string, uniqueId: string) => void;
 }
 
@@ -105,6 +107,7 @@ export function createHistoryRestore(transport: Transport) {
     sessions.delete(renderer.id);
     renderer.parent?.children.delete(renderer);
     for (const child of renderer.children) detach(child);
+    renderer.cancelRead?.();
   }
 
   function restore(root: Renderer, loaderId: string): void {
@@ -118,15 +121,16 @@ export function createHistoryRestore(transport: Transport) {
     const branches: Branch[] = [];
     let pending = renderers.length;
     for (const renderer of renderers) {
-      transport.readTree(renderer.id, (tree) => {
+      renderer.cancelRead?.();
+      renderer.cancelRead = transport.readTree(renderer.id, (tree) => {
+        delete renderer.cancelRead;
         if (tree?.frame.id === renderer.target) branches.push({ renderer, tree });
         if (--pending !== 0) return;
         const live = branches.filter(
           ({ renderer }) => renderer.restoring === changed && sessions.get(renderer.id) === renderer,
         );
         const main = live.find(({ renderer }) => renderer === root);
-        if (main?.tree.frame.loaderId === loaderId && live.length === renderers.length)
-          replay(transport, main, live, changed);
+        if (main?.tree.frame.loaderId === loaderId) replay(transport, main, live, changed);
         for (const item of renderers) {
           if (item.restoring !== changed) continue;
           delete item.restoring;
@@ -166,6 +170,7 @@ export function createHistoryRestore(transport: Transport) {
         target: target.targetId,
         children: new Set(),
         parent: session,
+        parentFrameId: target.parentFrameId,
         utilityWorld: session?.utilityWorld,
       };
       sessions.set(id, child);
@@ -174,7 +179,21 @@ export function createHistoryRestore(transport: Transport) {
     }
     if (method === 'Target.detachedFromTarget' && params.sessionId !== undefined) {
       const detached = sessions.get(params.sessionId);
-      if (detached) detach(detached);
+      if (!detached) return;
+      const { restoring, target, parentFrameId } = detached;
+      // Playwright needs the old frame for a process swap before its session disappears.
+      if (
+        restoring &&
+        detached.parent?.restoring === restoring &&
+        parentFrameId !== undefined &&
+        !restoring.has(target)
+      )
+        transport.emit({
+          sessionId: detached.id,
+          method: 'Page.frameAttached',
+          params: { frameId: target, parentFrameId },
+        });
+      detach(detached);
       return;
     }
     if (!session) return;
