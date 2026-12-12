@@ -2,7 +2,6 @@ import type { Locator, Page } from 'playwright-core';
 
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
-import { PASSWORD_FIELD_MARKER_ATTRIBUTE } from '../snapshot/field-descriptor.js';
 import { rememberPasswordFields } from '../snapshot/sensitivity-guard.js';
 
 const VERIFY_READS = 5;
@@ -66,7 +65,6 @@ function isRejected(outcome: FillOutcome): outcome is FieldValueOutcome {
 
 /**
  * Read a field's kind, type, value and maxlength. Undefined when the read fails or hits the deadline.
- * A password field is marked on the way, so its value stays masked if the page later shows it.
  */
 async function readFieldState(
   locator: Locator,
@@ -77,19 +75,18 @@ async function readFieldState(
   try {
     const outcome = await deadline.race(
       locator.evaluate(
-        (el: Element, marker: string) => {
+        (el: Element) => {
           const tag = el.tagName.toLowerCase();
           if (tag === 'input' || tag === 'textarea') {
             const field = el as HTMLInputElement | HTMLTextAreaElement;
             const type = tag === 'input' ? (field as HTMLInputElement).type.toLowerCase() : '';
-            if (type === 'password') field.setAttribute(marker, '');
             return { kind: tag, type, value: field.value, maxLength: field.maxLength };
           }
           if ((el as HTMLElement).isContentEditable)
             return { kind: 'contenteditable', type: '', value: (el as HTMLElement).innerText, maxLength: -1 };
           return { kind: 'other', type: '', value: '', maxLength: -1 };
         },
-        PASSWORD_FIELD_MARKER_ATTRIBUTE,
+        undefined,
         { timeout: deadline.remaining(), signal },
       ),
     );

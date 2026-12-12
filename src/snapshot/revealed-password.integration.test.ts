@@ -166,6 +166,25 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     },
   );
 
+  it.each([false, true])('stops entry when the page strips the first password marker (slowly=%s)', async (slowly) => {
+    await page.setContent('<input aria-label="Password" type="password">');
+    const field = page.locator('input');
+    await field.evaluate((input) => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        input.removeAttribute('data-bc-password');
+        input.setAttribute('type', 'text');
+      });
+      observer.observe(input, { attributes: true, attributeFilter: ['data-bc-password'] });
+    });
+    await expect(typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly })).rejects.toThrow(
+      /form|sensitivity/i,
+    );
+    expect(await field.getAttribute('type')).toBe('text');
+    expect(await field.inputValue()).toBe('');
+    expect(await captures.ai()).not.toContain(SECRET);
+  });
+
   it('masks a remembered password when the page immediately removes every restored marker', async () => {
     await page.setContent(PASSWORD);
     expect(await captures.ai()).not.toContain(SECRET);
