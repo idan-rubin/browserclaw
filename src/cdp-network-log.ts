@@ -405,7 +405,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
         return;
       }
       if (!session || typeof sessionId !== 'string') return;
-      const observation = session.sources.receive(method, params, sessionId);
+      const observation = session.sources.receive(method, params, sessionId, session.log.inFlight);
       if (!OBSERVED_METHODS.has(method)) return observation;
       const log = session.log;
       if (method.startsWith('Page.')) {

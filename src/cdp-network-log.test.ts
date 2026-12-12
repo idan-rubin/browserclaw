@@ -378,3 +378,26 @@ it('keeps early preflights hidden until their own session identifies the request
   send('Network.requestWillBeSent', { requestId: 'fetch', loaderId: 'subdoc' }, 'child');
   expect(pending).toEqual(['https://top.test', 'https://child.test']);
 });
+
+it('retains a delayed response source through history eviction only in the owning session until completion', () => {
+  const { send, attach } = observationFixture();
+  send('Page.frameNavigated', { frame: { id: 'tab', url: 'https://top.test/', loaderId: 'top' } });
+  attach('child', 'iframe', 'sub', 'main');
+  const start = (requestId: string) =>
+    send('Network.requestWillBeSent', { frameId: 'tab', loaderId: 'top', requestId });
+  start('slow');
+  start('failed');
+  for (let i = 0; i < 501; i++) {
+    const requestId = String(i);
+    start(requestId);
+    send('Network.loadingFinished', { requestId });
+  }
+  const response = (requestId: string, session = 'main') => send('Network.responseReceived', { requestId }, session);
+  expect(response('slow', 'child')).toBeUndefined();
+  expect(response('slow')).toEqual(['https://top.test']);
+  expect(response('failed')).toEqual(['https://top.test']);
+  send('Network.loadingFinished', { requestId: 'slow' });
+  send('Network.loadingFailed', { requestId: 'failed' });
+  expect(response('slow')).toBeUndefined();
+  expect(response('failed')).toBeUndefined();
+});

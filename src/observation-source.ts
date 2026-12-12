@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 type Source = readonly string[] | undefined;
+type ActiveRequests = ReadonlyMap<string, { sessionId: string }>;
 type Fields = Record<string, unknown>;
 interface FrameSource {
   owner: symbol;
@@ -152,7 +153,14 @@ export class SessionSources {
     if (Array.isArray(tree.childFrames)) for (const child of tree.childFrames) this.tree(child);
   }
 
-  receive(method: string, params: Fields, session: string): Observation | undefined {
+  private request(id: string, session: string, active: ActiveRequests) {
+    const key = session + ':' + id;
+    if (this.page.requests.has(key)) return this.page.requests.get(key);
+    const row = active.get(id);
+    return row?.sessionId === session ? sourceOf(row) : undefined;
+  }
+
+  receive(method: string, params: Fields, session: string, active: ActiveRequests): Observation | undefined {
     const page = this.page;
     switch (method) {
       case 'Page.frameNavigated':
@@ -210,8 +218,8 @@ export class SessionSources {
         };
       case 'Network.requestWillBeSent': {
         const loader = field(params.loaderId);
-        const key = field(params.requestId) !== undefined ? session + ':' + String(params.requestId) : undefined;
-        const previous = key !== undefined ? page.requests.get(key) : undefined;
+        const requestId = field(params.requestId);
+        const previous = requestId !== undefined ? this.request(requestId, session, active) : undefined;
         let source: Source;
         if (params.type === 'Document') {
           const url = origin(fields(params.request)?.url);
@@ -231,8 +239,8 @@ export class SessionSources {
             const id = field(initiator.requestId);
             if (id !== undefined) {
               const trigger = session + ':' + id;
-              source = page.requests.get(trigger);
-              if (!page.requests.has(trigger)) {
+              source = this.request(id, session, active);
+              if (source === undefined && !page.requests.has(trigger)) {
                 // Chrome can announce OPTIONS before the initiating request.
                 const pending = this.preflights.get(id) ?? [];
                 remember(this.preflights, id, pending);
@@ -244,16 +252,15 @@ export class SessionSources {
             if (frame?.owner === this.owner) source = frame.source;
           }
         }
-        if (key !== undefined) {
-          let combined = source;
-          if (page.requests.has(key))
-            combined = previous && source ? [...new Set([...previous, ...source])] : undefined;
-          remember(page.requests, key, combined);
-          const id = String(params.requestId);
-          const pending = this.preflights.get(id);
+        if (requestId !== undefined) {
+          const key = session + ':' + requestId;
+          if (previous !== undefined || page.requests.has(key) || params.redirectResponse !== undefined)
+            source = previous && source ? [...new Set([...previous, ...source])] : undefined;
+          remember(page.requests, key, source);
+          const pending = this.preflights.get(requestId);
           if (pending) {
-            this.preflights.delete(id);
-            if (combined) pending.push(...combined);
+            this.preflights.delete(requestId);
+            if (source) pending.push(...source);
           }
         }
         return {
@@ -268,7 +275,7 @@ export class SessionSources {
         const id = field(log ? fields(params.entry)?.networkRequestId : params.requestId);
         return {
           kind: log ? 'console' : 'response',
-          source: id !== undefined ? page.requests.get(session + ':' + id) : log ? this.documents() : undefined,
+          source: id !== undefined ? this.request(id, session, active) : log ? this.documents() : undefined,
         };
       }
     }
