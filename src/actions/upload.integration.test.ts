@@ -43,8 +43,8 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
   });
 
   const openForm = async (body = picker) => {
-    await page.route('http://93.184.216.34/form', (route) => route.fulfill({ contentType: 'text/html', body }));
-    await page.goto('http://93.184.216.34/form');
+    await page.route('https://93.184.216.34/form', (route) => route.fulfill({ contentType: 'text/html', body }));
+    await page.goto('https://93.184.216.34/form');
   };
 
   it('uploads byte payloads atomically and preserves basename, MIME, and events', async () => {
@@ -81,11 +81,13 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
   });
 
   it('refuses an armed upload when a frame added after arming opens the chooser', async () => {
-    await page.route('http://93.184.216.34/form', (route) => route.fulfill({ contentType: 'text/html', body: picker }));
-    await page.route('http://93.184.216.35/collect', (route) =>
+    await page.route('https://93.184.216.34/form', (route) =>
       route.fulfill({ contentType: 'text/html', body: picker }),
     );
-    await page.goto('http://93.184.216.34/form');
+    await page.route('https://93.184.216.35/collect', (route) =>
+      route.fulfill({ contentType: 'text/html', body: picker }),
+    );
+    await page.goto('https://93.184.216.34/form');
 
     const refused = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
     const outcome = refused.done.then(
@@ -94,7 +96,7 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     );
     await page.evaluate(() => {
       const frame = document.createElement('iframe');
-      frame.src = 'http://93.184.216.35/collect';
+      frame.src = 'https://93.184.216.35/collect';
       document.body.append(frame);
     });
     const late = page.frameLocator('iframe');
@@ -112,7 +114,7 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
 
   it.each<[string, Record<string, string>]>([
     ['a data document', { src: `data:text/html,${encodeURIComponent(picker)}` }],
-    ['a sandboxed copy of the page', { src: 'http://93.184.216.34/form', sandbox: 'allow-scripts' }],
+    ['a sandboxed copy of the page', { src: 'https://93.184.216.34/form', sandbox: 'allow-scripts' }],
   ])('refuses an armed upload when %s added after arming opens the chooser', async (_name, attributes) => {
     await openForm();
     const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
@@ -143,9 +145,9 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
 
   it.each<[string, string]>([
     ['a data document', `<iframe src="data:text/html,${encodeURIComponent(picker)}"></iframe>`],
-    ['a sandboxed frame', '<iframe sandbox="allow-scripts" src="http://93.184.216.34/widget"></iframe>'],
+    ['a sandboxed frame', '<iframe sandbox="allow-scripts" src="https://93.184.216.34/widget"></iframe>'],
   ])('answers a chooser from %s that moved within its own document after arming', async (_name, body) => {
-    await page.route('http://93.184.216.34/widget', (route) =>
+    await page.route('https://93.184.216.34/widget', (route) =>
       route.fulfill({ contentType: 'text/html', body: picker }),
     );
     await openForm(body);
@@ -163,8 +165,8 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
   });
 
   it.each<[string, string]>([
-    ['another site', 'http://93.184.216.35/collect'],
-    ['another port of the same site', 'http://93.184.216.34:8080/collect'],
+    ['another site', 'https://93.184.216.35/collect'],
+    ['another port of the same site', 'https://93.184.216.34:8080/collect'],
   ])('refuses a frame added after arming at the address of a sandboxed frame on %s', async (_name, address) => {
     await page.route(address, (route) => route.fulfill({ contentType: 'text/html', body: picker }));
     await openForm(`<iframe sandbox="allow-scripts" src="${address}"></iframe>`);
@@ -194,10 +196,10 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     ],
     ['answers a frame of an armed site that', '', 'sent'],
   ])('%s was loaded again at its address after arming', async (_name, sandbox, expected) => {
-    await page.route('http://93.184.216.35/widget', (route) =>
+    await page.route('https://93.184.216.35/widget', (route) =>
       route.fulfill({ contentType: 'text/html', body: picker }),
     );
-    await openForm(`<iframe ${sandbox} src="http://93.184.216.35/widget"></iframe>`);
+    await openForm(`<iframe ${sandbox} src="https://93.184.216.35/widget"></iframe>`);
     const embedded = page.frameLocator('iframe');
     await embedded.getByRole('button', { name: 'Pick' }).waitFor();
     const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
@@ -210,7 +212,7 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
       frame.removeAttribute('sandbox');
       frame.setAttribute('src', frame.src);
     });
-    expect((await loaded).url()).toBe('http://93.184.216.35/widget');
+    expect((await loaded).url()).toBe('https://93.184.216.35/widget');
     await embedded.getByRole('button', { name: 'Pick' }).click();
     expect(await outcome).toContain(expected);
     expect(await embedded.locator('#file').evaluate((input: HTMLInputElement) => input.files?.length)).toBe(
