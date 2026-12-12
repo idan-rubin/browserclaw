@@ -165,6 +165,29 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     },
   );
 
+  it('lets the page free a password field it has removed', async () => {
+    await page.setContent(PASSWORD);
+    await captures.role();
+    await page.locator('input').evaluate((input) => {
+      (window as unknown as { removed: WeakRef<Element> }).removed = new WeakRef(input);
+      input.remove();
+    });
+    await captures.role();
+
+    const session = await page.context().newCDPSession(page);
+    await expect
+      .poll(
+        async () => {
+          await session.send('HeapProfiler.collectGarbage');
+          return await page.evaluate(
+            () => (window as unknown as { removed: WeakRef<Element> }).removed.deref() === undefined,
+          );
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+  }, 30_000);
+
   it.each(['type', 'type slowly'] as const)(
     'stays masked when browserclaw entered it with %s before any snapshot and the page removed the mark since',
     async (entry) => {

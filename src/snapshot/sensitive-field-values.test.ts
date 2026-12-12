@@ -334,6 +334,31 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(markedThrough().slice(3)).toEqual([sets[1], sets[1]]);
   });
 
+  it('holds the fields it keeps weakly and forgets one the page has freed', async () => {
+    const { page, evaluateAll } = pageKeepingFields();
+    await takeRedactedAiSnapshotText(page, 1000);
+    const mark = evaluateAll.mock.calls[0][0] as (
+      found: object[],
+      arg: { fields: Set<WeakRef<object>>; marker: string },
+    ) => void;
+    const attributes = new Set<string>();
+    const field = {
+      hasAttribute: (name: string) => attributes.has(name),
+      setAttribute: (name: string) => attributes.add(name),
+    };
+    const freed = { deref: () => undefined } as WeakRef<object>;
+    const fields = new Set([freed]);
+
+    mark([field], { fields, marker: 'data-bc-password' });
+    mark([field], { fields, marker: 'data-bc-password' });
+    expect([...fields].map((kept) => kept.deref())).toEqual([field]);
+    expect([...fields][0]).toBeInstanceOf(WeakRef);
+
+    attributes.clear();
+    mark([], { fields, marker: 'data-bc-password' });
+    expect([...attributes]).toEqual(['data-bc-password']);
+  });
+
   it('guards a page from the sample that prints a field value until a sample prints none', async () => {
     guarded.mockClear();
     let text = '- textbox "City" [ref=e1]: Lisbon';
