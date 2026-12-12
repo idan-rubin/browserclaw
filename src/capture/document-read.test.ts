@@ -36,7 +36,9 @@ it.each([
 
 it.each([
   { ...initial, unreachableUrl: 'http://127.0.0.1/' },
-  { ...initial, url: 'file:///private' },
+  { ...initial, url: 'data:text/plain,blocked' },
+  { ...initial, url: 'blob:https://example.org/blocked' },
+  { ...initial, url: 'not a URL' },
   { url: 'about:blank' },
 ])('refuses a blocked or unidentified committed document before reading it', async (frame) => {
   const { read, run, detach } = fixture(frame);

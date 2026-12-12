@@ -561,7 +561,7 @@ Without a selector, `text()` tries the first `article`, then the first `main`, u
 
 ## Activity Monitoring
 
-Console messages, errors, and network requests are buffered automatically. BrowserClaw checks their source documents against the current navigation policy when you read them, even after a frame closes. Entries with blocked or unknown sources are omitted. The same rule applies to dialogs in action receipts. Clearing a buffer removes all its entries.
+Console messages, errors, and network requests are buffered automatically. BrowserClaw checks their source documents against the current navigation policy when you read them, even after a frame closes. For browser diagnostics without a request ID, every document in the reporting session must be allowed. Entries with blocked or unknown sources are omitted. The same rule applies to dialogs in action receipts. Clearing a buffer removes all its entries.
 
 ```typescript
 const logs = await page.consoleLogs(); // all allowed messages
@@ -574,7 +574,7 @@ const fresh = await page.networkRequests({ clear: true }); // read and clear buf
 
 ## Storage
 
-BrowserClaw checks the main document before and after `cookies()` and `storageGet()`. If it changes, even on a same-URL reload, retry the read on the intended document. Cookies still cover the browser context.
+BrowserClaw checks the main document before and after `cookies()` and `storageGet()`. If it changes, even on a same-URL reload, retry the read on the intended document. Cookies still cover the browser context. The loaded-page policy permits reads on existing `file:` and `chrome:` tabs. BrowserClaw still blocks navigation to these URLs.
 
 ```typescript
 // Cookies

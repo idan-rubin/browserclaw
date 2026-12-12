@@ -110,6 +110,17 @@ export class SessionSources {
       parent?.worker === true ? parent.workerSource : page.frames.get(field(parentFrame) ?? '')?.source;
   }
 
+  private documents(): Source {
+    if (this.worker) return this.workerSource;
+    const origins = new Set<string>();
+    for (const frame of this.page.frames.values()) {
+      if (frame.owner !== this.owner) continue;
+      if (!frame.source) return undefined;
+      for (const url of frame.source) origins.add(url);
+    }
+    return origins.size > 0 ? [...origins] : undefined;
+  }
+
   private frame(frame?: Fields) {
     const id = field(frame?.id);
     if (id === undefined || !frame) return;
@@ -198,7 +209,18 @@ export class SessionSources {
           if (params.redirectResponse !== undefined) source = add(previous, url);
           else if (url !== undefined) source = params.frameId === page.main ? [url] : add(page.source, url);
           if (loader !== undefined) remember(page.loaders, loader, source);
-        } else source = this.worker ? this.workerSource : loader !== undefined ? page.loaders.get(loader) : undefined;
+        } else if (this.worker) source = this.workerSource;
+        else if (loader !== undefined) source = page.loaders.get(loader);
+        else {
+          const initiator = fields(params.initiator);
+          if (initiator?.type === 'preflight') {
+            const id = field(initiator.requestId);
+            if (id !== undefined) source = page.requests.get(session + ':' + id);
+          } else {
+            const frame = page.frames.get(field(params.frameId) ?? '');
+            if (frame?.owner === this.owner) source = frame.source;
+          }
+        }
         if (key !== undefined) {
           let combined = source;
           if (page.requests.has(key))
@@ -217,7 +239,7 @@ export class SessionSources {
         const id = field(log ? fields(params.entry)?.networkRequestId : params.requestId);
         return {
           kind: log ? 'console' : 'response',
-          source: id !== undefined ? page.requests.get(session + ':' + id) : undefined,
+          source: id !== undefined ? page.requests.get(session + ':' + id) : log ? this.documents() : undefined,
         };
       }
     }

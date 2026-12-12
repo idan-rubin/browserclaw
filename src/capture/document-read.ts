@@ -4,7 +4,7 @@ import { newPageCdpSession } from '../cdp-session.js';
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import { NavigationRaceError } from '../errors.js';
 import { getPageState } from '../page-utils.js';
-import { assertBrowserNavigationAllowed, withBrowserNavigationPolicy } from '../security.js';
+import { assertBrowserNavigationResultAllowed, withBrowserNavigationPolicy } from '../security.js';
 import { withSnapshotFrameGuard } from '../snapshot/capture-guard.js';
 import type { CaptureOptions } from '../snapshot/capture-policy.js';
 
@@ -18,7 +18,8 @@ function identity(frame?: { url?: string; unreachableUrl?: string; urlFragment?:
       : committed !== '' && committed !== ':'
         ? committed + (frame?.urlFragment ?? '')
         : '';
-  if (!url || !loader) throw new Error('Could not identify the current browser document. Retry the read.');
+  if (!url || !loader || !URL.canParse(url))
+    throw new Error('Could not identify the current browser document. Retry the read.');
   return { loader, url };
 }
 
@@ -40,7 +41,7 @@ export async function withPageDocumentRead<T>(
       };
       try {
         const before = await current();
-        await assertBrowserNavigationAllowed({
+        await assertBrowserNavigationResultAllowed({
           url: before.url,
           signal,
           ...withBrowserNavigationPolicy(opts.ssrfPolicy, {

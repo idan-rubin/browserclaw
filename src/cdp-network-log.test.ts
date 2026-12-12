@@ -294,3 +294,23 @@ it('preserves a newly committed child when the old session reports its swap late
   send('Page.frameDetached', { frameId: 'sub', reason: 'remove' });
   expect(send('Page.javascriptDialogOpening', { frameId: 'sub' }, 'child')?.source).toBeUndefined();
 });
+
+it('requires every document in a shared renderer for unattributed diagnostics and preserves missing request sources', () => {
+  const { log } = fixture();
+  const send = (method: string, params: Record<string, unknown>) =>
+    log.receive({ sessionId: 'main', method, params })?.source;
+  const diagnostic = (entry: object = {}) => send('Log.entryAdded', { entry });
+  expect(diagnostic()).toBeUndefined();
+  send('Page.frameNavigated', { frame: { id: 'tab', url: 'https://top.test/', loaderId: 'top' } });
+  send('Page.frameNavigated', {
+    frame: { id: 'frame', parentId: 'tab', url: 'https://sub.top.test/', loaderId: 'child' },
+  });
+  expect(diagnostic()).toEqual(['https://top.test', 'https://sub.top.test']);
+  expect(diagnostic({ networkRequestId: 'missing' })).toBeUndefined();
+  expect(send('Network.responseReceived', {})).toBeUndefined();
+  const request = { frameId: 'tab', requestId: 'preflight', initiator: { type: 'preflight', requestId: 'unknown' } };
+  expect(send('Network.requestWillBeSent', request)).toBeUndefined();
+  expect(send('Network.requestWillBeSent', { frameId: 'tab', loaderId: 'stale', requestId: 'late' })).toBeUndefined();
+  send('Page.frameDetached', { frameId: 'frame', reason: 'remove' });
+  expect(diagnostic()).toEqual(['https://top.test']);
+});
