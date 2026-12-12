@@ -184,16 +184,17 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
   }
   const observer = new MutationObserver(inspect);
   for (const root of roots) observer.observe(root, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['type', 'autocomplete', marker] });
-  for (const field of known) {
+  const fresh = [];
+  for (const root of roots) {
+    for (const field of select(root, password + ', input[' + marker + ']')) {
+      if (!known.has(field)) fresh.push(field);
+    }
+  }
+  for (const field of [...known, ...fresh]) {
     if (!Element.prototype.hasAttribute.call(field, marker)) Element.prototype.setAttribute.call(field, marker, '');
   }
   const protectedNodes = new WeakSet();
-  const fresh = [];
   for (const root of roots) {
-    for (const field of select(root, password)) Element.prototype.setAttribute.call(field, marker, '');
-    for (const field of select(root, 'input[' + marker + ']')) {
-      if (!known.has(field)) fresh.push(field);
-    }
     for (const field of select(root, selector)) {
       for (let node = field; node; node = node.parentNode) protectedNodes.add(node);
       for (const child of select(field, '*')) protectedNodes.add(child);
