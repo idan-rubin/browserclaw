@@ -815,10 +815,20 @@ export async function traverseHistoryViaPlaywright(opts: {
 }): Promise<void> {
   const page = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: opts.ssrfPolicy });
   ensurePageState(page);
+  const deadline = Date.now() + opts.timeoutMs;
   const commit = watchMainFrameCommit(page);
   try {
     await assertInteractionNavigationCompletedSafely({
-      action: () => page[opts.move]({ timeout: opts.timeoutMs }),
+      action: async () => {
+        if (opts.move === 'reload') {
+          await page.reload({ timeout: opts.timeoutMs });
+          return;
+        }
+        await page[opts.move]({ timeout: opts.timeoutMs, waitUntil: 'commit' });
+        // The browser fires no load event for a page it restores from its back/forward cache.
+        if (commit.committed() && (await readReadyState(page)) !== 'complete')
+          await page.waitForLoadState('load', { timeout: Math.max(1, deadline - Date.now()) });
+      },
       cdpUrl: opts.cdpUrl,
       page,
       previousUrl: page.url(),

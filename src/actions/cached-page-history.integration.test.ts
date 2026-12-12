@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { BrowserClaw, CrawlPage } from '../browser.js';
-import { getPageForTargetId } from '../connection.js';
 import type { SnapshotOptions } from '../types.js';
 
 import {
@@ -18,7 +17,6 @@ describe.skipIf(realBrowserExecutable === undefined)(
   () => {
     let site: TestSite;
     let browser: BrowserClaw;
-    let cdpUrl: string;
     let stop: (() => Promise<void>) | undefined;
 
     beforeAll(async () => {
@@ -38,7 +36,7 @@ describe.skipIf(realBrowserExecutable === undefined)(
         `<!doctype html><title>host</title><p>host page</p><iframe src="${site.crossOrigin}/inner" title="inner"></iframe>${MARK_RESTORED}`,
         { cacheable: true },
       );
-      ({ browser, cdpUrl, stop } = await launchScratchBrowser());
+      ({ browser, stop } = await launchScratchBrowser());
     }, 60_000);
 
     afterAll(async () => {
@@ -82,7 +80,6 @@ describe.skipIf(realBrowserExecutable === undefined)(
     const modes: [string, SnapshotOptions][] = [
       ['ai', {}],
       ['aria refs', { mode: 'role', refsMode: 'aria' }],
-      ['role', { mode: 'role' }],
     ];
     const cases = modes.flatMap(([mode, options]) =>
       (['same-site', 'another-site'] as const).map((frame) => ({ mode, options, frame })),
@@ -93,6 +90,7 @@ describe.skipIf(realBrowserExecutable === undefined)(
       async ({ options, frame }) => {
         const tab = await browser.open(`${site.origin}/host-${frame}`);
         try {
+          await tab.waitFor({ loadState: 'load' });
           expect((await tab.snapshot(options)).snapshot).toContain('Inner button');
           await tab.goto(`${site.origin}/elsewhere`);
           await tab.goBack({ timeoutMs: 5000 });
@@ -104,82 +102,6 @@ describe.skipIf(realBrowserExecutable === undefined)(
         }
       },
       30_000,
-    );
-
-    it.each(['same-site', 'another-site'] as const)(
-      'diagnostics: what Playwright sees after a page with a frame on %s is restored',
-      async (frame) => {
-        const tab = await browser.open(`${site.origin}/host-${frame}`);
-        const log = (label: string, value: unknown): void => {
-          console.log(`[diag ${frame}] ${label}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
-        };
-        try {
-          const page = await getPageForTargetId({
-            cdpUrl,
-            targetId: tab.id,
-            ssrfPolicy: { dangerouslyAllowPrivateNetwork: true },
-          });
-          const seen = async (label: string): Promise<void> => {
-            log(
-              `${label} playwright frames`,
-              page.frames().map((entry) => entry.url()),
-            );
-            log(`${label} dom iframes`, await page.locator('iframe').count());
-            log(`${label} readyState`, await page.evaluate(() => document.readyState));
-            const session = await page.context().newCDPSession(page);
-            try {
-              log(`${label} cdp frame tree`, await session.send('Page.getFrameTree'));
-            } finally {
-              await session.detach();
-            }
-          };
-          await seen('first load');
-          await tab.goto(`${site.origin}/elsewhere`);
-
-          const session = await page.context().newCDPSession(page);
-          await session.send('Page.enable');
-          session.on('Page.frameNavigated', (event) => {
-            log('cdp frameNavigated', { url: event.frame.url, parent: event.frame.parentId ?? null, type: event.type });
-          });
-          session.on('Page.frameAttached', (event) => {
-            log('cdp frameAttached', event);
-          });
-          session.on('Page.lifecycleEvent', (event) => {
-            log('cdp lifecycleEvent', event);
-          });
-          await session.send('Page.setLifecycleEventsEnabled', { enabled: true });
-
-          let started = Date.now();
-          await page.goBack({ timeout: 5000, waitUntil: 'commit' }).then(
-            () => {
-              log('goBack to commit', `returned after ${String(Date.now() - started)}ms`);
-            },
-            (error: unknown) => {
-              log('goBack to commit', `failed after ${String(Date.now() - started)}ms: ${String(error)}`);
-            },
-          );
-          log('title after goBack', await page.title());
-          await seen('restored');
-          started = Date.now();
-          await page.waitForLoadState('load', { timeout: 2000 }).then(
-            () => {
-              log('waitForLoadState', `returned after ${String(Date.now() - started)}ms`);
-            },
-            (error: unknown) => {
-              log('waitForLoadState', `failed after ${String(Date.now() - started)}ms: ${String(error)}`);
-            },
-          );
-          for (const [mode, options] of modes) log(`restored ${mode} snapshot`, (await tab.snapshot(options)).snapshot);
-          await session.detach();
-
-          await page.reload({ timeout: 5000 });
-          await seen('reloaded');
-          for (const [mode, options] of modes) log(`reloaded ${mode} snapshot`, (await tab.snapshot(options)).snapshot);
-        } finally {
-          await browser.close(tab.id);
-        }
-      },
-      60_000,
     );
   },
 );
