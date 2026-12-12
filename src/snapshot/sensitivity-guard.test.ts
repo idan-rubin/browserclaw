@@ -30,11 +30,11 @@ interface Params {
 }
 
 function renderer() {
-  const state = { loaderId: 'first-document', fresh: 1, gone: false };
+  const state = { frame: 'main', loaderId: 'first-document', fresh: 1, gone: false };
   const send = vi.fn((method: string, params: Params = {}): Promise<unknown> => {
     if (method === 'DOM.getDocument') return Promise.resolve({ root: DOCUMENT });
     if (method === 'Page.getFrameTree')
-      return Promise.resolve({ frameTree: { frame: { id: 'main', loaderId: state.loaderId } } });
+      return Promise.resolve({ frameTree: { frame: { id: state.frame, loaderId: state.loaderId } } });
     if (method === 'Page.createIsolatedWorld') return Promise.resolve({ executionContextId: 3 });
     if (method === 'DOM.resolveNode')
       return state.gone
@@ -117,6 +117,19 @@ describe('password fields kept between captures', () => {
     state.loaderId = 'first-document';
     await capture(shown);
     expect(resolved()).toEqual([]);
+  });
+
+  it('keeps the password fields of every frame on the page, however many frames hold them', async () => {
+    const { state, capture, resolved } = renderer();
+    const shown = page();
+    for (let frame = 0; frame < 100; frame++) {
+      state.frame = `frame-${String(frame)}`;
+      await capture(shown);
+    }
+    state.fresh = 0;
+    state.frame = 'frame-0';
+    await capture(shown);
+    expect(resolved()).toEqual([PASSWORD_FIELD]);
   });
 
   it('forgets a password field whose node is gone', async () => {
