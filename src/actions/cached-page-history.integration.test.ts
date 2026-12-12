@@ -103,5 +103,45 @@ describe.skipIf(realBrowserExecutable === undefined)(
       },
       30_000,
     );
+
+    const HOST = '<!doctype html><title>host</title><p>host page</p><iframe src="/inner" title="inner"></iframe>';
+
+    it('control: goes back to a page with a frame that was not cached with one load', async () => {
+      let loads = 0;
+      site.route('/uncached-host', (_request, response) => {
+        loads += 1;
+        response.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(HOST);
+      });
+      const tab = await browser.open(`${site.origin}/uncached-host`);
+      try {
+        await tab.waitFor({ loadState: 'load' });
+        await tab.goto(`${site.origin}/elsewhere`);
+        await tab.goBack({ timeoutMs: 5000 });
+        expect(loads).toBe(2);
+        expect((await tab.snapshot()).snapshot).toContain('Inner button');
+      } finally {
+        await browser.close(tab.id);
+      }
+    }, 30_000);
+
+    it('control: goes back within a page that has a frame without loading it again', async () => {
+      let loads = 0;
+      site.route('/steps', (_request, response) => {
+        loads += 1;
+        response.writeHead(200, { 'content-type': 'text/html' }).end(HOST);
+      });
+      const tab = await browser.open(`${site.origin}/steps`);
+      try {
+        await tab.waitFor({ loadState: 'load' });
+        await tab.evaluate(`() => { location.hash = 'second'; }`);
+        expect(await tab.url()).toBe(`${site.origin}/steps#second`);
+        await tab.goBack({ timeoutMs: 5000 });
+        expect(await tab.url()).toBe(`${site.origin}/steps`);
+        expect(loads).toBe(1);
+        expect((await tab.snapshot()).snapshot).toContain('Inner button');
+      } finally {
+        await browser.close(tab.id);
+      }
+    }, 30_000);
   },
 );
