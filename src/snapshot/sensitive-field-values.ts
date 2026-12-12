@@ -274,98 +274,34 @@ async function ordinaryFieldCount(
   }
 }
 
-function shownFields(aiSnapshot: string): { main: boolean; framed: string[] } | undefined {
-  const owners: number[] = [];
-  const framed = new Map<number, string>();
-  let main = false;
-  for (const [index, line] of aiSnapshot.split('\n').entries()) {
-    const depth = getIndentLevel(line);
-    owners.length = Math.min(owners.length, depth);
-    const owner = owners.at(depth - 1) ?? -1;
-    const parsed = parseSnapshotLine(line);
-    owners[depth] = parsed?.role === 'iframe' ? index : owner;
-    if (!parsed || !VALUE_FIELD_ROLES.has(parsed.role)) continue;
-    if (owner === -1) {
-      main = true;
-      continue;
-    }
-    const ref = parseAiSnapshotRef(parsed.ref);
-    if (ref === null) return undefined;
-    if (!framed.has(owner)) framed.set(owner, ref);
-  }
-  return { main, framed: [...framed.values()] };
-}
-
-async function frameOfRef(page: Page, ref: string): Promise<Frame | null> {
-  const handles = await page.locator(`aria-ref=${ref}`).elementHandles();
-  try {
-    return handles.length === 1 ? await handles[0].ownerFrame() : null;
-  } finally {
-    void Promise.all(handles.map((handle) => handle.dispose().catch(() => undefined)));
-  }
-}
-
-interface FrameReads {
-  loads: WeakMap<Frame, number>;
-  read: WeakMap<Frame, number>;
-}
-
-const frameReadsByPage = new WeakMap<Page, FrameReads>();
-
-function frameReads(page: Page): FrameReads {
-  let reads = frameReadsByPage.get(page);
-  if (!reads) {
-    const loads = new WeakMap<Frame, number>();
-    reads = { loads, read: new WeakMap() };
-    frameReadsByPage.set(page, reads);
-    page.on('framenavigated', (frame) => {
-      loads.set(frame, (loads.get(frame) ?? 0) + 1);
-    });
-  }
-  return reads;
-}
-
 async function unmarkedPasswordFrames(
   page: Page,
   aiSnapshot: string,
   guarded: ReadonlySet<Frame>,
   timeoutMs: number,
 ): Promise<Frame[]> {
-  const fields = shownFields(aiSnapshot);
-  if (fields?.main === false && fields.framed.length === 0) return [];
-  const { loads, read } = frameReads(page);
-  const unguarded = (frames: readonly Frame[]): Frame[] => frames.filter((frame) => !guarded.has(frame));
-  // A password field hidden in a frame that shows no field is found when the frame's document is first read.
-  const known = [
-    ...(fields?.main === true ? [page.mainFrame()] : []),
-    ...page.frames().filter((frame) => read.get(frame) !== (loads.get(frame) ?? 0)),
-  ];
-  if (fields?.framed.length === 0 && unguarded(known).length === 0) return [];
+  const frames = page.frames().filter((frame) => !guarded.has(frame));
+  if (
+    frames.length === 0 ||
+    !aiSnapshot.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''))
+  )
+    return [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       (async () => {
-        const framed = fields
-          ? await Promise.all(fields.framed.map((ref) => frameOfRef(page, ref))).catch(() => [null])
-          : [null];
-        const frames = unguarded(
-          framed.includes(null) ? page.frames() : [...new Set([...known, ...(framed as Frame[])])],
-        );
-        const load = frames.map((frame) => loads.get(frame) ?? 0);
         const counts = await Promise.allSettled(
           frames.map(async (frame) => await frame.locator(UNMARKED_PASSWORD_FIELD_SELECTOR).count()),
         );
         // A frame that cannot be read may hold one.
-        return frames.filter((frame, index) => {
+        return frames.filter((_frame, index) => {
           const count = counts[index];
-          if (count.status === 'rejected') return true;
-          read.set(frame, load[index]);
-          return count.value > 0;
+          return count.status === 'rejected' || count.value > 0;
         });
       })(),
       new Promise<Frame[]>((resolve) => {
         timer = setTimeout(() => {
-          resolve(unguarded(page.frames()));
+          resolve(frames);
         }, timeoutMs);
       }),
     ]);

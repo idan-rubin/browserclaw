@@ -732,7 +732,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(attach).not.toHaveBeenCalled();
     });
 
-    it('reads each frame once, then only the frame that shows a field, and remembers its empty password field through CDP', async () => {
+    it('checks unguarded frames but only starts CDP observation for a new password field', async () => {
       await page.setContent('<input aria-label="Password" type="password"><iframe srcdoc="<p>Offer</p>"></iframe>');
       const reads = page.frames().map((frame) => vi.spyOn(frame, 'locator'));
       const attach = vi.spyOn(page.context(), 'newCDPSession');
@@ -744,24 +744,17 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       reads.forEach((read) => read.mockClear());
       attach.mockClear();
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
-      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 0]);
+      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 1]);
       expect(attach).not.toHaveBeenCalled();
     });
 
     it('remembers an empty password field shown in a child frame', async () => {
-      await page.setContent(
-        '<input aria-label="Search" type="search"><iframe></iframe><iframe srcdoc="<p>Offer</p>"></iframe>',
-      );
+      await page.setContent('<h1>Sign in</h1><iframe></iframe><iframe srcdoc="<p>Offer</p>"></iframe>');
       const frame = page.frames()[1];
-      await frame.setContent('<p>Welcome</p>');
-      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Welcome');
-
-      await frame.locator('p').evaluate((welcome) => {
-        welcome.insertAdjacentHTML('afterend', '<input aria-label="Password" type="password">');
-      });
+      await frame.setContent('<input aria-label="Password" type="password">');
       const offer = vi.spyOn(page.frames()[2], 'locator');
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
-      expect(offer).not.toHaveBeenCalled();
+      expect(offer).toHaveBeenCalledOnce();
       expect(await frame.locator('input').getAttribute(PASSWORD_FIELD_MARKER_ATTRIBUTE)).toBe('');
     });
 
