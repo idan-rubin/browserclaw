@@ -259,7 +259,7 @@ export async function connectOverPinnedCdp(
   };
   const networkLog = createCdpNetworkLog(readTree);
   const restore = createHistoryRestore({
-    emit: scheduleMessage,
+    emit: deliver,
     readTree,
     resetRefs(sessionId, uniqueContextId) {
       sendInternal(

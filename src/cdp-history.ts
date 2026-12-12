@@ -42,7 +42,7 @@ interface Renderer {
 }
 
 interface Transport {
-  emit: (message: object) => void;
+  emit: (message: Record<string, unknown>) => void;
   readTree: (session: string, receive: (tree: FrameTree | undefined) => void) => () => void;
   resetRefs: (session: string, uniqueId: string) => void;
 }
