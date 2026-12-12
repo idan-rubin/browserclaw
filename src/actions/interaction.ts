@@ -32,7 +32,7 @@ import type { ActionDeadline, ResolvedRef } from '../ref-resolver.js';
 import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
-import { fillAndVerify } from './fill-verification.js';
+import { fillAndVerify, readFieldBeforeEntry } from './fill-verification.js';
 import { frameDocument, pageDocuments } from './frame-origin.js';
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
@@ -631,6 +631,7 @@ export async function typeViaPlaywright(opts: {
         const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
         await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
         if (opts.slowly === true) {
+          await readFieldBeforeEntry(page, locator, deadline, label, opts.signal);
           await locator.click({ timeout: deadline.remaining(), signal: opts.signal });
           opts.signal?.throwIfAborted();
           await locator.pressSequentially(text, { timeout: deadline.remaining(), delay: 75, signal: opts.signal });

@@ -2,6 +2,7 @@ import type { Locator, Page } from 'playwright-core';
 
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
+import { rememberPasswordFields } from '../snapshot/sensitivity-guard.js';
 
 const VERIFY_READS = 5;
 const VERIFY_INTERVAL_MS = 50;
@@ -62,8 +63,10 @@ function isRejected(outcome: FillOutcome): outcome is FieldValueOutcome {
   );
 }
 
-/** Read a field's kind, type, value and maxlength. Undefined when the read fails or hits the deadline. */
-export async function readFieldState(
+/**
+ * Read a field's kind, type, value and maxlength. Undefined when the read fails or hits the deadline.
+ */
+async function readFieldState(
   locator: Locator,
   deadline: ActionDeadline,
   label: string,
@@ -76,12 +79,8 @@ export async function readFieldState(
           const tag = el.tagName.toLowerCase();
           if (tag === 'input' || tag === 'textarea') {
             const field = el as HTMLInputElement | HTMLTextAreaElement;
-            return {
-              kind: tag,
-              type: tag === 'input' ? (field as HTMLInputElement).type.toLowerCase() : '',
-              value: field.value,
-              maxLength: field.maxLength,
-            };
+            const type = tag === 'input' ? (field as HTMLInputElement).type.toLowerCase() : '';
+            return { kind: tag, type, value: field.value, maxLength: field.maxLength };
           }
           if ((el as HTMLElement).isContentEditable)
             return { kind: 'contenteditable', type: '', value: (el as HTMLElement).innerText, maxLength: -1 };
@@ -100,6 +99,20 @@ export async function readFieldState(
     );
   }
   return undefined;
+}
+
+/** Read a field about to be typed into. A password field is kept first, so what is typed stays masked without its mark. */
+export async function readFieldBeforeEntry(
+  page: Page,
+  locator: Locator,
+  deadline: ActionDeadline,
+  label: string,
+  signal?: AbortSignal,
+): Promise<FieldState | undefined> {
+  const state = await readFieldState(locator, deadline, label, signal);
+  if (state?.type === 'password')
+    await raceDeadline(rememberPasswordFields(page, deadline.remaining()), deadline, { signal });
+  return state;
 }
 
 async function settledOutcome(
@@ -184,7 +197,7 @@ export async function fillAndVerify(opts: {
   signal?: AbortSignal;
 }): Promise<void> {
   const { page, locator, text, label, deadline, signal } = opts;
-  const before = await readFieldState(locator, deadline, label, signal);
+  const before = await readFieldBeforeEntry(page, locator, deadline, label, signal);
   await locator.fill(text, { timeout: deadline.remaining(), signal });
   if (before === undefined || before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
   const first = await settledOutcome(locator, before, text, deadline, label, signal);

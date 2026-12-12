@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { FieldWatchHandover } from './field-watch-handover.js';
 import type { AXNode } from './native-tree.js';
+import { passwordFieldMemory, rememberPasswordField } from './password-field-memory.js';
 import {
   isSensitiveFieldDescriptor,
   redactAiSnapshotFieldValues,
@@ -12,12 +13,14 @@ import {
 } from './sensitive-field-values.js';
 
 const guarded = vi.hoisted(() => vi.fn());
+const remembered = vi.hoisted(() => vi.fn<(page: Page, timeoutMs: number) => Promise<void>>(() => Promise.resolve()));
 vi.mock(import('./sensitivity-guard.js'), async (original) => ({
   ...(await original()),
   withPageFieldSensitivity: (_page, _timeout, capture) => {
     guarded();
     return capture();
   },
+  rememberPasswordFields: remembered,
 }));
 
 describe('isSensitiveFieldDescriptor', () => {
@@ -274,7 +277,7 @@ describe('takeRedactedAiSnapshotText', () => {
   it('samples a page that prints no field content without reading it first', async () => {
     guarded.mockClear();
     const read = vi.fn(() => Promise.reject(new Error('The page was read outside its sample')));
-    const frames = Array.from({ length: 10 }, () => ({ parentFrame: () => null }));
+    const frames = Array.from({ length: 10 }, () => ({ parentFrame: () => null, locator: read }));
     const page = {
       url: () => 'about:blank',
       evaluate: read,
@@ -287,6 +290,59 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- heading "Feed"');
     expect(read).not.toHaveBeenCalled();
     expect(guarded).not.toHaveBeenCalled();
+  });
+
+  function pageShowingField(count: () => Promise<number>): Page {
+    return singleFramePage({
+      url: () => 'about:blank',
+      ariaSnapshot: () => Promise.resolve('- textbox "Password" [ref=e1]'),
+      locator: () => ({ count }),
+    });
+  }
+
+  it.each([
+    ['shows a password field', (): Promise<number> => Promise.resolve(1)],
+    ['cannot be read', (): Promise<number> => Promise.reject(new Error('Frame was detached'))],
+  ])('keeps the password fields of a page that %s, once its sample is taken', async (_name, count) => {
+    guarded.mockClear();
+    remembered.mockClear();
+    const page = pageShowingField(count);
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- textbox "Password" [ref=e1]');
+    expect(remembered.mock.calls.map(([kept]) => kept)).toEqual([page]);
+    expect(guarded).not.toHaveBeenCalled();
+  });
+
+  it('control: keeps nothing for a page whose fields are not password fields', async () => {
+    remembered.mockClear();
+    await takeRedactedAiSnapshotText(
+      pageShowingField(() => Promise.resolve(0)),
+      1000,
+    );
+    expect(remembered).not.toHaveBeenCalled();
+  });
+
+  it('guards every sample of a page whose password fields are kept, without looking for them again', async () => {
+    guarded.mockClear();
+    remembered.mockClear();
+    const count = vi.fn(() => Promise.resolve(1));
+    const page = pageShowingField(count);
+    rememberPasswordField(passwordFieldMemory(page), 'frame', 'document', 7);
+    await takeRedactedAiSnapshotText(page, 1000);
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(guarded).toHaveBeenCalledTimes(2);
+    expect(count).not.toHaveBeenCalled();
+    expect(remembered).not.toHaveBeenCalled();
+  });
+
+  it('returns the sample and says why when its password fields could not be kept', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    remembered.mockRejectedValueOnce(new Error('Field observation could not start.'));
+    const page = pageShowingField(() => Promise.resolve(1));
+    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- textbox "Password" [ref=e1]');
+    expect(warn.mock.calls.map(([message]) => String(message))).toEqual([
+      '[browserclaw] could not keep a password field masked for later snapshots (Field observation could not start.)',
+    ]);
+    warn.mockRestore();
   });
 
   it('guards a page from the sample that prints a field value until a sample prints none', async () => {

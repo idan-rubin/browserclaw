@@ -40,6 +40,7 @@ import {
 } from '../ref-resolver.js';
 import type { RoleRefs } from '../types.js';
 
+import { PASSWORD_FIELD_MARKER_ATTRIBUTE } from './field-descriptor.js';
 import { isSensitiveFieldDescriptor, ORDINARY_FIELD_SELECTOR, REDACTED_FIELD_VALUE } from './sensitive-field-values.js';
 
 // ── Tunables ──
@@ -325,6 +326,7 @@ interface ScanArgs {
   stamp: string;
   marker: string;
   axMarker: string;
+  passwordMarker: string;
 }
 
 /**
@@ -391,6 +393,7 @@ export async function enrichSnapshotFromDom(
               attr.name !== args.stamp &&
               attr.name !== args.marker &&
               attr.name !== args.axMarker &&
+              attr.name !== args.passwordMarker &&
               !attr.name.startsWith('data-browserclaw-capture-')
             ) {
               dataAttrs.push({ name: attr.name, value: attr.value });
@@ -474,6 +477,7 @@ export async function enrichSnapshotFromDom(
         stamp: DOM_REF_STAMP_ATTRIBUTE,
         marker: BROWSER_REF_MARKER_ATTRIBUTE,
         axMarker: AX_REF_MARKER_ATTRIBUTE,
+        passwordMarker: PASSWORD_FIELD_MARKER_ATTRIBUTE,
       },
     ),
   );

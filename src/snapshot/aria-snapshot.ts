@@ -335,11 +335,16 @@ export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number 
             async (session) => {
               await session.send('Accessibility.enable');
               assertCurrent();
-              const response = await withStableFieldSensitivity(session, deadline.remaining(), async () => {
-                const response = await session.send('Accessibility.getFullAXTree');
-                await redactSensitiveAXNodeValues(session, response.nodes);
-                return response;
-              });
+              const response = await withStableFieldSensitivity(
+                session,
+                deadline.remaining(),
+                async () => {
+                  const response = await session.send('Accessibility.getFullAXTree');
+                  await redactSensitiveAXNodeValues(session, response.nodes);
+                  return response;
+                },
+                page,
+              );
               assertCurrent();
               const nodes = formatAriaNodes(response.nodes, limit);
               const markable = nodes.flatMap((node) =>

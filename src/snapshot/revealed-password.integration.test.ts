@@ -1,0 +1,435 @@
+import { existsSync } from 'node:fs';
+
+import { chromium, type Browser, type Locator, type Page } from 'playwright-core';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { typeViaPlaywright } from '../actions/interaction.js';
+import { CrawlPage } from '../browser.js';
+import type * as Connection from '../connection.js';
+
+import { snapshotAi } from './ai-snapshot.js';
+import { snapshotAria, snapshotRole } from './aria-snapshot.js';
+import { SnapshotFormChangedError } from './sensitivity-guard.js';
+
+const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
+vi.mock('../connection.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof Connection>()),
+  getPageForTargetId: mocks.page,
+  getRestoredPageForTarget: mocks.page,
+}));
+
+const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
+  existsSync,
+);
+
+const SECRET = 'hunter2-secret';
+const SHOW = "<button onclick=\"document.querySelector('input').type = 'text'\">Show</button>";
+const PASSWORD = `<input aria-label="Password" type="password" value="${SECRET}">`;
+const dropMarkAndShow = (field: Locator) =>
+  field.evaluate((input) => {
+    input.removeAttribute('data-bc-password');
+    input.setAttribute('type', 'text');
+  });
+
+describe.skipIf(executablePath === undefined)('a revealed password field (real Chromium)', () => {
+  let browser: Browser;
+  let page: Page;
+  beforeAll(async () => {
+    browser = await chromium.launch({ headless: true, executablePath });
+  });
+  beforeEach(async () => {
+    page = await browser.newPage();
+    mocks.page.mockResolvedValue(page);
+  });
+  afterEach(async () => {
+    await page.close();
+  });
+  afterAll(async () => {
+    await browser.close();
+  });
+
+  const captures = {
+    ai: async () => (await snapshotAi({ cdpUrl: 'test' })).snapshot,
+    'aria refs': async () => (await snapshotRole({ cdpUrl: 'test', refsMode: 'aria' })).snapshot,
+    role: async () => (await snapshotRole({ cdpUrl: 'test' })).snapshot,
+    'aria tree': async () => JSON.stringify((await snapshotAria({ cdpUrl: 'test' })).nodes),
+  };
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'stays masked in a %s snapshot after the page shows the password',
+    async (mode) => {
+      await page.setContent(
+        `<input aria-label="Password" type="password" value="${SECRET}">` +
+          `<input aria-label="City" value="Lisbon-visible">${SHOW}`,
+      );
+      expect(await captures[mode]()).not.toContain(SECRET);
+
+      await page.getByRole('button', { name: 'Show' }).click();
+      expect(await page.locator('input').first().getAttribute('type')).toBe('text');
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+      expect(revealed).toContain('Lisbon-visible');
+      expect(revealed).not.toContain('data-bc-password');
+    },
+  );
+
+  it.each(['ai', 'aria refs'] as const)(
+    'stays masked in a %s snapshot when it was empty at the last snapshot and someone else filled it',
+    async (mode) => {
+      await page.setContent(`<input aria-label="Password" type="password">${SHOW}`);
+      expect(await captures[mode]()).toContain('Password');
+
+      await page.locator('input').pressSequentially(SECRET);
+      await page.getByRole('button', { name: 'Show' }).click();
+      expect(await page.locator('input').getAttribute('type')).toBe('text');
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    },
+  );
+
+  it('stays masked when it was empty in a frame beside a page field that prints its value', async () => {
+    await page.setContent('<input aria-label="City" value="Lisbon-visible"><iframe></iframe>');
+    const frame = page.frames()[1];
+    await frame.setContent(`<input aria-label="Password" type="password">${SHOW}`);
+    expect(await captures.ai()).toContain('Lisbon-visible');
+
+    await frame.locator('input').pressSequentially(SECRET);
+    await frame.getByRole('button', { name: 'Show' }).click();
+    expect(await frame.locator('input').getAttribute('type')).toBe('text');
+    const revealed = await captures.ai();
+    expect(revealed).not.toContain(SECRET);
+    expect(revealed).toContain('[redacted]');
+    expect(revealed).toContain('Lisbon-visible');
+  });
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'stays masked in a %s snapshot after the page removes the mark and shows the password',
+    async (mode) => {
+      await page.setContent(`${PASSWORD}<input aria-label="City" value="Lisbon-visible">`);
+      expect(await captures[mode]()).not.toContain(SECRET);
+      const field = page.locator('input').first();
+      expect(await field.getAttribute('data-bc-password')).toBe('');
+
+      await dropMarkAndShow(field);
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+      expect(revealed).toContain('Lisbon-visible');
+    },
+  );
+
+  it.each(['ai', 'aria refs', 'role'] as const)(
+    'stays masked in a %s snapshot when it was empty at the last snapshot and the page removed the mark since',
+    async (mode) => {
+      await page.setContent('<input aria-label="Password" type="password">');
+      expect(await captures[mode]()).toContain('Password');
+
+      await page.locator('input').pressSequentially(SECRET);
+      await dropMarkAndShow(page.locator('input'));
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    },
+  );
+
+  it.each(['ai', 'aria refs'] as const)(
+    'stays masked in a %s snapshot after a frame removes the mark and shows the password',
+    async (mode) => {
+      await page.setContent('<input aria-label="City" value="Lisbon-visible"><iframe></iframe>');
+      const frame = page.frames()[1];
+      await frame.setContent(PASSWORD);
+      expect(await captures[mode]()).not.toContain(SECRET);
+
+      await dropMarkAndShow(frame.locator('input'));
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+      expect(revealed).toContain('Lisbon-visible');
+    },
+  );
+
+  it.each(['ai', 'role'] as const)(
+    'stays masked in a %s snapshot when the mark is removed in a document loaded after the first snapshot',
+    async (mode) => {
+      await page.setContent('<input aria-label="Password" type="password" value="earlier-secret">');
+      expect(await captures[mode]()).not.toContain('earlier-secret');
+
+      await page.reload();
+      await page.setContent(PASSWORD);
+      expect(await captures[mode]()).not.toContain(SECRET);
+      await dropMarkAndShow(page.locator('input'));
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    },
+  );
+
+  it.each([false, true])('stops entry when the page strips the first password marker (slowly=%s)', async (slowly) => {
+    await page.setContent('<input aria-label="Password" type="password">');
+    const field = page.locator('input');
+    await field.evaluate((input) => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        input.removeAttribute('data-bc-password');
+        input.setAttribute('type', 'text');
+      });
+      observer.observe(input, { attributes: true, attributeFilter: ['data-bc-password'] });
+    });
+    await expect(typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly })).rejects.toThrow(
+      /form|sensitivity/i,
+    );
+    expect(await field.getAttribute('type')).toBe('text');
+    expect(await field.inputValue()).toBe('');
+    expect(await captures.ai()).not.toContain(SECRET);
+  });
+
+  it('masks a remembered password when the page immediately removes every restored marker', async () => {
+    await page.setContent(PASSWORD);
+    expect(await captures.ai()).not.toContain(SECRET);
+    await page.locator('input').evaluate((field) => {
+      field.removeAttribute('data-bc-password');
+      field.setAttribute('type', 'text');
+      new MutationObserver(() => {
+        if (field.hasAttribute('data-bc-password')) {
+          field.removeAttribute('data-bc-password');
+          field.setAttribute('data-restored', 'yes');
+        }
+      }).observe(field, { attributes: true, attributeFilter: ['data-bc-password'] });
+    });
+    const revealed = await captures.ai().catch((error: unknown) => {
+      if (!(error instanceof SnapshotFormChangedError)) throw error;
+      return error;
+    });
+    if (typeof revealed === 'string') {
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    }
+    expect(await page.locator('input').getAttribute('data-restored')).toBe('yes');
+  });
+
+  const closedPasswordField = (dropsMark: boolean) =>
+    page.locator('#host').evaluate(
+      (host, { secret, dropsMark }) => {
+        const field = document.createElement('input');
+        field.type = 'password';
+        field.value = secret;
+        field.setAttribute('aria-label', 'Password');
+        host.attachShadow({ mode: 'closed' }).append(field);
+        document.addEventListener('show-password', () => {
+          if (dropsMark) field.removeAttribute('data-bc-password');
+          field.type = 'text';
+        });
+      },
+      { secret: SECRET, dropsMark },
+    );
+  const showPassword = () => page.evaluate(() => document.dispatchEvent(new Event('show-password')));
+
+  it.each([
+    { mode: 'role', change: 'shows the password', dropsMark: false },
+    { mode: 'aria tree', change: 'shows the password', dropsMark: false },
+    { mode: 'role', change: 'removes the mark and shows the password', dropsMark: true },
+    { mode: 'aria tree', change: 'removes the mark and shows the password', dropsMark: true },
+  ] as const)('stays masked in a $mode snapshot after a closed shadow root $change', async ({ mode, dropsMark }) => {
+    await page.setContent('<input aria-label="City" value="Lisbon-visible"><div id="host"></div>');
+    await closedPasswordField(dropsMark);
+    const masked = await captures[mode]();
+    expect(masked).not.toContain(SECRET);
+    expect(masked).toContain('Password');
+
+    await showPassword();
+    const revealed = await captures[mode]();
+    expect(revealed).not.toContain(SECRET);
+    expect(revealed).toContain('[redacted]');
+    expect(revealed).toContain('Lisbon-visible');
+  });
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'stays masked in a %s snapshot after a page that keeps every set made in it empties them and removes the mark',
+    async (mode) => {
+      await page.setContent(
+        '<script>const made = []; const NativeSet = Set;' +
+          'globalThis.Set = class extends NativeSet { constructor(values) { super(values); made.push(this); } };' +
+          "document.addEventListener('show-password', () => { for (const set of made) set.clear(); });</script>" +
+          PASSWORD,
+      );
+      expect(await captures[mode]()).not.toContain(SECRET);
+
+      await showPassword();
+      await dropMarkAndShow(page.locator('input'));
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    },
+  );
+
+  it.each(['type', 'type slowly'] as const)(
+    'stays masked when browserclaw entered it with %s in a document loaded after a snapshot and the page removed the mark since',
+    async (entry) => {
+      await page.setContent(PASSWORD);
+      expect(await captures.role()).not.toContain(SECRET);
+
+      await page.reload();
+      await page.setContent('<input aria-label="Password" type="password">');
+      await typeViaPlaywright({
+        cdpUrl: 'test',
+        selector: 'input',
+        text: 'typed-secret',
+        slowly: entry === 'type slowly',
+      });
+      await dropMarkAndShow(page.locator('input'));
+      expect(await page.locator('input').inputValue()).toBe('typed-secret');
+      for (const mode of ['ai', 'role'] as const) {
+        const revealed = await captures[mode]();
+        expect(revealed).not.toContain('typed-secret');
+        expect(revealed).toContain('[redacted]');
+      }
+    },
+    30_000,
+  );
+
+  const strippingField = (strips: string) =>
+    `<script>
+      customElements.define('stripping-field', class extends HTMLInputElement {
+        static observedAttributes = ['data-bc-password'];
+        attributeChangedCallback(name, previous, value) {
+          if (value !== null && ${strips}) this.removeAttribute(name);
+        }
+      }, { extends: 'input' });
+    </script><input is="stripping-field" aria-label="Password" type="password" value="${SECRET}">`;
+  const captured = (mode: keyof typeof captures) => captures[mode]().catch((error: unknown) => String(error));
+  const expectNotShown = (outcome: string) => {
+    expect(outcome).not.toContain(SECRET);
+    expect(outcome).toMatch(/\[redacted\]|Take a fresh snapshot/);
+  };
+
+  it.each(['aria refs', 'role', 'aria tree'] as const)(
+    'is not shown in a %s snapshot when the page removes the mark again as soon as it is put back',
+    async (mode) => {
+      await page.setContent(PASSWORD);
+      expect(await captures[mode]()).not.toContain(SECRET);
+
+      await page.locator('input').evaluate((input) => {
+        input.removeAttribute('data-bc-password');
+        input.setAttribute('type', 'text');
+        new MutationObserver(() => {
+          input.removeAttribute('data-bc-password');
+        }).observe(input, { attributes: true, attributeFilter: ['data-bc-password'] });
+      });
+      expectNotShown(await captured(mode));
+      expectNotShown(await captured(mode));
+    },
+  );
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'is not shown in a %s snapshot when the field itself drops the mark the moment it is put back',
+    async (mode) => {
+      await page.setContent(strippingField("this.type === 'text'"));
+      expect(await captures[mode]()).not.toContain(SECRET);
+      expect(await page.locator('input').getAttribute('data-bc-password')).toBe('');
+
+      await dropMarkAndShow(page.locator('input'));
+      expectNotShown(await captured(mode));
+      expectNotShown(await captured(mode));
+    },
+  );
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'is not shown in a %s snapshot when the field itself drops every mark the moment it is set',
+    async (mode) => {
+      await page.setContent(strippingField('true'));
+      expect(await captured(mode)).not.toContain(SECRET);
+      expect(await page.locator('input').getAttribute('data-bc-password')).toBeNull();
+
+      await dropMarkAndShow(page.locator('input'));
+      expectNotShown(await captured(mode));
+      expectNotShown(await captured(mode));
+    },
+  );
+
+  it('lets the page free a password field it has removed', async () => {
+    await page.setContent(PASSWORD);
+    await captures.role();
+    await page.locator('input').evaluate((input) => {
+      (window as unknown as { removed: WeakRef<Element> }).removed = new WeakRef(input);
+      input.remove();
+    });
+    await captures.role();
+
+    const session = await page.context().newCDPSession(page);
+    await expect
+      .poll(
+        async () => {
+          await session.send('HeapProfiler.collectGarbage');
+          return await page.evaluate(
+            () => (window as unknown as { removed: WeakRef<Element> }).removed.deref() === undefined,
+          );
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+  }, 30_000);
+
+  it.each(['type', 'type slowly'] as const)(
+    'stays masked when browserclaw entered it with %s before any snapshot and the page removed the mark since',
+    async (entry) => {
+      await page.setContent('<input aria-label="Password" type="password">');
+      await typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly: entry === 'type slowly' });
+
+      await dropMarkAndShow(page.locator('input'));
+      expect(await page.locator('input').inputValue()).toBe(SECRET);
+      for (const mode of ['ai', 'role'] as const) {
+        const revealed = await captures[mode]();
+        expect(revealed).not.toContain(SECRET);
+        expect(revealed).toContain('[redacted]');
+      }
+    },
+    30_000,
+  );
+
+  it.each(['type', 'type slowly'] as const)(
+    'is not shown when the page drops the mark and shows the field as soon as browserclaw goes to enter it with %s',
+    async (entry) => {
+      await page.setContent('<input aria-label="Password" type="password">');
+      await page.locator('input').evaluate((input) => {
+        new MutationObserver(() => {
+          input.removeAttribute('data-bc-password');
+          input.setAttribute('type', 'text');
+        }).observe(input, { attributes: true, attributeFilter: ['data-bc-password'] });
+      });
+      const enter = () =>
+        typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly: entry === 'type slowly' }).catch(
+          (error: unknown) => String(error),
+        );
+      await enter();
+      if ((await page.locator('input').inputValue()) !== SECRET) await enter();
+
+      expect(await page.locator('input').inputValue()).toBe(SECRET);
+      for (const mode of Object.keys(captures) as (keyof typeof captures)[]) expectNotShown(await captured(mode));
+    },
+    30_000,
+  );
+
+  it.each(['type', 'type slowly', 'fill'] as const)(
+    'stays masked when browserclaw entered it with %s and the page showed it before any snapshot',
+    async (entry) => {
+      await page.setContent(`<input aria-label="Password" type="password">${SHOW}`);
+      const target = new CrawlPage('test', 'target');
+      const { refs } = await target.snapshot({ interactive: true, compact: true });
+      const ref = (role: string): string => Object.entries(refs).find(([, info]) => info.role === role)?.[0] ?? '';
+      if (entry === 'fill') await target.fill([{ ref: ref('textbox'), type: 'text', value: SECRET }]);
+      else await target.type(ref('textbox'), SECRET, { slowly: entry === 'type slowly' });
+
+      await target.click(ref('button'));
+      expect(await page.locator('input').getAttribute('type')).toBe('text');
+      expect(await page.locator('input').inputValue()).toBe(SECRET);
+      for (const mode of ['aria', 'role'] as const) {
+        const { snapshot } = await target.snapshot({ mode });
+        expect(snapshot).not.toContain(SECRET);
+        expect(snapshot).toContain('[redacted]');
+      }
+    },
+    30_000,
+  );
+});

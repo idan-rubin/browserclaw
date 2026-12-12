@@ -3,11 +3,18 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 
 import { takeAiSnapshotText } from '../connection.js';
 
-import { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR, type FieldDescriptor } from './field-descriptor.js';
+import {
+  isSensitiveFieldDescriptor,
+  PASSWORD_FIELD_MARKER_ATTRIBUTE,
+  PASSWORD_FIELD_SELECTOR,
+  SENSITIVE_FIELD_SELECTOR,
+  type FieldDescriptor,
+} from './field-descriptor.js';
 import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
+import { remembersPasswordFields } from './password-field-memory.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
-import { SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
+import { rememberPasswordFields, SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
 
 export { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR } from './field-descriptor.js';
 
@@ -39,7 +46,12 @@ async function describeFieldViaCdp(session: CDPSession, backendNodeId: number): 
       if (attributes[i].toLowerCase() === name) return attributes[i + 1];
     return undefined;
   };
-  return { tagName: described.node.nodeName, type: attribute('type'), autocomplete: attribute('autocomplete') };
+  return {
+    tagName: described.node.nodeName,
+    type: attribute('type'),
+    autocomplete: attribute('autocomplete'),
+    marked: attribute(PASSWORD_FIELD_MARKER_ATTRIBUTE) !== undefined,
+  };
 }
 
 export async function redactSensitiveAXNodeValues(session: CDPSession, nodes: AXNode[]): Promise<void> {
@@ -263,6 +275,26 @@ async function ordinaryFieldCount(
   }
 }
 
+const KEPT_FIELD_SELECTOR = `${PASSWORD_FIELD_SELECTOR}, input[${PASSWORD_FIELD_MARKER_ATTRIBUTE}]`;
+
+async function showsPasswordField(page: Page, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const counts = await Promise.race([
+      Promise.allSettled(page.frames().map(async (frame) => await frame.locator(KEPT_FIELD_SELECTOR).count())),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(undefined);
+        }, timeoutMs);
+      }),
+    ]);
+    // A frame that cannot be read may hold one.
+    return counts?.every((count) => count.status === 'fulfilled' && count.value === 0) !== true;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function takeRedactedAiSnapshotText(
   page: Page,
   timeoutMs: number,
@@ -272,6 +304,7 @@ export async function takeRedactedAiSnapshotText(
   const until = Date.now() + timeoutMs;
   const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
   let warned = false;
+  let showsField = false;
   const sample = async (guarded: ReadonlySet<Frame>): Promise<{ text: string; printed?: Set<Frame> }> => {
     const covered = guarded.size > 0 && page.frames().every((frame) => guarded.has(frame)) ? undefined : guarded;
     const mainDocumentOnly = covered?.size === 1 && covered.has(page.mainFrame());
@@ -280,6 +313,7 @@ export async function takeRedactedAiSnapshotText(
     const capture = async (): Promise<string> => {
       printed.clear();
       raw = await takeAiSnapshotText(page, remaining(), opts);
+      showsField ||= raw.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''));
       if (opts.fieldWatch && mainDocumentOnly) opts.signal?.throwIfAborted();
       return await redactAiSnapshotFieldValues(raw, async (ref) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -324,11 +358,24 @@ export async function takeRedactedAiSnapshotText(
     }
   };
   const known = fieldFramesByPage.get(page);
-  const guarded = new Set(known?.url === page.url() ? page.frames().filter((frame) => known.frames.has(frame)) : []);
+  const fieldFrames = known?.url === page.url() ? known.frames : undefined;
+  // A password field the page has since shown as text is marked again only where the capture is guarded.
+  const remembers = remembersPasswordFields(page);
+  const guarded = new Set(page.frames().filter((frame) => remembers || fieldFrames?.has(frame) === true));
+  const marked = async (text: string): Promise<string> => {
+    if (showsField && !remembers && (await showsPasswordField(page, remaining())))
+      await rememberPasswordFields(page, remaining()).catch((error: unknown) => {
+        opts.signal?.throwIfAborted();
+        console.warn(
+          `[browserclaw] could not keep a password field masked for later snapshots (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
+        );
+      });
+    return text;
+  };
   for (let last = false; ; last = true) {
     opts.signal?.throwIfAborted();
     const { text, printed } = await sample(guarded);
-    if (!printed) return text;
+    if (!printed) return await marked(text);
     const frames = new Set<Frame>();
     for (const frame of printed)
       for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) frames.add(owner);
@@ -336,7 +383,7 @@ export async function takeRedactedAiSnapshotText(
     if (unguarded.length === 0 || last) {
       if (frames.size > 0) fieldFramesByPage.set(page, { url: page.url(), frames });
       else fieldFramesByPage.delete(page);
-      return text;
+      return await marked(text);
     }
     for (const frame of unguarded) guarded.add(frame);
     fieldFramesByPage.set(page, { url: page.url(), frames });
