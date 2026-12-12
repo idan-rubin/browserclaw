@@ -1,7 +1,7 @@
 {
   "name": "browserclaw",
   "version": "0.21.7",
-  "description": "AI-friendly browser automation with snapshot + ref targeting. No CSS selectors, no XPath, no vision — just numbered refs.",
+  "description": "The efficient way for your AI agent to browse the web. Snapshot in, ref out: no selectors, no vision model.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
