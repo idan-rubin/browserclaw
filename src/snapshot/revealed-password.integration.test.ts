@@ -209,6 +209,23 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     expect(await page.locator('input').getAttribute('data-restored')).toBe('yes');
   });
 
+  it('keeps all 33 active password frames masked when each removes its marker', async () => {
+    await page.setContent(("<iframe srcdoc='" + PASSWORD + "'></iframe>").repeat(33));
+    const frames = page.frames().slice(1);
+    expect(frames).toHaveLength(33);
+    expect(await captures.ai()).not.toContain(SECRET);
+    await Promise.all(
+      frames.map(async (frame) => {
+        const field = frame.locator('input');
+        expect(await field.getAttribute('data-bc-password')).toBe('');
+        await dropMarkAndShow(field);
+      }),
+    );
+    const revealed = await captures.ai();
+    expect(revealed).not.toContain(SECRET);
+    expect(revealed.match(/\[redacted\]/g)).toHaveLength(33);
+  }, 30_000);
+
   const closedPasswordField = (dropsMark: boolean) =>
     page.locator('#host').evaluate(
       (host, { secret, dropsMark }) => {
