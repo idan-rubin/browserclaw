@@ -203,47 +203,53 @@ describe('download URL validation before saving bytes', () => {
     };
   }
 
-  it('rejects a policy-blocked download URL without calling saveAs', async () => {
-    const { page, emit } = pageWithDownloadEmitter();
-    mockGetPageForTargetId.mockResolvedValue(page);
-    mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
-    mockBumpDownloadArmId.mockReturnValue(1);
-    mockNormalizeTimeoutMs.mockReturnValue(1000);
-    const saveAs = vi.fn(() => Promise.resolve());
-    const fakeDownload = {
-      url: () => 'data:text/plain,exfiltrated',
-      suggestedFilename: () => 'file.bin',
-      saveAs,
-    };
+  it.each(['data:text/plain,report', 'blob:https://example.com/report'])(
+    'rejects %s under an explicit policy before saving',
+    async (url) => {
+      const { page, emit } = pageWithDownloadEmitter();
+      mockGetPageForTargetId.mockResolvedValue(page);
+      mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
+      mockBumpDownloadArmId.mockReturnValue(1);
+      mockNormalizeTimeoutMs.mockReturnValue(1000);
+      const saveAs = vi.fn(() => Promise.resolve());
+      const fakeDownload = {
+        url: () => url,
+        suggestedFilename: () => 'file.bin',
+        saveAs,
+      };
 
-    const pending = waitForDownloadViaPlaywright({
-      cdpUrl: 'http://localhost:9222',
-      path: join(DEFAULT_DOWNLOAD_DIR, 'browserclaw-download-validate.bin'),
-      ssrfPolicy: {},
-    });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    emit(fakeDownload);
-    await expect(pending).rejects.toThrow('Navigation result blocked');
-    expect(saveAs).not.toHaveBeenCalled();
-  });
+      const pending = waitForDownloadViaPlaywright({
+        cdpUrl: 'http://localhost:9222',
+        path: join(DEFAULT_DOWNLOAD_DIR, 'browserclaw-download-validate.bin'),
+        ssrfPolicy: {},
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      emit(fakeDownload);
+      await expect(pending).rejects.toThrow('Navigation result blocked');
+      expect(saveAs).not.toHaveBeenCalled();
+    },
+  );
 
-  it('rejects the same download when no policy is provided', async () => {
-    const { page, emit } = pageWithDownloadEmitter();
-    mockGetPageForTargetId.mockResolvedValue(page);
-    mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
-    mockBumpDownloadArmId.mockReturnValue(1);
-    mockNormalizeTimeoutMs.mockReturnValue(1000);
-    const saveAs = vi.fn(() => Promise.resolve());
+  it.each(['http://127.0.0.1/report', 'blob:http://127.0.0.1/report'])(
+    'rejects private %s by default before saving',
+    async (url) => {
+      const { page, emit } = pageWithDownloadEmitter();
+      mockGetPageForTargetId.mockResolvedValue(page);
+      mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
+      mockBumpDownloadArmId.mockReturnValue(1);
+      mockNormalizeTimeoutMs.mockReturnValue(1000);
+      const saveAs = vi.fn(() => Promise.resolve());
 
-    const pending = waitForDownloadViaPlaywright({
-      cdpUrl: 'http://localhost:9222',
-      path: join(DEFAULT_DOWNLOAD_DIR, 'browserclaw-download-validate.bin'),
-    });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    emit({ url: () => 'data:text/plain,exfiltrated', suggestedFilename: () => 'file.bin', saveAs });
-    await expect(pending).rejects.toThrow('Navigation result blocked');
-    expect(saveAs).not.toHaveBeenCalled();
-  });
+      const pending = waitForDownloadViaPlaywright({
+        cdpUrl: 'http://localhost:9222',
+        path: join(DEFAULT_DOWNLOAD_DIR, 'browserclaw-download-validate.bin'),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      emit({ url: () => url, suggestedFilename: () => 'file.bin', saveAs });
+      await expect(pending).rejects.toThrow(/blocked/i);
+      expect(saveAs).not.toHaveBeenCalled();
+    },
+  );
 
   it('saves a public download when no policy is provided (control)', async () => {
     const { mkdtempSync, writeFileSync, existsSync } = await import('node:fs');

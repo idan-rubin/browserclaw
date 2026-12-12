@@ -38,6 +38,7 @@ export async function pdfViaPlaywright(opts: {
         const { stream } = await session.send('Page.printToPDF', {
           transferMode: 'ReturnAsStream',
           printBackground: true,
+          generateTaggedPDF: false,
           marginTop: 0,
           marginBottom: 0,
           marginLeft: 0,

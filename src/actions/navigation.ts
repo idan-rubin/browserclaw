@@ -532,50 +532,32 @@ export async function assertInteractionNavigationCompletedSafely<T>(opts: {
   }
 }
 
-const PAGE_READ_MS = 1000;
+const READY_STATE_READ_MS = 1000;
 
 function isPlaywrightTimeout(error: unknown): boolean {
   return error instanceof Error && error.name === 'TimeoutError';
 }
 
-async function readFromPage<T>(page: Page, what: string, read: () => Promise<T>, unread: T): Promise<T> {
-  if (page.isClosed()) return unread;
+async function readReadyState(page: Page): Promise<string> {
+  if (page.isClosed()) return 'unknown';
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      (async () => await read())().catch((error: unknown) => {
-        console.warn(`[browserclaw] could not read ${what}: ${error instanceof Error ? error.message : String(error)}`);
-        return unread;
+      (async () => await page.evaluate(() => document.readyState))().catch((error: unknown) => {
+        console.warn(
+          `[browserclaw] could not read document.readyState: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return 'unknown';
       }),
-      new Promise<T>((resolve) => {
+      new Promise<string>((resolve) => {
         timer = setTimeout(() => {
-          resolve(unread);
-        }, PAGE_READ_MS);
+          resolve('unknown');
+        }, READY_STATE_READ_MS);
       }),
     ]);
   } finally {
     clearTimeout(timer);
   }
-}
-
-async function readReadyState(page: Page): Promise<string> {
-  return await readFromPage(
-    page,
-    'document.readyState',
-    async () => await page.evaluate(() => document.readyState),
-    'unknown',
-  );
-}
-
-/** Playwright drops the frames of a page the browser restores, and the browser does not announce them again. */
-async function hasUnseenFrames(page: Page): Promise<boolean> {
-  if (page.mainFrame().childFrames().length > 0) return false;
-  return await readFromPage(
-    page,
-    'the frames in the page',
-    async () => (await page.locator('iframe, frame').count()) > 0,
-    false,
-  );
 }
 
 /** Track whether the main frame committed a new document while `run` was in progress. */
@@ -833,11 +815,10 @@ export async function traverseHistoryViaPlaywright(opts: {
 }): Promise<void> {
   const page = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: opts.ssrfPolicy });
   ensurePageState(page);
-  const deadline = Date.now() + opts.timeoutMs;
   const commit = watchMainFrameCommit(page);
-  const guarded = async <T>(action: () => Promise<T>): Promise<T> =>
+  try {
     await assertInteractionNavigationCompletedSafely({
-      action,
+      action: () => page[opts.move]({ timeout: opts.timeoutMs }),
       cdpUrl: opts.cdpUrl,
       page,
       previousUrl: page.url(),
@@ -846,21 +827,6 @@ export async function traverseHistoryViaPlaywright(opts: {
       // A committed document is the user's page now; only an uncommitted move is still ours to stop.
       stopLoadingOnActionError: (error) => isPlaywrightTimeout(error) && !commit.committed(),
     });
-  const remaining = (): number => Math.max(1, deadline - Date.now());
-  try {
-    const alreadyLoaded = await guarded(async () => {
-      if (opts.move === 'reload') {
-        await page.reload({ timeout: opts.timeoutMs });
-        return false;
-      }
-      await page[opts.move]({ timeout: opts.timeoutMs, waitUntil: 'commit' });
-      if (!commit.committed()) return false;
-      // The browser fires no load event for a page it restores from its back/forward cache.
-      if ((await readReadyState(page)) === 'complete') return true;
-      await page.waitForLoadState('load', { timeout: remaining() });
-      return false;
-    });
-    if (alreadyLoaded && (await hasUnseenFrames(page))) await guarded(() => page.reload({ timeout: remaining() }));
   } catch (error) {
     if (!isPlaywrightTimeout(error)) throw error;
     throw await navigationTimeoutError({

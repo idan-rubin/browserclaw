@@ -1,6 +1,7 @@
 import { chromium, type Browser, type ConnectOverCDPTransport } from 'playwright-core';
 
 import { createPopupFence } from './actions/popup-fence.js';
+import { createHistoryRestore, type FrameTree } from './cdp-history.js';
 import { cdpNetworkLogs, createCdpNetworkLog } from './cdp-network-log.js';
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
@@ -8,6 +9,17 @@ import { isLocalWsl2Browser, windowsDownloadPath } from './wsl-downloads.js';
 
 const MAX_DIAGNOSTIC_TARGETS = 3;
 const MAX_DIAGNOSTIC_TARGET_ID_CHARS = 128;
+
+// Playwright stores refs with the previous frame sequence on isolated DOM wrappers.
+const RESET_RESTORED_REFS = `(() => {
+  const roots = [document];
+  for (const root of roots) {
+    for (const element of root.querySelectorAll('*')) {
+      if (Object.hasOwn(element, '_ariaRef')) delete element._ariaRef;
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
+})()`;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -162,6 +174,8 @@ export async function connectOverPinnedCdp(
     send(message) {
       if (closeReason !== undefined) throw new Error('CDP transport closed');
       const command = record(message);
+      if (command?.method === 'Page.addScriptToEvaluateOnNewDocument')
+        restore.registerWorld(command.sessionId, record(command.params)?.worldName);
       const hold =
         command?.method === 'Runtime.runIfWaitingForDebugger' && typeof command.sessionId === 'string'
           ? heldResumes.get(command.sessionId)
@@ -225,6 +239,32 @@ export async function connectOverPinnedCdp(
           reject(error instanceof Error ? error : new Error(String(error)));
         }
       }),
+  });
+  const restore = createHistoryRestore({
+    emit: scheduleMessage,
+    readTree(sessionId, receive) {
+      const id = sendInternal('Page.getFrameTree', {}, sessionId, (reply) => {
+        clearTimeout(timer);
+        if (closeReason === undefined) receive(record(reply.result)?.frameTree as FrameTree | undefined);
+      });
+      const cancel = (): void => {
+        clearTimeout(timer);
+        if (internalReplies.delete(id)) receive(undefined);
+      };
+      const timer = setTimeout(cancel, 5000);
+      timer.unref();
+      return cancel;
+    },
+    resetRefs(sessionId, uniqueContextId) {
+      sendInternal(
+        'Runtime.evaluate',
+        {
+          uniqueContextId,
+          expression: RESET_RESTORED_REFS,
+        },
+        sessionId,
+      );
+    },
   });
   socket.on('message', (raw) => {
     if (closeReason !== undefined) return;
@@ -291,6 +331,7 @@ export async function connectOverPinnedCdp(
           });
         }
       }
+      restore.receive(message);
       deliver(message);
     } catch {
       close();

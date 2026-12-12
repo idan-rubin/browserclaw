@@ -137,8 +137,13 @@ function createPageDownloadWaiter(
 }
 
 async function assertDownloadUrlAllowed(download: Download, cdpUrl: string, ssrfPolicy?: SsrfPolicy): Promise<void> {
+  let url = download.url();
+  if (ssrfPolicy === undefined) {
+    if (url.startsWith('data:') || url.startsWith('blob:null/')) return;
+    if (url.startsWith('blob:http://') || url.startsWith('blob:https://')) url = url.slice('blob:'.length);
+  }
   await assertBrowserNavigationResultAllowed({
-    url: download.url(),
+    url,
     ...withBrowserNavigationPolicy(ssrfPolicy, {
       browserProxyMode: isCdpUrlProxyRouted(cdpUrl) ? 'explicit-browser-proxy' : 'direct',
     }),
