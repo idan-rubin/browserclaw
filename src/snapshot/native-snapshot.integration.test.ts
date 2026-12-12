@@ -636,17 +636,27 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(attach.mock.calls.map(([target]) => target)).toContain(hidden);
     });
 
-    it('samples a page that prints no field values in a single read', async () => {
-      await page.setContent(
-        '<h1>News</h1><input aria-label="City">' + '<iframe srcdoc="<a href=#>Offer</a>"></iframe>'.repeat(3),
-      );
+    it('samples a page that shows no field in a single read', async () => {
+      await page.setContent('<h1>News</h1>' + '<iframe srcdoc="<a href=#>Offer</a>"></iframe>'.repeat(3));
       const evaluate = vi.spyOn(page, 'evaluate');
       const locate = vi.spyOn(page, 'locator');
+      const reads = page.frames().map((frame) => vi.spyOn(frame, 'locator'));
       const attach = vi.spyOn(page.context(), 'newCDPSession');
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Offer');
       expect(evaluate).not.toHaveBeenCalled();
       expect(locate).not.toHaveBeenCalled();
+      for (const read of reads) expect(read).not.toHaveBeenCalled();
       expect(attach).not.toHaveBeenCalled();
+    });
+
+    it('marks an empty password field in one pass, without observing the page', async () => {
+      await page.setContent('<input aria-label="Password" type="password"><iframe srcdoc="<p>Offer</p>"></iframe>');
+      const reads = page.frames().map((frame) => vi.spyOn(frame, 'locator'));
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
+      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
+      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 1]);
+      expect(attach).not.toHaveBeenCalled();
+      expect(await page.locator('input').getAttribute(PASSWORD_FIELD_MARKER_ATTRIBUTE)).toBe('');
     });
 
     describe('when a frame change voids the first attempt', () => {

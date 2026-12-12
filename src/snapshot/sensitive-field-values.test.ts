@@ -192,7 +192,7 @@ describe('takeRedactedAiSnapshotText', () => {
   it('samples a page that prints no field content without reading it first', async () => {
     guarded.mockClear();
     const read = vi.fn(() => Promise.reject(new Error('The page was read outside its sample')));
-    const frames = Array.from({ length: 10 }, () => ({ parentFrame: () => null }));
+    const frames = Array.from({ length: 10 }, () => ({ parentFrame: () => null, locator: read }));
     const page = {
       url: () => 'about:blank',
       evaluate: read,
