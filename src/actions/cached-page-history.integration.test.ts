@@ -25,7 +25,13 @@ describe.skipIf(realBrowserExecutable === undefined)(
       site.page('/elsewhere', `<!doctype html><title>elsewhere</title><p>elsewhere</p>${MARK_RESTORED}`, {
         cacheable: true,
       });
-      site.page('/inner', '<!doctype html><title>inner</title><button>Inner button</button>', { cacheable: true });
+      site.page(
+        '/inner',
+        `<!doctype html><title>inner</title>
+          <input type="password" aria-label="Password" value="frame-secret">
+          <button onclick="this.textContent='Clicked'">Inner button</button>`,
+        { cacheable: true },
+      );
       site.page(
         '/host-same-site',
         `<!doctype html><title>host</title><p>host page</p><iframe src="/inner" title="inner"></iframe>${MARK_RESTORED}`,
@@ -77,6 +83,56 @@ describe.skipIf(realBrowserExecutable === undefined)(
       }
     }, 30_000);
 
+    const changes = (['goBack', 'goForward'] as const).flatMap((move) =>
+      (['removes', 'replaces', 'redirects'] as const).map((change) => ({ move, change })),
+    );
+
+    it.each(changes)(
+      '$move completes when pageshow $change a cross-site frame',
+      async ({ move, change }) => {
+        site.page('/fresh', `<!doctype html><button onclick="this.textContent='Clicked'">Fresh button</button>`, {
+          cacheable: true,
+        });
+        const tab = await browser.open(site.origin + '/elsewhere');
+        try {
+          await tab.goto(site.origin + '/host-another-site');
+          await tab.waitFor({ loadState: 'load' });
+          await tab.evaluate(`() => {
+            window.draft = 'unsaved';
+            addEventListener('pageshow', (event) => {
+              if (!event.persisted) return;
+              const frame = document.querySelector('iframe');
+              if ('${change}' === 'removes') setTimeout(() => frame.remove(), 0);
+              else if ('${change}' === 'redirects') frame.src = '/fresh';
+              else {
+                const fresh = document.createElement('iframe');
+                fresh.src = '${site.crossOrigin}/fresh';
+                setTimeout(() => frame.replaceWith(fresh), 0);
+              }
+            });
+          }`);
+          if (move === 'goBack') await tab.goto(site.origin + '/plain');
+          else await tab.goBack({ timeoutMs: 3000 });
+          await tab[move]({ timeoutMs: 3000 });
+          expect(await title(tab)).toBe('restored');
+          expect(await tab.evaluate('() => window.draft')).toBe('unsaved');
+          if (change === 'removes') {
+            await expect.poll(async () => (await tab.snapshot()).snapshot).not.toContain('Inner button');
+            return;
+          }
+          await expect.poll(async () => (await tab.snapshot()).snapshot).toContain('Fresh button');
+          const { refs } = await tab.snapshot();
+          const ref = Object.keys(refs).find((id) => refs[id].name === 'Fresh button');
+          expect.assert(ref !== undefined);
+          await tab.click(ref);
+          expect((await tab.snapshot()).snapshot).toContain('Clicked');
+        } finally {
+          await browser.close(tab.id);
+        }
+      },
+      30_000,
+    );
+
     const modes: [string, SnapshotOptions][] = [
       ['ai', {}],
       ['aria refs', { mode: 'role', refsMode: 'aria' }],
@@ -91,12 +147,21 @@ describe.skipIf(realBrowserExecutable === undefined)(
         const tab = await browser.open(`${site.origin}/host-${frame}`);
         try {
           await tab.waitFor({ loadState: 'load' });
+          await tab.evaluate("() => { window.draft = 'unsaved'; }");
           expect((await tab.snapshot(options)).snapshot).toContain('Inner button');
           await tab.goto(`${site.origin}/elsewhere`);
           await tab.goBack({ timeoutMs: 5000 });
-          const snapshot = (await tab.snapshot(options)).snapshot;
+          expect(await title(tab)).toBe('restored');
+          expect(await tab.evaluate('() => window.draft')).toBe('unsaved');
+          const { snapshot, refs } = await tab.snapshot(options);
+          expect(snapshot).not.toContain('frame-secret');
+          expect(snapshot).toContain('[redacted]');
           expect(snapshot).toContain('host page');
           expect(snapshot).toContain('Inner button');
+          const ref = Object.keys(refs).find((id) => refs[id].name === 'Inner button');
+          expect.assert(ref !== undefined);
+          await tab.click(ref);
+          expect((await tab.snapshot(options)).snapshot).toContain('Clicked');
         } finally {
           await browser.close(tab.id);
         }
@@ -104,13 +169,60 @@ describe.skipIf(realBrowserExecutable === undefined)(
       30_000,
     );
 
+    it.each(['same-site', 'another-site'] as const)(
+      'restores nested frames under a %s parent after page-initiated history navigation',
+      async (frame) => {
+        const origin = frame === 'same-site' ? site.origin : site.crossOrigin;
+        site.page('/nested', `<!doctype html><iframe src="${origin}/host-same-site"></iframe>${MARK_RESTORED}`, {
+          cacheable: true,
+        });
+        const tab = await browser.open(`${site.origin}/nested`);
+        try {
+          await tab.waitFor({ loadState: 'load' });
+          expect((await tab.snapshot()).snapshot).toContain('Inner button');
+          await tab.goto(`${site.origin}/elsewhere`);
+          await restoreByPageTimer(tab, 'back');
+          await tab.waitFor({ loadState: 'load', timeoutMs: 5000 });
+          expect((await tab.snapshot()).snapshot).toContain('Inner button');
+        } finally {
+          await browser.close(tab.id);
+        }
+      },
+      30_000,
+    );
+
+    it('restores a framed document on forward and keeps its state across same-document moves', async () => {
+      const tab = await browser.open(site.origin + '/elsewhere');
+      try {
+        await tab.goto(site.origin + '/host-same-site');
+        await tab.waitFor({ loadState: 'load' });
+        await tab.evaluate("() => { window.draft = 'unsaved'; }");
+        await tab.goBack({ timeoutMs: 5000 });
+        await tab.goForward({ timeoutMs: 5000 });
+        expect(await title(tab)).toBe('restored');
+        expect(await tab.evaluate('() => window.draft')).toBe('unsaved');
+        await tab.evaluate("() => history.pushState({}, '', '#two')");
+        await tab.goBack({ timeoutMs: 5000 });
+        expect(await tab.evaluate('() => window.draft')).toBe('unsaved');
+        expect((await tab.snapshot()).snapshot).toContain('Inner button');
+      } finally {
+        await browser.close(tab.id);
+      }
+    }, 30_000);
+
     const HOST = '<!doctype html><title>host</title><p>host page</p><iframe src="/inner" title="inner"></iframe>';
 
     it('control: goes back to a page with a frame that was not cached with one load', async () => {
       let loads = 0;
       site.route('/uncached-host', (_request, response) => {
         loads += 1;
-        response.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(HOST);
+        response
+          .writeHead(200, {
+            'content-type': 'text/html',
+            'cache-control': 'no-store',
+            'permissions-policy': 'unload=(self)',
+          })
+          .end(HOST + '<script>addEventListener("unload", () => {});</script>');
       });
       const tab = await browser.open(`${site.origin}/uncached-host`);
       try {
