@@ -141,6 +141,51 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     expect(await embedded.locator('#file').evaluate(pickedFile)).toBe('report.txt');
   });
 
+  it.each<[string, string]>([
+    ['a data document', `<iframe src="data:text/html,${encodeURIComponent(picker)}"></iframe>`],
+    ['a sandboxed frame', '<iframe sandbox="allow-scripts" src="http://93.184.216.34/widget"></iframe>'],
+  ])('answers a chooser from %s that moved within its own document after arming', async (_name, body) => {
+    await page.route('http://93.184.216.34/widget', (route) =>
+      route.fulfill({ contentType: 'text/html', body: picker }),
+    );
+    await openForm(body);
+    const embedded = page.frameLocator('iframe');
+    await embedded.getByRole('button', { name: 'Pick' }).waitFor();
+    const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    const moved = page.waitForEvent('framenavigated');
+    await embedded.locator(':root').evaluate(() => {
+      location.hash = 'details';
+    });
+    expect((await moved).url()).toContain('#details');
+    await embedded.getByRole('button', { name: 'Pick' }).click();
+    await armed.done;
+    expect(await embedded.locator('#file').evaluate(pickedFile)).toBe('report.txt');
+  });
+
+  it.each<[string, string]>([
+    ['another site', 'http://93.184.216.35/collect'],
+    ['another port of the same site', 'http://93.184.216.34:8080/collect'],
+  ])('refuses a frame added after arming at the address of a sandboxed frame on %s', async (_name, address) => {
+    await page.route(address, (route) => route.fulfill({ contentType: 'text/html', body: picker }));
+    await openForm(`<iframe sandbox="allow-scripts" src="${address}"></iframe>`);
+    await page.frameLocator('iframe').getByRole('button', { name: 'Pick' }).waitFor();
+    const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    const outcome = armed.done.then(
+      () => 'sent',
+      (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    );
+    await page.evaluate((src) => {
+      const frame = document.createElement('iframe');
+      frame.id = 'late';
+      frame.src = src;
+      document.body.append(frame);
+    }, address);
+    const late = page.frameLocator('#late');
+    await late.getByRole('button', { name: 'Pick' }).click();
+    expect(await outcome).toContain('not in the page when the upload was armed');
+    expect(await late.locator('#file').evaluate((input: HTMLInputElement) => input.files?.length)).toBe(0);
+  });
+
   it('answers a chooser from a frame the page fills in itself after arming', async () => {
     await openForm();
     const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });

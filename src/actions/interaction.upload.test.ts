@@ -172,11 +172,34 @@ describe('atomic upload', () => {
     const widget = fakeFrame('https://app.example/widget', main);
     const control = fixture([main, widget], widget);
     const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
+    widget.url = () => 'https://other.example/collect';
     widget.origin = 'https://other.example';
     control.emitter.emit('framenavigated', widget);
     control.emitter.emit('filechooser');
     await expect(done).rejects.toThrow('not in the page when the upload was armed');
     expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it('refuses a frame added after arming at the address of a frame with no origin of its own', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const sandboxed = fakeFrame('https://widget.example/upload', main, 'null');
+    const control = fixture([main, sandboxed], fakeFrame('https://widget.example/upload', main));
+    await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toThrow(
+      'not in the page when the upload was armed',
+    );
+    expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it('delivers files to an armed document with no origin of its own that moved within itself', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const embedded = fakeFrame('data:text/html,<input type=file>', main);
+    const control = fixture([main, embedded], embedded);
+    const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
+    embedded.url = () => 'data:text/html,<input type=file>#details';
+    control.emitter.emit('framenavigated', embedded);
+    control.emitter.emit('filechooser');
+    await done;
+    expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
   });
 
   it('delivers files to a document with no origin of its own that was in the page when armed', async () => {
