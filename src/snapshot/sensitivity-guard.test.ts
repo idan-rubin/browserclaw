@@ -85,8 +85,8 @@ describe('password fields kept between captures', () => {
     expect(resolved()).toEqual([]);
   });
 
-  it('forgets the password fields of a frame that shows another document', async () => {
-    const { state, capture, resolved } = renderer();
+  it('keeps the password fields of a document while its frame shows another, for when the frame shows it again', async () => {
+    const { state, capture, resolved, marked } = renderer();
     const shown = page();
     await capture(shown);
     state.fresh = 0;
@@ -98,7 +98,8 @@ describe('password fields kept between captures', () => {
     expect(resolved()).toEqual([]);
     state.loaderId = 'first-document';
     await capture(shown);
-    expect(resolved()).toEqual([]);
+    expect(resolved()).toEqual([PASSWORD_FIELD]);
+    expect(marked()).toEqual([`kept-${String(PASSWORD_FIELD)}`]);
   });
 
   it('forgets a password field whose node is gone', async () => {
