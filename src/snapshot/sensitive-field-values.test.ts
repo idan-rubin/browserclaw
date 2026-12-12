@@ -263,7 +263,7 @@ describe('takeRedactedAiSnapshotText', () => {
   const snapshot = '- textbox "Password" [ref=e2]: hunter2\n- textbox "City" [ref=e4]: Lisbon';
   function singleFramePage(api: object): Page {
     const frame = { ...api, parentFrame: () => null };
-    return { ...api, mainFrame: () => frame, frames: () => [frame] } as unknown as Page;
+    return { ...api, on: () => undefined, mainFrame: () => frame, frames: () => [frame] } as unknown as Page;
   }
   const pageAnswering = (ordinary: (selector: string) => Promise<number>, present = 1): Page =>
     singleFramePage({
@@ -336,51 +336,109 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(guarded).not.toHaveBeenCalled();
   });
 
-  function framedPage(text: string, fieldFrame?: number) {
+  function framedPage(text: string, fieldFrame = 1) {
+    const unmarked = [1, 1, 1, 1];
     const counts: ReturnType<typeof vi.fn<() => Promise<number>>>[] = [];
     const frames: Frame[] = [];
     for (let i = 0; i < 4; i++) {
-      const count = vi.fn(() => Promise.resolve(fieldFrame === undefined || fieldFrame === i ? 1 : 0));
+      const count = vi.fn(() => Promise.resolve(unmarked[i]));
       counts.push(count);
       frames.push({ parentFrame: () => (i === 0 ? null : frames[0]), locator: () => ({ count }) } as unknown as Frame);
     }
+    const resolved: string[] = [];
+    let navigated: (frame: Frame) => void = () => undefined;
     const page = {
       url: () => 'about:blank',
+      on: (_event: string, listener: (frame: Frame) => void) => {
+        navigated = listener;
+      },
       mainFrame: () => frames[0],
       frames: () => frames,
       ariaSnapshot: () => Promise.resolve(text),
+      locator: (selector: string) => {
+        resolved.push(selector);
+        return {
+          elementHandles: () =>
+            Promise.resolve([
+              { ownerFrame: () => Promise.resolve(frames[fieldFrame]), dispose: () => Promise.resolve() },
+            ]),
+        };
+      },
     } as unknown as Page;
-    return { page, frames, counts };
+    const reads = () => counts.map((count) => count.mock.calls.length);
+    return {
+      page,
+      frames,
+      unmarked,
+      reads,
+      resolved,
+      navigate: (frame: Frame) => {
+        navigated(frame);
+      },
+    };
   }
   const keptFrames = () => remembered.mock.calls.map(([, , frames]) => [...(frames ?? [])]);
 
-  it('checks unguarded frames and keeps only the one containing a password', async () => {
+  it('reads every frame of a document once, then only the frame that shows a field', async () => {
     remembered.mockClear();
-    const { page, frames, counts } = framedPage(
+    const { page, frames, unmarked, reads, resolved, navigate } = framedPage(
       '- heading "News"\n- iframe [ref=f1e4]:\n  - link "Offer" [ref=f2e1]\n- searchbox "Search" [ref=f1e3]',
-      0,
     );
     await takeRedactedAiSnapshotText(page, 1000);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
-    expect(keptFrames()).toEqual([[frames[0]]]);
+    expect(reads()).toEqual([1, 1, 1, 1]);
+    expect(keptFrames()).toEqual([frames]);
+
+    unmarked.fill(0);
+    remembered.mockClear();
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(reads()).toEqual([2, 1, 1, 1]);
+
+    unmarked[2] = 1;
+    navigate(frames[2]);
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(reads()).toEqual([3, 1, 2, 1]);
+    expect(keptFrames()).toEqual([[frames[2], frames[0]]]);
+    expect(resolved).toEqual([]);
   });
 
   it('keeps the password fields of a child frame that shows a field, with the frames above it', async () => {
-    remembered.mockClear();
-    const { page, frames, counts } = framedPage(
+    const { page, frames, unmarked, reads, resolved } = framedPage(
       '- iframe [ref=e2]:\n  - group [ref=f2e3]:\n    - textbox "Password" [ref=f2e4]\n    - textbox "Code" [ref=f2e5]\n- link "Help" [ref=e6]',
       2,
     );
+    unmarked.fill(0);
     await takeRedactedAiSnapshotText(page, 1000);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
+    expect(reads()).toEqual([1, 1, 1, 1]);
+
+    unmarked[2] = 1;
+    remembered.mockClear();
+    resolved.length = 0;
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(resolved).toEqual(['aria-ref=f2e4']);
+    expect(reads()).toEqual([1, 1, 2, 1]);
     expect(keptFrames()).toEqual([[frames[2], frames[0]]]);
   });
 
-  it('checks every frame even when a field has no ref', async () => {
+  it('reads a frame again when its last read failed', async () => {
+    const { page, frames, unmarked, reads } = framedPage('- searchbox "Search" [ref=e3]');
+    unmarked.fill(0);
+    vi.spyOn(frames[3], 'locator').mockImplementationOnce(() => {
+      throw new Error('Frame was detached');
+    });
     remembered.mockClear();
-    const { page, frames, counts } = framedPage('- iframe [ref=e2]:\n  - textbox "Password"');
     await takeRedactedAiSnapshotText(page, 1000);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
+    expect(reads()).toEqual([1, 1, 1, 0]);
+    expect(keptFrames()).toEqual([[frames[3], frames[0]]]);
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(reads()).toEqual([2, 1, 1, 1]);
+  });
+
+  it('looks in every frame when a field of a child frame has no ref to tell its frame by', async () => {
+    const { page, frames, reads } = framedPage('- iframe [ref=e2]:\n  - textbox "Password"');
+    await takeRedactedAiSnapshotText(page, 1000);
+    remembered.mockClear();
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(reads()).toEqual([2, 2, 2, 2]);
     expect(keptFrames()).toEqual([frames]);
   });
 
