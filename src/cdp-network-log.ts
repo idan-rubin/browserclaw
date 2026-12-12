@@ -28,6 +28,8 @@ export type ReadFrameTree = (session: string, receive: (tree: FrameTree | undefi
 
 interface TargetLog {
   readTree?: ReadFrameTree;
+  committed?: FrameTree['frame'];
+  revision: number;
   sources: PageSources;
   targetId: string;
   sessionId: string;
@@ -53,23 +55,34 @@ const POPUP_PAIRING_WINDOW_MS = 1000;
 const pendingByState = new WeakMap<PageState, Map<string, NetworkRequest>>();
 const logByState = new WeakMap<PageState, { log: TargetLog; isOpen: (targetId: string) => boolean }>();
 
-export function documentReader(state: PageState | undefined) {
+export function documentReader(state: PageState | undefined):
+  | {
+      committed: FrameTree['frame'] | undefined;
+      changed: () => boolean;
+      current: (signal: AbortSignal) => Promise<FrameTree['frame'] | undefined>;
+    }
+  | undefined {
   const log = state && logByState.get(state)?.log;
   const read = log?.readTree;
   if (!log || !read) return undefined;
-  return async (signal: AbortSignal) => {
+  const revision = log.revision;
+  const changed = () => log.revision !== revision || log.state !== state;
+  const current = async (signal: AbortSignal) => {
     signal.throwIfAborted();
     let cancel: (() => void) | undefined;
     try {
-      return await new Promise<FrameTree | undefined>((resolve) => {
+      const tree = await new Promise<FrameTree | undefined>((resolve) => {
         cancel = read(log.sessionId, resolve);
         signal.addEventListener('abort', cancel, { once: true });
       });
+      if (!changed() && tree?.frame.id === log.targetId) log.committed = tree.frame;
+      return tree?.frame;
     } finally {
       if (cancel) signal.removeEventListener('abort', cancel);
       signal.throwIfAborted();
     }
   };
+  return { committed: log.committed, changed, current };
 }
 
 // Playwright waits for a main-frame commit even when Chromium traverses only a child frame.
@@ -284,8 +297,11 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
     if (!session) return;
     sessions.delete(sessionId);
     dropInFlight(session.log, (request) => request.sessionId === sessionId);
-    if (session.log.sessionId === sessionId) targets.delete(session.log.targetId);
-    else if (frameTargets.get(session.targetId) === session.log) frameTargets.delete(session.targetId);
+    if (session.log.sessionId === sessionId) {
+      session.log.revision++;
+      delete session.log.committed;
+      targets.delete(session.log.targetId);
+    } else if (frameTargets.get(session.targetId) === session.log) frameTargets.delete(session.targetId);
     for (const [id, child] of sessions) {
       if (child.parent === sessionId) detach(id);
     }
@@ -301,6 +317,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
       const opener = openerId === undefined ? undefined : (targets.get(openerId) ?? frameTargets.get(openerId));
       const log: TargetLog = {
         readTree,
+        revision: 0,
         sources: new PageSources(targetId, info, opener?.sources),
         targetId,
         sessionId: id,
@@ -345,6 +362,12 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
 
   function page(method: string, params: Record<string, unknown>, sessionId: string, log: TargetLog): void {
     log.history?.(method, params);
+    if (sessionId === log.sessionId && params.frameId === log.targetId) {
+      if (method === 'Page.navigatedWithinDocument' || method === 'Page.frameDetached') {
+        log.revision++;
+        delete log.committed;
+      } else if (method === 'Page.frameStartedNavigating') delete log.committed;
+    }
     if (method === 'Page.frameAttached') {
       const frameId = optionalString(params.frameId);
       if (frameId !== undefined) log.frameParents.set(frameId, optionalString(params.parentFrameId));
@@ -357,6 +380,19 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
       matchFirstDocument(log, frameId, frame?.url);
       const parentId = optionalString(frame?.parentId);
       const loaderId = optionalString(frame?.loaderId);
+      if (sessionId === log.sessionId && parentId === undefined) {
+        log.revision++;
+        const url = optionalString(frame?.url);
+        if (frameId === log.targetId && loaderId !== undefined && url !== undefined)
+          log.committed = {
+            id: frameId,
+            loaderId,
+            url,
+            urlFragment: optionalString(frame?.urlFragment),
+            unreachableUrl: optionalString(frame?.unreachableUrl),
+          };
+        else delete log.committed;
+      }
       log.frameParents.set(frameId, parentId);
       // Chrome never reports completion for requests of a replaced document or of its same-process frames.
       dropInFlight(log, (request) => {
@@ -492,6 +528,8 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
     hasPage: isOpen,
     clear(): void {
       for (const log of targets.values()) {
+        log.revision++;
+        delete log.committed;
         log.pending.clear();
         log.inFlight.clear();
       }

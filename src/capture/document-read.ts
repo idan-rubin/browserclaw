@@ -31,16 +31,22 @@ export async function withPageDocumentRead<T>(
     frame: opts.page.mainFrame(),
     timeoutMs: opts.timeoutMs ?? (opts.signal ? undefined : 30000),
     run: async (assertCurrent, signal) => {
-      const read = documentReader(getPageState(opts.page));
-      const session = read ? undefined : await newPageCdpSession(opts.page);
+      const reader = documentReader(getPageState(opts.page));
+      const session = reader ? undefined : await newPageCdpSession(opts.page);
       const current = async () => {
         assertCurrent();
-        if (read) return identity((await read(signal))?.frame);
+        if (reader) return identity(await reader.current(signal));
         if (!session) throw new Error('Document session unavailable.');
         return identity((await raceWithAbort(session.send('Page.getFrameTree'), signal)).frameTree.frame);
       };
       try {
-        const before = await current();
+        const frame = reader?.committed;
+        const before =
+          frame?.url !== undefined &&
+          frame.unreachableUrl === undefined &&
+          frame.url + (frame.urlFragment ?? '') === opts.page.url()
+            ? identity(frame)
+            : await current();
         await assertBrowserNavigationResultAllowed({
           url: before.url,
           signal,
@@ -49,9 +55,10 @@ export async function withPageDocumentRead<T>(
           }),
         });
         assertCurrent();
+        if (reader?.changed() === true) throw new NavigationRaceError({ fromUrl: before.url, toUrl: opts.page.url() });
         const result = await raceWithAbort(opts.run(assertCurrent, signal), signal);
         const after = await current();
-        if (before.loader !== after.loader || before.url !== after.url)
+        if (reader?.changed() === true || before.loader !== after.loader || before.url !== after.url)
           throw new NavigationRaceError({ fromUrl: before.url, toUrl: after.url });
         return result;
       } finally {
