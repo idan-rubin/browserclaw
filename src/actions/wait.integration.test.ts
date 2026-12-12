@@ -147,8 +147,8 @@ describe.skipIf(executablePath === undefined)('document-bound waits (real Chromi
     });
     await pending;
     await expect(
-      waitForViaPlaywright({ cdpUrl: 'test', url: 'http*/orders/*/cancelled', timeoutMs: 300, ssrfPolicy }),
-    ).rejects.toThrow('timed out after 300ms');
+      waitForViaPlaywright({ cdpUrl: 'test', url: 'http*/orders/*/cancelled', timeoutMs: 500, ssrfPolicy }),
+    ).rejects.toThrow('timed out after 500ms');
   });
 
   it('rejects after same-URL document replacement and allows a fresh wait', async () => {
