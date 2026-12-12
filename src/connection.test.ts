@@ -361,9 +361,9 @@ describe('withNoProxyForCdpUrl', () => {
     expect(noProxyDuringFn).toContain('localhost');
   });
 
-  it('skips mutation when both NO_PROXY casings already cover localhost', async () => {
+  it.each(['[::1]', '::1'])('skips mutation when NO_PROXY covers localhost with %s', async (ipv6) => {
     process.env.HTTP_PROXY = 'http://proxy:8080';
-    process.env.NO_PROXY = 'foo,localhost,127.0.0.1,[::1],bar';
+    process.env.NO_PROXY = `foo,localhost,127.0.0.1,${ipv6},bar`;
     process.env.no_proxy = 'localhost,127.0.0.1,[::1]';
 
     let noProxyDuringFn: string | undefined;
@@ -371,7 +371,7 @@ describe('withNoProxyForCdpUrl', () => {
       noProxyDuringFn = process.env.NO_PROXY;
       return Promise.resolve();
     });
-    expect(noProxyDuringFn).toBe('foo,localhost,127.0.0.1,[::1],bar');
+    expect(noProxyDuringFn).toBe(`foo,localhost,127.0.0.1,${ipv6},bar`);
   });
 
   it('mutates when only one NO_PROXY casing covers localhost', async () => {
@@ -915,16 +915,12 @@ describe('tryTerminateExecutionViaCdp SSRF validation', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('dials the discovered webSocketDebuggerUrl when no policy is provided', async () => {
+  it('rejects a changed authority by default before opening the socket', async () => {
     vi.spyOn(cdpNetwork, 'fetchCdpJson').mockResolvedValue(craftedList);
-    const webSocketMock = vi
-      .spyOn(cdpNetwork, 'openPinnedCdpSocket')
-      .mockRejectedValue(new Error('socket unavailable in test'));
-
-    await expect(tryTerminateExecutionViaCdp('http://127.0.0.1:9222', 'T1')).resolves.toBeUndefined();
-    expect(webSocketMock).toHaveBeenCalledWith(
-      { url: 'ws://192.168.1.100:9222/devtools/page/T1', lookup: undefined },
-      { timeoutMs: 2000 },
+    const socket = vi.spyOn(cdpNetwork, 'openPinnedCdpSocket');
+    await expect(tryTerminateExecutionViaCdp('http://127.0.0.1:9222', 'T1')).rejects.toThrow(
+      BrowserCdpEndpointBlockedError,
     );
+    expect(socket).not.toHaveBeenCalled();
   });
 });

@@ -80,7 +80,7 @@ import {
   resolveActiveTargetId,
 } from './connection.js';
 import { assertKnownOptions } from './option-keys.js';
-import { assertCdpEndpointAllowed, describeCdpEndpointForError } from './security.js';
+import { describeCdpEndpointForError } from './security.js';
 import { snapshotAi } from './snapshot/ai-snapshot.js';
 import { snapshotRole, snapshotAria } from './snapshot/aria-snapshot.js';
 import {
@@ -2154,7 +2154,11 @@ export class BrowserClaw {
     this.recordVideo = recordVideo;
     this.stealth = stealth;
     this.releaseConnection = lease.release;
-    bindConnectionOwner(this, lease);
+    bindConnectionOwner(this, {
+      endpoint: lease.endpoint,
+      signal: lease.signal,
+      cdpPolicy: chrome ? {} : (ssrfPolicy ?? {}),
+    });
   }
 
   /**
@@ -2195,7 +2199,6 @@ export class BrowserClaw {
       const ssrfPolicy =
         opts.allowInternal === true ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true } : opts.ssrfPolicy;
       /* eslint-enable @typescript-eslint/no-deprecated */
-      // Bootstrap connect to our own freshly-spawned loopback Chrome — no policy check.
       const connected = await connectBrowser(cdpUrl, undefined, undefined, { stealth }, undefined, 'own');
       lease.bind(connected.browser);
       const telemetry: RunTelemetry = {
@@ -2274,8 +2277,6 @@ export class BrowserClaw {
     /* eslint-enable @typescript-eslint/no-deprecated */
     const lease = acquireBrowserConnectionLease(resolvedUrl, { authToken: opts?.authToken });
     try {
-      // Check the policy before the reachability probe can mask a policy denial.
-      await assertCdpEndpointAllowed(resolvedUrl, ssrfPolicy);
       if (!(await checkChromeReachability(resolvedUrl, 3000, opts?.authToken, ssrfPolicy))) {
         throw new Error(
           `Cannot connect to Chrome at ${describeCdpEndpointForError(resolvedUrl)}. Is Chrome running with --remote-debugging-port?`,

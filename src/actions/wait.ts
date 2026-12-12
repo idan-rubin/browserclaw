@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import type { Frame, JSHandle } from 'playwright-core';
 
+import { createUrlWaitMatcher } from '../capture/url-pattern.js';
 import { pendingRequestsForState } from '../cdp-network-log.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, resolveBoundedDelayMs } from '../connection.js';
 import { LoadStateTimeoutError } from '../errors.js';
@@ -200,7 +201,7 @@ export async function waitForViaPlaywright(
     if (url !== undefined && url !== '') {
       await step(async () => {
         try {
-          await page.waitForURL(url, waitOptions());
+          await page.waitForURL(typeof url === 'string' ? createUrlWaitMatcher(url) : url, waitOptions());
         } catch (error) {
           if (!isTimeoutError(error) || opts.signal?.aborted === true) throw error;
           throw urlWaitTimeoutError(url, page.url(), totalTimeout, error);

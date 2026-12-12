@@ -20,6 +20,7 @@ export interface CdpEndpoint {
   url: string;
   advertisedUrl?: string;
   lookup?: PinnedHostname['lookup'];
+  addresses?: string[];
   discoveryRedirected?: boolean;
   filePathStyle?: 'posix' | 'windows';
 }
@@ -120,7 +121,7 @@ export async function fetchCdpJson(url: string, opts: CdpRequestOptions): Promis
             opts.configuredUrl !== undefined ? { source: 'discovered', configuredUrl: opts.configuredUrl } : undefined,
             controller.signal,
           )
-        )?.lookup;
+        ).lookup;
       controller.signal.throwIfAborted();
       const parsed = parseCdpUrl(stripUrlCredentials(current));
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')

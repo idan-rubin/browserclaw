@@ -134,9 +134,9 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
   it('refuses a private page that history.back() restores from the back/forward cache under a stricter policy', async () => {
     site.page('/cached', html('<p>cached private page</p>'), { cacheable: true });
     site.page('/public-back', html('<button id="back" onclick="history.back()">Back</button>'), { cacheable: true });
-    const tab = await browser.open(`${site.origin}/cached`);
-    await tab.goto(`${site.crossOrigin}/public-back`);
-    const strict = { allowedHostnames: ['localhost'] };
+    const tab = await browser.open(`${site.crossOrigin}/cached`);
+    await tab.goto(`${site.origin}/public-back`);
+    const strict = { allowedHostnames: ['127.0.0.1'] };
     await expect(
       clickViaPlaywright({ cdpUrl, targetId: tab.id, selector: '#back', ssrfPolicy: strict }),
     ).rejects.toMatchObject({ name: 'InvalidBrowserNavigationUrlError' });
@@ -163,16 +163,16 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     site.page('/timer-back', html(`<button id="back" onclick="setTimeout(() => history.back(), 50)">Back</button>`), {
       cacheable: true,
     });
-    const tab = await browser.open(`${site.origin}/timer-cached`);
-    await tab.goto(`${site.crossOrigin}/timer-back`);
-    const strict = { allowedHostnames: ['localhost'] };
+    const tab = await browser.open(`${site.crossOrigin}/timer-cached`);
+    await tab.goto(`${site.origin}/timer-back`);
+    const strict = { allowedHostnames: ['127.0.0.1'] };
     await expect(
       clickViaPlaywright({ cdpUrl, targetId: tab.id, selector: '#back', ssrfPolicy: strict }),
     ).resolves.toEqual({});
     await new Promise((resolve) => setTimeout(resolve, 800));
     expect(hits).toBe(1);
     const listed = (await browser.tabs()).find((entry) => entry.targetId === tab.id);
-    expect(listed).toMatchObject({ url: `${site.origin}/timer-cached`, title: 'restored' });
+    expect(listed).toMatchObject({ url: `${site.crossOrigin}/timer-cached`, title: 'restored' });
     await expect(getPageForTargetId({ cdpUrl, targetId: tab.id, ssrfPolicy: strict })).rejects.toMatchObject({
       name: 'InvalidBrowserNavigationUrlError',
     });
@@ -193,21 +193,21 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     site.page(
       '/timer-go',
       html(
-        `<button id="go" onclick="setTimeout(() => { location.href = '${site.origin}/timer-private'; }, 50)">Go</button>`,
+        `<button id="go" onclick="setTimeout(() => { location.href = '${site.crossOrigin}/timer-private'; }, 50)">Go</button>`,
       ),
     );
-    const tab = await browser.open(`${site.crossOrigin}/timer-go`);
+    const tab = await browser.open(`${site.origin}/timer-go`);
     await expect(
       clickViaPlaywright({
         cdpUrl,
         targetId: tab.id,
         selector: '#go',
-        ssrfPolicy: { allowedHostnames: ['localhost'] },
+        ssrfPolicy: { allowedHostnames: ['127.0.0.1'] },
       }),
     ).resolves.toEqual({});
     await new Promise((resolve) => setTimeout(resolve, 800));
     expect(hits).toBe(0);
-    expect((await browser.tabs()).find((entry) => entry.targetId === tab.id)?.url).toBe(`${site.crossOrigin}/timer-go`);
+    expect((await browser.tabs()).find((entry) => entry.targetId === tab.id)?.url).toBe(`${site.origin}/timer-go`);
     await browser.close(tab.id).catch((error: unknown) => {
       console.warn(`could not close the test tab: ${String(error)}`);
     });

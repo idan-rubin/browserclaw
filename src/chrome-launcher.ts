@@ -24,6 +24,7 @@ import {
 import { CdpRateLimitError } from './cdp-rate-limit.js';
 import { readProfileJson, writeProfileJson } from './profile-json.js';
 import {
+  BrowserCdpEndpointBlockedError,
   cdpEndpointAuthority,
   resolveCdpEndpointPin,
   getHeadersWithAuth,
@@ -1247,7 +1248,7 @@ export async function isChromeReachable(
   try {
     return await checkChromeReachability(cdpUrl, timeoutMs, authToken, ssrfPolicy);
   } catch (error) {
-    if (error instanceof CdpRateLimitError) return false;
+    if (error instanceof CdpRateLimitError || error instanceof BrowserCdpEndpointBlockedError) return false;
     throw error;
   }
 }
@@ -1258,32 +1259,48 @@ export async function checkChromeReachability(
   authToken?: string,
   ssrfPolicy?: SsrfPolicy,
 ): Promise<boolean> {
+  const budget = Math.max(1, timeoutMs);
+  const deadline = Date.now() + budget;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, budget);
   let endpoint: CdpEndpoint;
   try {
-    endpoint = { url: cdpUrl, lookup: (await resolveCdpEndpointPin(cdpUrl, ssrfPolicy))?.lookup };
-  } catch {
-    return false;
+    const pin = await resolveCdpEndpointPin(cdpUrl, ssrfPolicy, undefined, controller.signal);
+    endpoint = { url: cdpUrl, lookup: pin.lookup };
+  } catch (error) {
+    if (controller.signal.aborted) return false;
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
   const probeHeaders = getHeadersWithAuth(cdpUrl);
   if (authToken !== undefined && authToken !== '' && !probeHeaders.Authorization)
     probeHeaders.Authorization = `Bearer ${authToken}`;
-  if (isDirectCdpWebSocketEndpoint(cdpUrl)) return await canOpenWebSocket(endpoint, timeoutMs, probeHeaders);
+  const probeSocket = async (): Promise<boolean> => {
+    const remaining = deadline - Date.now();
+    return remaining > 0 && (await canOpenWebSocket(endpoint, remaining, probeHeaders));
+  };
+  if (isDirectCdpWebSocketEndpoint(cdpUrl)) return await probeSocket();
   const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
   const discoveryUrl = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return false;
   try {
     const version = await fetchChromeVersionWithCredentialFallback(
       discoveryUrl,
-      timeoutMs,
+      remaining,
       authToken,
       cdpControlPolicy,
     );
     if (version !== null) return true;
   } catch (error) {
     if (!(error instanceof CdpRateLimitError) || !isWebSocketUrl(cdpUrl)) throw error;
-    if (await canOpenWebSocket(endpoint, timeoutMs, probeHeaders)) return true;
+    if (await probeSocket()) return true;
     throw error;
   }
-  return isWebSocketUrl(cdpUrl) && (await canOpenWebSocket(endpoint, timeoutMs, probeHeaders));
+  return isWebSocketUrl(cdpUrl) && (await probeSocket());
 }
 
 export async function getChromeWebSocketUrl(
@@ -1317,7 +1334,8 @@ export async function getChromeWebSocketEndpoint(
   );
   try {
     const configured = await resolveCdpEndpointPin(cdpUrl, ssrfPolicy, undefined, controller.signal);
-    if (isDirectCdpWebSocketEndpoint(cdpUrl)) return { url: cdpUrl, lookup: configured?.lookup };
+    if (isDirectCdpWebSocketEndpoint(cdpUrl))
+      return { url: cdpUrl, lookup: configured.lookup, addresses: configured.addresses };
     const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
     const discoveryUrl = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
     const discovery: Pick<CdpEndpoint, 'discoveryRedirected' | 'filePathStyle'> = {};
@@ -1336,7 +1354,8 @@ export async function getChromeWebSocketEndpoint(
     const rawWsUrl = version?.webSocketDebuggerUrl;
     const wsUrl = typeof rawWsUrl === 'string' ? rawWsUrl.trim() : '';
     if (wsUrl === '') {
-      if (isWebSocketUrl(cdpUrl)) return { url: cdpUrl, lookup: configured?.lookup, ...discovery };
+      if (isWebSocketUrl(cdpUrl))
+        return { url: cdpUrl, lookup: configured.lookup, addresses: configured.addresses, ...discovery };
       return null;
     }
     const normalized = normalizeCdpWsUrl(wsUrl, discoveryUrl);
@@ -1351,7 +1370,7 @@ export async function getChromeWebSocketEndpoint(
     );
     const filePathStyle = version?.['File-Path-Style'];
     if (filePathStyle === 'windows' || filePathStyle === 'posix') discovery.filePathStyle = filePathStyle;
-    return { url: normalized, advertisedUrl: wsUrl, lookup: pin?.lookup, ...discovery };
+    return { url: normalized, advertisedUrl: wsUrl, lookup: pin.lookup, addresses: pin.addresses, ...discovery };
   } finally {
     clearTimeout(timer);
   }

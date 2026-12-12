@@ -79,7 +79,7 @@ function fixture(
     evaluateHandle: () => Promise.resolve({ dispose: () => Promise.resolve() }),
     waitForEvent: () => Promise.resolve(chooser),
     keyboard: { press: vi.fn().mockResolvedValue(undefined) },
-    mouse: { click: dispatch },
+    mouse: { click: dispatch, up: vi.fn().mockResolvedValue(undefined) },
     evaluate: dispatch,
   });
   const locator = {
@@ -107,6 +107,44 @@ function fixture(
 }
 
 const options = (ssrfPolicy?: SsrfPolicy) => ({ cdpUrl: 'http://localhost:9222', targetId: 'target', ssrfPolicy });
+
+describe('drag cleanup', () => {
+  const drag = () => dragViaPlaywright({ ...options(), startRef: 'e1', endRef: 'e2' });
+
+  it('releases the mouse after a failed drag and preserves the drag error', async () => {
+    const { page, locator } = fixture();
+    const reason = new Error('drag interrupted');
+    locator.dragTo.mockRejectedValueOnce(reason);
+    await expect(drag()).rejects.toThrow(reason.message);
+    expect(page.mouse.up).toHaveBeenCalledOnce();
+  });
+
+  it('returns the drag error while a stalled mouse release is still pending', async () => {
+    const { page, locator } = fixture();
+    const reason = new Error('drag interrupted');
+    locator.dragTo.mockRejectedValueOnce(reason);
+    let finishRelease!: () => void;
+    page.mouse.up.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishRelease = resolve;
+      }),
+    );
+    try {
+      await expect(drag()).rejects.toBe(reason);
+      expect(page.mouse.up).toHaveBeenCalledOnce();
+    } finally {
+      finishRelease();
+    }
+  });
+
+  it('leaves the native release alone after a successful drag', async () => {
+    const { page, locator } = fixture();
+    locator.dragTo.mockResolvedValueOnce(undefined);
+    await drag();
+    expect(page.mouse.up).not.toHaveBeenCalled();
+  });
+});
+
 const actions = {
   hover: (policy?: SsrfPolicy) => hoverViaPlaywright({ ...options(policy), ref: 'e1' }),
   scroll: (policy?: SsrfPolicy) => scrollIntoViewViaPlaywright({ ...options(policy), ref: 'e1' }),

@@ -143,7 +143,7 @@ describe('navigateViaPlaywright on a page that keeps requesting documents', () =
 });
 
 describe('navigateViaPlaywright retry ownership', () => {
-  it('passes the originating page when retiring a detached navigation adapter', async () => {
+  it('keeps the owning page and connection policy when retrying a detached navigation', async () => {
     const origin = buildFakePage({ goto: vi.fn().mockRejectedValue(new Error('Frame has been detached')) });
     const replacement = buildFakePage();
     mockGetPageForTargetId.mockReset();
@@ -155,12 +155,30 @@ describe('navigateViaPlaywright retry ownership', () => {
     mockAssertBrowserNavigationAllowed.mockResolvedValue(undefined);
     mockAssertBrowserNavigationResultAllowed.mockResolvedValue(undefined);
     mockAssertBrowserNavigationRedirectChainAllowed.mockResolvedValue(undefined);
+    const cdpUrl = 'http://localhost:9222';
+    const ssrfPolicy = { allowedHostnames: ['localhost'] };
     try {
       await expect(
-        navigateViaPlaywright({ cdpUrl: 'http://localhost:9222', targetId: 'T1', url: 'https://example.test/' }),
+        navigateViaPlaywright({
+          cdpUrl,
+          targetId: 'T1',
+          url: 'https://example.test/',
+          ssrfPolicy,
+          allowInternal: true,
+        }),
       ).resolves.toEqual({ url: 'https://example.test/' });
       expect(mockForceDisconnect).toHaveBeenCalledOnce();
-      expect(mockForceDisconnect).toHaveBeenCalledWith(expect.objectContaining({ page: origin, targetId: 'T1' }));
+      expect(mockForceDisconnect).toHaveBeenCalledWith(
+        expect.objectContaining({ page: origin, targetId: 'T1', ssrfPolicy }),
+      );
+      for (const call of [1, 2]) {
+        expect(mockGetPageForTargetId).toHaveBeenNthCalledWith(call, {
+          cdpUrl,
+          targetId: 'T1',
+          cdpPolicy: ssrfPolicy,
+          ssrfPolicy: { ...ssrfPolicy, dangerouslyAllowPrivateNetwork: true },
+        });
+      }
       expect(replacement.goto).toHaveBeenCalledOnce();
     } finally {
       mockEnsurePageState.mockReturnValue({});
@@ -322,7 +340,7 @@ describe('createPageViaPlaywright leak prevention', () => {
     for (const secret of ['hunter2', 's3cr3t', 'fragment-k3y']) expect(shown).not.toContain(secret);
   });
 
-  it('returns the tab on successful navigation without closing it', async () => {
+  it('opens a tab with the private navigation override scoped to the page', async () => {
     const page = buildFakePage();
     const { browser } = buildFakeBrowser(page);
     mockConnectBrowser.mockResolvedValue({
@@ -333,8 +351,15 @@ describe('createPageViaPlaywright leak prevention', () => {
     const tab = await createPageViaPlaywright({
       cdpUrl: 'http://localhost:9222',
       url: 'https://example.test/',
+      allowInternal: true,
     });
 
+    expect(mockConnectBrowser).toHaveBeenCalledWith('http://localhost:9222', undefined, undefined, {
+      stealth: undefined,
+    });
+    expect(mockAssertBrowserNavigationAllowed).toHaveBeenCalledWith(
+      expect.objectContaining({ ssrfPolicy: { dangerouslyAllowPrivateNetwork: true } }),
+    );
     expect(tab.targetId).toBe('t-new');
     expect(page.close).not.toHaveBeenCalled();
   });

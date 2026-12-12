@@ -202,13 +202,15 @@ const page = await browser.currentPage();
 await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
 
 // Connect to an auth-protected CDP endpoint (e.g. an OpenClaw gateway)
-const browser = await BrowserClaw.connect('http://host:9222', { authToken: '…', stealth: true });
+const browser = await BrowserClaw.connect('https://chrome.example.com', { authToken: '…', stealth: true });
 
 // Auto-discovery: scans common CDP ports (9222-9226, 9229)
 const browser = await BrowserClaw.connect();
 ```
 
 `connect()` checks that Chrome is reachable, then the internal CDP connection retries 3 times with increasing timeouts (5 s, 7 s, 9 s) — safe for Docker/CI where Chrome starts slowly. If an attempt times out because a tab never answered during initialization, the retries stop and `connect()` throws `UnresponsiveCdpTargetError` naming that tab (`err.targetIds`): close the tab or restart the browser.
+
+Loopback CDP endpoints work by default. For a Chrome endpoint on a private network, pass its exact hostname in `ssrfPolicy.allowedHostnames`. After BrowserClaw normalizes Chrome’s advertised WebSocket URL for the gateway, the resolved endpoint must match the configured host, port and TLS setting by default.
 
 Always call `stop()` when finished. A handle created by `launch()` owns the Chrome process and terminates it on stop. A handle created by `connect()` releases its connection lease without terminating externally launched Chrome; the shared Playwright adapter closes when the last handle stops. Stopping one connected handle leaves other handles to the same endpoint usable. Stopping the launching handle still terminates its Chrome process, even if connected handles remain.
 
@@ -612,7 +614,8 @@ await page.goForward(); // navigate forward in history
 await page.waitFor({ loadState: 'networkidle' });
 await page.waitFor({ text: 'Welcome' });
 await page.waitFor({ textGone: 'Loading...' });
-await page.waitFor({ url: '**/dashboard' }); // a string matches the whole URL; use ** wildcards
+await page.waitFor({ url: '**/dashboard' }); // ** spans path segments
+await page.waitFor({ url: '**/{dashboard,settings}' }); // either final segment
 await page.waitFor({ url: /\/dashboard/ }); // or a RegExp
 await page.waitFor({ url: (url) => url.searchParams.has('session') }); // or a predicate, run in Node
 await page.waitFor({ selector: '.loaded' }); // wait for CSS selector

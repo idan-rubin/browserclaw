@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isAsyncFunction } from 'node:util/types';
 
+import type { SsrfPolicy } from './types.js';
+
 interface ConnectionOwner {
+  cdpPolicy: SsrfPolicy;
   endpoint: string;
   signal: AbortSignal;
 }
@@ -10,7 +13,7 @@ const owners = new WeakMap<object, ConnectionOwner>();
 const operation = new AsyncLocalStorage<ConnectionOwner>();
 
 export function bindConnectionOwner(handle: object, owner: ConnectionOwner): void {
-  owners.set(handle, { endpoint: owner.endpoint, signal: owner.signal });
+  owners.set(handle, owner);
 }
 
 export function inheritConnectionOwner<T extends object>(handle: object, child: T): T {
@@ -19,9 +22,9 @@ export function inheritConnectionOwner<T extends object>(handle: object, child: 
   return child;
 }
 
-export function connectionOwnerSignal(endpoint: string): AbortSignal | undefined {
+export function connectionOwner(endpoint: string): ConnectionOwner | undefined {
   const owner = operation.getStore();
-  return owner?.endpoint === endpoint ? owner.signal : undefined;
+  return owner?.endpoint === endpoint ? owner : undefined;
 }
 
 // A handle's asynchronous API runs under one owner, including retries resumed after an await.

@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 
 import { describe, expect, it } from 'vitest';
 
-import { matchUrlPattern } from './url-pattern.js';
+import { createUrlWaitMatcher, matchUrlPattern } from './url-pattern.js';
 
 describe('capture URL patterns', () => {
   it.each([
@@ -60,5 +60,21 @@ describe('capture URL patterns', () => {
       { timeout: 500, encoding: 'utf8' },
     );
     expect(previous.error).toMatchObject({ code: 'ETIMEDOUT' });
+  });
+});
+
+describe('URL wait patterns', () => {
+  it.each([
+    ['HTTPS://EXAMPLE.com:443', 'https://example.com/', true],
+    ['https://example.com/', 'https://example.com/login', false],
+    ['**/api/*', 'https://example.com/api/nested/value', false],
+    ['**/api/**/{done,ready}', 'https://example.com/api/ready', true],
+    ['**/api/**/{done,ready}', 'https://example.com/api/v2/items/done', true],
+    ['**/api/**/{done,ready}', 'https://example.com/api/v2/no', false],
+    ['**/api/*}', 'https://example.com/api/item?q=value}', true],
+    [String.raw`**/a\*b`, 'https://example.com/a*b', true],
+    [String.raw`**/a\*b`, 'https://example.com/ab', false],
+  ] as const)('matches %s against %s', (pattern, url, expected) => {
+    expect(createUrlWaitMatcher(pattern)(new URL(url))).toBe(expected);
   });
 });
