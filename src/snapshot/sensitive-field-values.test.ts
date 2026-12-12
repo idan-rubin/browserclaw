@@ -210,7 +210,7 @@ describe('takeRedactedAiSnapshotText', () => {
   function pageKeepingFields() {
     const calls: string[] = [];
     const sets: object[] = [];
-    const evaluateAll = vi.fn((_mark: unknown, _arg: { fields: object }) => {
+    const evaluateAll = vi.fn<(mark: unknown, arg: { fields: object }) => Promise<void>>(() => {
       calls.push('mark');
       return Promise.resolve();
     });
@@ -231,14 +231,14 @@ describe('takeRedactedAiSnapshotText', () => {
     return { page, calls, sets, evaluateAll, markedThrough };
   }
 
-  it('marks a frame before its next sample, through the set of fields kept for it outside the page', async () => {
+  it('marks a frame before and after its next sample, through the set of fields kept for it outside the page', async () => {
     const { page, calls, sets, markedThrough } = pageKeepingFields();
     await takeRedactedAiSnapshotText(page, 1000);
     expect(calls).toEqual(['sample', 'keep', 'mark']);
     await takeRedactedAiSnapshotText(page, 1000);
-    expect(calls.slice(3)).toEqual(['mark', 'sample']);
+    expect(calls.slice(3)).toEqual(['mark', 'sample', 'mark']);
     expect(sets).toHaveLength(1);
-    expect(markedThrough()).toEqual([sets[0], sets[0]]);
+    expect(markedThrough()).toEqual([sets[0], sets[0], sets[0]]);
   });
 
   it('keeps a new set of fields for a frame whose document was replaced', async () => {
@@ -249,7 +249,7 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(sets).toHaveLength(2);
     expect(markedThrough()).toEqual([sets[0], sets[0], sets[1]]);
     await takeRedactedAiSnapshotText(page, 1000);
-    expect(markedThrough().slice(3)).toEqual([sets[1]]);
+    expect(markedThrough().slice(3)).toEqual([sets[1], sets[1]]);
   });
 
   it('guards a page from the sample that prints a field value until a sample prints none', async () => {

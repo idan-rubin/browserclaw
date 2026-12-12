@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { chromium, type Browser, type Locator, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { typeViaPlaywright } from '../actions/interaction.js';
 import { CrawlPage } from '../browser.js';
 import type * as Connection from '../connection.js';
 
@@ -162,6 +163,23 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
       expect(revealed).not.toContain(SECRET);
       expect(revealed).toContain('[redacted]');
     },
+  );
+
+  it.each(['type', 'type slowly'] as const)(
+    'stays masked when browserclaw entered it with %s before any snapshot and the page removed the mark since',
+    async (entry) => {
+      await page.setContent('<input aria-label="Password" type="password">');
+      await typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly: entry === 'type slowly' });
+
+      await dropMarkAndShow(page.locator('input'));
+      expect(await page.locator('input').inputValue()).toBe(SECRET);
+      for (const mode of ['ai', 'role'] as const) {
+        const revealed = await captures[mode]();
+        expect(revealed).not.toContain(SECRET);
+        expect(revealed).toContain('[redacted]');
+      }
+    },
+    30_000,
   );
 
   it.each(['type', 'type slowly', 'fill'] as const)(
