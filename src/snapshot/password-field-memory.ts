@@ -5,9 +5,9 @@ import type { Page } from 'playwright-core';
  * frame shows again, as after going back, finds its fields.
  * Held on this side only, so no page script can reach it; an id does not keep its node alive.
  */
-export type PasswordFieldMemory = Map<string, Set<number>>;
+export type PasswordFieldMemory = Map<string, { frame: string; loaderId: string; ids: Set<number> }>;
 
-const DOCUMENTS_KEPT = 32;
+const HISTORY_LIMIT = 32;
 
 const memoryByPage = new WeakMap<Page, PasswordFieldMemory>();
 
@@ -28,29 +28,42 @@ export function remembersPasswordFields(page: Page): boolean {
 
 export function rememberedPasswordFields(memory: PasswordFieldMemory, frame: string, loaderId: string): number[] {
   const document = documentKey(frame, loaderId);
-  const ids = memory.get(document);
-  if (!ids) return [];
+  const entry = memory.get(document);
+  if (!entry) return [];
   // A document in use moves to the end, so the one dropped at the limit is the one shown longest ago.
   memory.delete(document);
-  memory.set(document, ids);
-  return [...ids];
+  memory.set(document, entry);
+  return [...entry.ids];
 }
 
 export function rememberPasswordField(memory: PasswordFieldMemory, frame: string, loaderId: string, id: number): void {
   const document = documentKey(frame, loaderId);
-  const ids = memory.get(document);
+  const ids = memory.get(document)?.ids;
   if (ids) {
     ids.add(id);
     return;
   }
-  memory.set(document, new Set([id]));
-  if (memory.size <= DOCUMENTS_KEPT) return;
-  const oldest = memory.keys().next();
-  if (oldest.done !== true) memory.delete(oldest.value);
+  memory.set(document, { frame, loaderId, ids: new Set([id]) });
+}
+
+export function trimPasswordHistory(
+  memory: PasswordFieldMemory,
+  documents: ReadonlyMap<string, string>,
+  page: Page,
+): void {
+  if (memory.size <= HISTORY_LIMIT) return;
+  const complete = documents.size === page.frames().length;
+  const inactive: string[] = [];
+  // A partial renderer tree cannot tell us whether an unseen frame is still active.
+  for (const [key, entry] of memory) {
+    const current = documents.get(entry.frame);
+    if (current === undefined ? complete : current !== entry.loaderId) inactive.push(key);
+  }
+  for (let i = 0; i < inactive.length - HISTORY_LIMIT; i++) memory.delete(inactive[i]);
 }
 
 export function forgetPasswordField(memory: PasswordFieldMemory, frame: string, loaderId: string, id: number): void {
   const document = documentKey(frame, loaderId);
-  const ids = memory.get(document);
+  const ids = memory.get(document)?.ids;
   if (ids?.delete(id) === true && ids.size === 0) memory.delete(document);
 }

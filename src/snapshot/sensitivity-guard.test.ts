@@ -1,6 +1,12 @@
 import type { CDPSession, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
+import {
+  passwordFieldMemory,
+  rememberPasswordField,
+  rememberedPasswordFields,
+  trimPasswordHistory,
+} from './password-field-memory.js';
 import { withStableFieldSensitivity } from './sensitivity-guard.js';
 
 const PASSWORD_FIELD = 7;
@@ -100,6 +106,37 @@ describe('password fields kept between captures', () => {
     await capture(shown);
     expect(resolved()).toEqual([PASSWORD_FIELD]);
     expect(marked()).toEqual([`kept-${String(PASSWORD_FIELD)}`]);
+  });
+
+  it('keeps every active frame while limiting inactive documents to the most recent 32', () => {
+    const shown = page();
+    const memory = passwordFieldMemory(shown);
+    const documents = new Map<string, string>();
+    for (let i = 0; i < 33; i++) {
+      const frame = String(i);
+      documents.set(frame, 'current');
+      rememberPasswordField(memory, frame, 'current', i);
+    }
+    for (let i = 0; i < 40; i++) rememberPasswordField(memory, '0', String(i), i);
+    trimPasswordHistory(memory, documents, shown);
+    for (const frame of documents.keys())
+      expect(rememberedPasswordFields(memory, frame, 'current')).toEqual([Number(frame)]);
+    expect(rememberedPasswordFields(memory, '0', '7')).toEqual([]);
+    expect(rememberedPasswordFields(memory, '0', '8')).toEqual([8]);
+    expect(memory.size).toBe(65);
+  });
+
+  it('preserves unseen frames during a partial capture and expires detached frames after a full capture', () => {
+    const shown = { frames: () => [{}, {}] } as unknown as Page;
+    const memory = passwordFieldMemory(shown);
+    for (let i = 0; i < 40; i++) rememberPasswordField(memory, String(i), 'current', i);
+    const documents = new Map([['39', 'current']]);
+    trimPasswordHistory(memory, documents, shown);
+    expect(memory.size).toBe(40);
+    documents.set('38', 'current');
+    trimPasswordHistory(memory, documents, shown);
+    expect(memory.size).toBe(34);
+    expect(rememberedPasswordFields(memory, '0', 'current')).toEqual([]);
   });
 
   it('forgets the documents shown longest ago once a tab has shown many with password fields', async () => {

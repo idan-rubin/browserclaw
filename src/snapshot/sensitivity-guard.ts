@@ -20,6 +20,7 @@ import {
   passwordFieldMemory,
   rememberedPasswordFields,
   rememberPasswordField,
+  trimPasswordHistory,
   type PasswordFieldMemory,
 } from './password-field-memory.js';
 
@@ -32,15 +33,17 @@ class SnapshotTreeChangedError extends SnapshotFormChangedError {
 }
 
 interface SensitivityState {
+  documents: Map<string, string>;
   sensitivityChanged: boolean;
 }
 
 async function retryChangedTree<T>(run: (state: SensitivityState) => Promise<T>): Promise<T> {
-  const state = { sensitivityChanged: false };
+  const state = { sensitivityChanged: false, documents: new Map<string, string>() };
   try {
     return await run(state);
   } catch (error) {
     if (state.sensitivityChanged || !(error instanceof SnapshotTreeChangedError)) throw error;
+    state.documents.clear();
     return await run(state);
   }
 }
@@ -326,6 +329,7 @@ async function observeFieldSensitivity<T>(
       if (cache && cache.revision === revision) cache.topology = topology;
     }
     const { roots, mainFrame, documents } = topology;
+    for (const [frame, loader] of documents) sensitivity.documents.set(frame, loader);
     const rootsByFrame = new Map<string, typeof roots>();
     for (const root of roots) {
       if (mainDocumentOnly && root.frame !== mainFrame) continue;
@@ -429,7 +433,11 @@ export async function withStableFieldSensitivity<T>(
   page: Page,
 ): Promise<T> {
   const fields = passwordFieldMemory(page);
-  return await retryChangedTree((state) => observeFieldSensitivity(session, state, timeoutMs, capture, fields));
+  return await retryChangedTree(async (state) => {
+    const result = await observeFieldSensitivity(session, state, timeoutMs, capture, fields);
+    trimPasswordHistory(fields, state.documents, page);
+    return result;
+  });
 }
 
 /** Playwright composes AI text from every frame, including frames in separate renderer processes. */
@@ -482,6 +490,7 @@ export async function withPageFieldSensitivity<T>(
       finishCapture();
       await Promise.all(checks);
       if (state.framesChanged) throw new SnapshotTreeChangedError();
+      trimPasswordHistory(fields, sensitivity.documents, page);
       return result;
     } finally {
       finishCapture();
