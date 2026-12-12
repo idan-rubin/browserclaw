@@ -33,12 +33,10 @@ class SnapshotTreeChangedError extends SnapshotFormChangedError {
 
 interface SensitivityState {
   sensitivityChanged: boolean;
-  /** Every frame a renderer reported while it was observed. */
-  frames: Set<string>;
 }
 
 async function retryChangedTree<T>(run: (state: SensitivityState) => Promise<T>): Promise<T> {
-  const state = { sensitivityChanged: false, frames: new Set<string>() };
+  const state = { sensitivityChanged: false };
   try {
     return await run(state);
   } catch (error) {
@@ -328,7 +326,6 @@ async function observeFieldSensitivity<T>(
       if (cache && cache.revision === revision) cache.topology = topology;
     }
     const { roots, mainFrame, documents } = topology;
-    for (const frame of documents.keys()) sensitivity.frames.add(frame);
     const rootsByFrame = new Map<string, typeof roots>();
     for (const root of roots) {
       if (mainDocumentOnly && root.frame !== mainFrame) continue;
@@ -357,17 +354,20 @@ async function observeFieldSensitivity<T>(
             }),
         );
         const loaderId = documents.get(frame);
-        const known = await Promise.all(
-          (loaderId === undefined ? [] : rememberedPasswordFields(fields, frame, loaderId)).map(async (id) => {
-            const objectId = await session
-              .send('DOM.resolveNode', { backendNodeId: id, executionContextId, objectGroup: group })
-              .then(({ object }) => object.objectId)
-              .catch(() => undefined);
-            // A field that no longer resolves has been freed by the browser.
-            if (objectId === undefined) forgetPasswordField(fields, frame, id);
-            return objectId === undefined ? [] : [{ objectId }];
-          }),
-        );
+        const known =
+          loaderId === undefined
+            ? []
+            : await Promise.all(
+                rememberedPasswordFields(fields, frame, loaderId).map(async (id) => {
+                  const objectId = await session
+                    .send('DOM.resolveNode', { backendNodeId: id, executionContextId, objectGroup: group })
+                    .then(({ object }) => object.objectId)
+                    .catch(() => undefined);
+                  // A field that no longer resolves has been freed by the browser.
+                  if (objectId === undefined) forgetPasswordField(fields, frame, loaderId, id);
+                  return objectId === undefined ? [] : [{ objectId }];
+                }),
+              );
         const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
           executionContextId,
           functionDeclaration: OBSERVE_FIELDS,
@@ -482,7 +482,6 @@ export async function withPageFieldSensitivity<T>(
       finishCapture();
       await Promise.all(checks);
       if (state.framesChanged) throw new SnapshotTreeChangedError();
-      if (!covered) for (const frame of fields.keys()) if (!sensitivity.frames.has(frame)) fields.delete(frame);
       return result;
     } finally {
       finishCapture();
