@@ -4,6 +4,8 @@ import { withPlaywrightPageCdpSession } from '../connection.js';
 
 import {
   isSensitiveFieldDescriptor,
+  PASSWORD_FIELD_MARKER_ATTRIBUTE,
+  PASSWORD_FIELD_SELECTOR,
   SENSITIVE_AUTOCOMPLETE_TOKENS,
   SENSITIVE_FIELD_SELECTOR,
 } from './field-descriptor.js';
@@ -71,11 +73,14 @@ function observationTree(root: DomNode, mainFrame: string, textNodeIds?: Set<num
     const attrs = node.attributes ?? [];
     let type: string | undefined;
     let autocomplete: string | undefined;
+    let marked = false;
     for (let i = 0; i < attrs.length; i += 2) {
       if (attrs[i].toLowerCase() === 'type') type = attrs[i + 1];
       if (attrs[i].toLowerCase() === 'autocomplete') autocomplete = attrs[i + 1];
+      if (attrs[i].toLowerCase() === PASSWORD_FIELD_MARKER_ATTRIBUTE) marked = true;
     }
-    const insideField = item.insideField || isSensitiveFieldDescriptor({ tagName: node.nodeName, type, autocomplete });
+    const insideField =
+      item.insideField || isSensitiveFieldDescriptor({ tagName: node.nodeName, type, autocomplete, marked });
     if (observe)
       roots.push({ id: node.backendNodeId, frame, closed: node.shadowRootType === 'closed', openHost: item.openHost });
     const shadows = node.shadowRoots?.filter((shadow) => shadow.shadowRootType !== 'user-agent') ?? [];
@@ -104,7 +109,7 @@ function observationTree(root: DomNode, mainFrame: string, textNodeIds?: Set<num
   return { roots, ordinarySlots: new Set(hosts.flatMap((host) => (host.sensitive ? [] : host.slots))) };
 }
 
-const OBSERVE_FIELDS = `function(selector, tokens, timeout, openHosts, expectedRoots, ...closedRoots) {
+const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, openHosts, expectedRoots, ...closedRoots) {
   const select = (root, selector) => (root instanceof Element ? Element : root instanceof Document ? Document : DocumentFragment)
     .prototype.querySelectorAll.call(root, selector);
   const roots = [document, ...closedRoots];
@@ -121,6 +126,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, timeout, openHosts, expectedR
   if (roots.length !== expectedRoots) return null;
   const protectedNodes = new WeakSet();
   for (const root of roots) {
+    for (const field of select(root, password)) Element.prototype.setAttribute.call(field, marker, '');
     for (const field of select(root, selector)) {
       for (let node = field; node; node = node.parentNode) protectedNodes.add(node);
       for (const child of select(field, '*')) protectedNodes.add(child);
@@ -297,6 +303,8 @@ async function observeFieldSensitivity<T>(
           arguments: [
             { value: SENSITIVE_FIELD_SELECTOR },
             { value: [...SENSITIVE_AUTOCOMPLETE_TOKENS] },
+            { value: `${PASSWORD_FIELD_SELECTOR}:not([${PASSWORD_FIELD_MARKER_ATTRIBUTE}])` },
+            { value: PASSWORD_FIELD_MARKER_ATTRIBUTE },
             { value: timeoutMs },
             { value: [...new Set(groupRoots.flatMap((root) => (root.openHost !== undefined ? [root.openHost] : [])))] },
             { value: groupRoots.length },

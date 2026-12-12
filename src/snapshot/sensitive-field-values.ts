@@ -3,7 +3,12 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 
 import { takeAiSnapshotText } from '../connection.js';
 
-import { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR, type FieldDescriptor } from './field-descriptor.js';
+import {
+  isSensitiveFieldDescriptor,
+  PASSWORD_FIELD_MARKER_ATTRIBUTE,
+  SENSITIVE_FIELD_SELECTOR,
+  type FieldDescriptor,
+} from './field-descriptor.js';
 import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
@@ -25,7 +30,12 @@ async function describeFieldViaCdp(session: CDPSession, backendNodeId: number): 
       if (attributes[i].toLowerCase() === name) return attributes[i + 1];
     return undefined;
   };
-  return { tagName: described.node.nodeName, type: attribute('type'), autocomplete: attribute('autocomplete') };
+  return {
+    tagName: described.node.nodeName,
+    type: attribute('type'),
+    autocomplete: attribute('autocomplete'),
+    marked: attribute(PASSWORD_FIELD_MARKER_ATTRIBUTE) !== undefined,
+  };
 }
 
 export async function redactSensitiveAXNodeValues(session: CDPSession, nodes: AXNode[]): Promise<void> {

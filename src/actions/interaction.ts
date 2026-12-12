@@ -32,7 +32,7 @@ import type { ActionDeadline, ResolvedRef } from '../ref-resolver.js';
 import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
-import { fillAndVerify } from './fill-verification.js';
+import { fillAndVerify, readFieldState } from './fill-verification.js';
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
 import { clickStrictTarget, type StrictTargetSearch } from './strict-target.js';
@@ -625,6 +625,8 @@ export async function typeViaPlaywright(opts: {
         const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
         await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
         if (opts.slowly === true) {
+          // The read marks a password field before its value is typed.
+          await readFieldState(locator, deadline, label, opts.signal);
           await locator.click({ timeout: deadline.remaining(), signal: opts.signal });
           opts.signal?.throwIfAborted();
           await locator.pressSequentially(text, { timeout: deadline.remaining(), delay: 75, signal: opts.signal });
