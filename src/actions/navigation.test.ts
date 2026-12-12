@@ -496,6 +496,28 @@ describe('listPagesViaPlaywright browser-internal filter', () => {
     await expect(listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222' })).rejects.toThrow('policy check failed');
   });
 
+  it('checks only matching tabs and skips a denied match', async () => {
+    const unrelated = pageWithUrl('https://other.test/');
+    const denied = pageWithUrl('https://blocked.test/orders');
+    const allowed = pageWithUrl('https://allowed.test/orders');
+    const browser = { contexts: () => [{ pages: () => [unrelated, denied, allowed] }] };
+    mockConnectBrowser.mockResolvedValue({ browser: browser as unknown as Browser, cdpUrl: 'test' });
+    mockPageTargetId.mockImplementation((page) => Promise.resolve(page === allowed ? 'allowed' : 'other'));
+    mockAssertBrowserNavigationAllowed.mockImplementation(({ url }: { url: string }) => {
+      if (url === denied.url()) throw new InvalidBrowserNavigationUrlError('blocked');
+      return Promise.resolve();
+    });
+    const tab = await waitForTabViaPlaywright({
+      cdpUrl: 'test',
+      urlContains: '/orders',
+      titleContains: 'browser-owned',
+    });
+    expect(tab.targetId).toBe('allowed');
+    expect(mockPageTargetId).not.toHaveBeenCalledWith(unrelated);
+    expect(mockAssertBrowserNavigationAllowed).toHaveBeenCalledTimes(2);
+    expect(mockAssertBrowserNavigationAllowed).toHaveBeenCalledWith(expect.objectContaining({ url: allowed.url() }));
+  });
+
   it('stops waiting for a tab at its deadline while a tab address is still being checked', async () => {
     const browser = { contexts: () => [{ pages: () => [pageWithUrl('https://example.test/')] }] };
     mockConnectBrowser.mockResolvedValue({

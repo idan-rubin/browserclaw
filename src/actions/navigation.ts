@@ -856,16 +856,23 @@ async function isTabUrlAllowed(
   }
 }
 
+interface TabFilter {
+  urlContains: string;
+  titleContains: string;
+}
+
 async function listPagesViaPlaywrightOnce(
   cdpUrl: string,
   browser: Browser,
   ssrfPolicy?: SsrfPolicy,
   signal?: AbortSignal,
+  filter?: TabFilter,
 ): Promise<BrowserTab[]> {
   const pages = getAllPages(browser);
   const results = await Promise.all(
     pages.map(async (page): Promise<BrowserTab | null> => {
       if (isBlockedPageRef(cdpUrl, page, ssrfPolicy)) return null;
+      if (filter && filter.urlContains !== '' && !page.url().includes(filter.urlContains)) return null;
       const info = await pageTargetInfo(page).catch((error: unknown) => {
         if (isRecoverablePlaywrightDisconnectError(error) && (!page.isClosed() || !browser.isConnected())) throw error;
         return null;
@@ -873,8 +880,10 @@ async function listPagesViaPlaywrightOnce(
       if (info === null || isBlockedTarget(cdpUrl, info.targetId, ssrfPolicy)) return null;
       const url = page.url();
       if (isBrowserInternalTargetUrl(url)) return null;
+      if (filter && (!url.includes(filter.urlContains) || !info.title.includes(filter.titleContains))) return null;
       // A tab outside the policy stays listed so it can be closed, without what it shows.
       const allowed = await isTabUrlAllowed(cdpUrl, url, ssrfPolicy, signal);
+      if (filter && (!allowed || page.url() !== url)) return null;
       return {
         targetId: info.targetId,
         title: allowed ? info.title : '',
@@ -896,6 +905,7 @@ async function listPagesWithRecovery(
   cdpUrl: string,
   ssrfPolicy?: SsrfPolicy,
   attempt: PageEnumerationAttempt = { cancelled: false },
+  filter?: TabFilter,
 ): Promise<BrowserTab[]> {
   const reusedCachedBrowser = hasCachedPlaywrightBrowserConnection(cdpUrl);
   const cancelled = (): boolean => attempt.cancelled;
@@ -906,7 +916,7 @@ async function listPagesWithRecovery(
       evictStaleConnection(cdpUrl, browser);
       throw new Error('Playwright page enumeration was cancelled.');
     }
-    return await listPagesViaPlaywrightOnce(cdpUrl, browser, ssrfPolicy, attempt.signal);
+    return await listPagesViaPlaywrightOnce(cdpUrl, browser, ssrfPolicy, attempt.signal, filter);
   };
   try {
     return await read();
@@ -1133,10 +1143,14 @@ export async function waitForTabViaPlaywright(opts: {
 
   try {
     while (!expiry.signal.aborted) {
-      const listing = listPagesViaPlaywright({ cdpUrl: opts.cdpUrl, ssrfPolicy: opts.ssrfPolicy });
-      void listing.catch(() => undefined);
+      const listing = listPagesWithRecovery(
+        opts.cdpUrl,
+        opts.ssrfPolicy,
+        { cancelled: false, signal: expiry.signal },
+        { urlContains, titleContains },
+      );
       const tabs = await Promise.race([listing, expired]);
-      const match = tabs?.find((tab) => tab.url.includes(urlContains) && tab.title.includes(titleContains));
+      const match = tabs?.[0];
       if (match) return match;
       await Promise.race([new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS)), expired]);
     }

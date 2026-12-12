@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+
 import type { BrowserContext, Page, Locator } from 'playwright-core';
 
 import { batchViaPlaywright } from './actions/batch.js';
@@ -2254,6 +2256,7 @@ export class BrowserClaw {
    */
   static async launch(opts: LaunchOptions = {}): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.launch', opts);
+    const outputRoots = opts.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts.stealth === true;
     const chrome = await launchChrome(opts);
@@ -2288,7 +2291,7 @@ export class BrowserClaw {
         ssrfPolicy,
         opts.recordVideo,
         stealth,
-        opts.allowedOutputRoots,
+        outputRoots,
       );
       if (opts.url !== undefined && opts.url !== '') {
         const navT0 = Date.now();
@@ -2342,6 +2345,7 @@ export class BrowserClaw {
    */
   static async connect(cdpUrl?: string, opts?: ConnectOptions): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.connect', cdpUrl, opts);
+    const outputRoots = opts?.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts?.stealth === true;
     const connectT0 = Date.now();
@@ -2374,16 +2378,7 @@ export class BrowserClaw {
         connectMs: Date.now() - connectT0,
         timestamps: { startedAt, connectedAt: new Date().toISOString() },
       };
-      return new BrowserClaw(
-        resolvedUrl,
-        null,
-        telemetry,
-        lease,
-        ssrfPolicy,
-        opts?.recordVideo,
-        stealth,
-        opts?.allowedOutputRoots,
-      );
+      return new BrowserClaw(resolvedUrl, null, telemetry, lease, ssrfPolicy, opts?.recordVideo, stealth, outputRoots);
     } catch (error) {
       await lease.release().catch(() => undefined);
       throw error;

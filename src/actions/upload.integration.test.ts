@@ -218,6 +218,32 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     );
   });
 
+  it('does not stamp unrelated frames when a new chooser opens', async () => {
+    await openForm('<iframe srcdoc="unrelated"></iframe>'.repeat(8));
+    await page.evaluate(() => {
+      for (const frame of Array.from(document.querySelectorAll('iframe'))) {
+        const root = frame.contentDocument?.documentElement;
+        if (root)
+          new MutationObserver((records) => {
+            if (records.some((record) => record.attributeName?.startsWith('data-bc-origin-') === true))
+              frame.dataset.stamped = 'yes';
+          }).observe(root, { attributes: true });
+      }
+    });
+    const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10000 });
+    await page.evaluate((html) => {
+      const frame = document.createElement('iframe');
+      frame.id = 'added';
+      frame.srcdoc = html;
+      document.body.append(frame);
+    }, picker);
+    const added = page.frameLocator('#added');
+    await added.getByRole('button', { name: 'Pick' }).click();
+    await armed.done;
+    expect(await added.locator('#file').evaluate(pickedFile)).toBe('report.txt');
+    expect(await page.locator('iframe[data-stamped]').count()).toBe(0);
+  });
+
   it('answers a chooser from a frame the page fills in itself after arming', async () => {
     await openForm();
     const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });

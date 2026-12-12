@@ -146,6 +146,7 @@ describe.skipIf(executablePath === undefined)('document-bound waits (real Chromi
       history.pushState({}, '', '/orders/2026/12/done');
     });
     await pending;
+    await waitForViaPlaywright({ cdpUrl: 'test', url: '**/{orders,cart}/**/{done,paid}', timeoutMs: 1000, ssrfPolicy });
     await expect(
       waitForViaPlaywright({ cdpUrl: 'test', url: 'http*/orders/*/cancelled', timeoutMs: 500, ssrfPolicy }),
     ).rejects.toThrow('timed out after 500ms');

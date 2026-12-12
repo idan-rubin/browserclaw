@@ -44,6 +44,18 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
     rmSync(userDataDir, { recursive: true, force: true });
   });
 
+  it('keeps the original output roots when a caller reuses the options array', async () => {
+    const roots: string[] = [];
+    const connected = await BrowserClaw.connect(launched.url, { allowedOutputRoots: roots });
+    try {
+      const page = await connected.currentPage();
+      roots.push(userDataDir);
+      await expect(page.traceStop(path.join(userDataDir, 'trace.zip'))).rejects.toThrow('outside allowed directories');
+    } finally {
+      await connected.stop();
+    }
+  });
+
   it('takes a port outside the well-known debugging range', async () => {
     expect([9222, 9223, 9224, 9225, 9226, 9229]).not.toContain(Number(new URL(launched.url).port));
     expect(await launched.tabs()).not.toHaveLength(0);
