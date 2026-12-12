@@ -11,6 +11,7 @@ Instructions for coding agents that change browserclaw itself. To use browsercla
 - `src/cli.ts`: the `browserclaw` bin (`npx browserclaw skill`, `npx browserclaw help`). It imports only `node:` builtins and `src/agent-docs/api-format.ts`.
 - `src/option-keys.ts`: the option-name registry behind `UnknownOptionError`.
 - `docs/agent-guide.md`: the agent usage guide, rendered into `dist/guide.md` at build.
+- `docs/api.md`: the API reference the README links to.
 - `plugins/`, `.claude-plugin/`, `.agents/plugins/`, `.cursor-plugin/`: plugin listings.
 - `scripts/`: export and package checks, the skill sync and the git hook installer.
 
