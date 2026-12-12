@@ -773,6 +773,29 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
       }
     });
 
+    it('lists a tab outside the policy without its title or address', async () => {
+      const other = await connectRawCdp(cdpUrl);
+      const shown = `${allowed}/secret-listed-allowed`;
+      const opened: string[] = [];
+      try {
+        for (const url of [shown, `${denied}/secret-listed-denied`])
+          opened.push((await other.send('Target.createTarget', { url })).targetId as string);
+        const [shownId, hiddenId] = opened;
+        await vi.waitFor(
+          async () => {
+            expect(secretHits().sort()).toEqual(['GET /secret-listed-allowed', 'GET /secret-listed-denied']);
+            const tabs = await handle.tabs();
+            expect(tabs.find((tab) => tab.targetId === shownId)).toMatchObject({ url: shown });
+            expect(tabs.find((tab) => tab.targetId === hiddenId)).toMatchObject({ title: '', url: '' });
+          },
+          { timeout: 5000 },
+        );
+      } finally {
+        for (const targetId of opened) await other.send('Target.closeTarget', { targetId });
+        other.close();
+      }
+    });
+
     it('stop() leaves the browser loading pages', async () => {
       await handle.open(`${allowed}/landing`);
       await handle.stop();

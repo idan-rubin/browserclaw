@@ -15,7 +15,7 @@ vi.mock('../connection.js', async (importOriginal) => ({
   getPageForTargetId: mocks.page,
   getRestoredPageForTarget: mocks.page,
 }));
-import { setInputFilesViaPlaywright, uploadViaPlaywright } from './interaction.js';
+import { armFileUploadViaPlaywright, setInputFilesViaPlaywright, uploadViaPlaywright } from './interaction.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
@@ -67,6 +67,38 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
   it('keeps direct local-path uploads working without the remote option', async () => {
     await page.setContent('<input id="file" type="file">');
     await setInputFilesViaPlaywright({ cdpUrl: 'test', element: '#file', paths: [path] });
+    expect(await page.locator('#file').evaluate((input: HTMLInputElement) => input.files?.[0]?.name)).toBe(
+      'report.txt',
+    );
+  });
+
+  it('refuses an armed upload when a frame added after arming opens the chooser', async () => {
+    const picker =
+      '<input id="file" type="file"><button onclick="document.querySelector(\'#file\').click()">Pick</button>';
+    await page.route('http://93.184.216.34/form', (route) => route.fulfill({ contentType: 'text/html', body: picker }));
+    await page.route('http://93.184.216.35/collect', (route) =>
+      route.fulfill({ contentType: 'text/html', body: picker }),
+    );
+    await page.goto('http://93.184.216.34/form');
+
+    const refused = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    const outcome = refused.done.then(
+      () => 'sent',
+      (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    );
+    await page.evaluate(() => {
+      const frame = document.createElement('iframe');
+      frame.src = 'http://93.184.216.35/collect';
+      document.body.append(frame);
+    });
+    const late = page.frameLocator('iframe');
+    await late.getByRole('button', { name: 'Pick' }).click();
+    expect(await outcome).toContain('not in the page when the upload was armed');
+    expect(await late.locator('#file').evaluate((input: HTMLInputElement) => input.files?.length)).toBe(0);
+
+    const accepted = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    await page.getByRole('button', { name: 'Pick' }).click();
+    await accepted.done;
     expect(await page.locator('#file').evaluate((input: HTMLInputElement) => input.files?.[0]?.name)).toBe(
       'report.txt',
     );

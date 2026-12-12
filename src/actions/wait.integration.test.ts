@@ -135,6 +135,22 @@ describe.skipIf(executablePath === undefined)('document-bound waits (real Chromi
     },
   );
 
+  it('matches a wait URL wildcard across path separators', async () => {
+    await page.route('http://127.0.0.1:12345/**', (route) =>
+      route.fulfill({ body: '<body></body>', contentType: 'text/html' }),
+    );
+    await page.goto('http://127.0.0.1:12345/');
+    const ssrfPolicy = { dangerouslyAllowPrivateNetwork: true };
+    const pending = waitForViaPlaywright({ cdpUrl: 'test', url: 'http*/orders/*/done', timeoutMs: 1500, ssrfPolicy });
+    await page.evaluate(() => {
+      history.pushState({}, '', '/orders/2026/12/done');
+    });
+    await pending;
+    await expect(
+      waitForViaPlaywright({ cdpUrl: 'test', url: 'http*/orders/*/cancelled', timeoutMs: 300, ssrfPolicy }),
+    ).rejects.toThrow('timed out after 300ms');
+  });
+
   it('rejects after same-URL document replacement and allows a fresh wait', async () => {
     await page.goto('about:blank');
     const pending = waitForViaPlaywright({

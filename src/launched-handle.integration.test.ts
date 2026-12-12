@@ -1,0 +1,70 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { chromium } from 'playwright-core';
+import { describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+
+import { BrowserClaw } from './browser.js';
+
+const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
+  (candidate) => candidate !== '' && existsSync(candidate),
+);
+
+async function closeBrowserFromOutside(cdpUrl: string): Promise<void> {
+  const version = (await (await fetch(`${cdpUrl}/json/version`)).json()) as { webSocketDebuggerUrl: string };
+  const socket = new WebSocket(version.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.once('open', resolve);
+    socket.once('error', reject);
+  });
+  socket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+  await new Promise((resolve) => socket.once('close', resolve));
+}
+
+describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)', () => {
+  it('takes a port outside the well-known debugging range and ends when its browser exits', async () => {
+    const userDataDir = mkdtempSync(path.join(tmpdir(), 'browserclaw-launched-'));
+    const launched = await BrowserClaw.launch({
+      headless: true,
+      userDataDir,
+      noSandbox: process.platform === 'linux',
+      executablePath,
+    });
+    const port = Number(new URL(launched.url).port);
+    let requests = 0;
+    const standIn = createServer((_req, res) => {
+      requests += 1;
+      res.writeHead(404).end();
+    });
+    try {
+      expect([9222, 9223, 9224, 9225, 9226, 9229]).not.toContain(port);
+      expect(await launched.tabs()).not.toHaveLength(0);
+
+      await closeBrowserFromOutside(launched.url);
+      const outcome = (): Promise<string> =>
+        launched.tabs().then(
+          () => 'listed',
+          (err: unknown) => (err instanceof Error ? err.message : String(err)),
+        );
+      await expect
+        .poll(outcome, { timeout: 20_000, interval: 250 })
+        .toBe('The browser this handle launched has exited.');
+
+      await new Promise<void>((resolve, reject) => {
+        standIn.once('error', reject);
+        standIn.listen(port, '127.0.0.1', resolve);
+      });
+      expect(await outcome()).toBe('The browser this handle launched has exited.');
+      expect(requests).toBe(0);
+    } finally {
+      await launched.stop().catch((err: unknown) => {
+        console.warn(`[browserclaw] cleanup stop failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      if (standIn.listening) await new Promise((resolve) => standIn.close(resolve));
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
