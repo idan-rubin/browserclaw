@@ -280,6 +280,75 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       },
     );
 
+    it.each(['ai', 'role', 'aria tree'] as const)(
+      'keeps a %s capture during which the page removes the mark of a field that is still a password field',
+      async (mode) => {
+        await page.setContent(
+          '<input aria-label="Password" type="password" value="hunter2-secret"><input aria-label="City" value="Lisbon">',
+        );
+        expect(await captures[mode]()).not.toContain('hunter2-secret');
+        let removed = false;
+        const removeMark = async () => {
+          if (removed) return;
+          removed = true;
+          await page
+            .locator('input')
+            .first()
+            .evaluate((field, mark) => {
+              field.removeAttribute(mark);
+            }, PASSWORD_FIELD_MARKER_ATTRIBUTE);
+        };
+        if (mode === 'ai') {
+          const capture = page.ariaSnapshot.bind(page);
+          vi.spyOn(page, 'ariaSnapshot').mockImplementation(async (opts) => {
+            const snapshot = await capture(opts);
+            await removeMark();
+            return snapshot;
+          });
+        } else {
+          afterNativeTreeRead(removeMark);
+        }
+        const result = await captures[mode]();
+        expect(removed).toBe(true);
+        expect(result).toContain('[redacted]');
+        expect(result).toContain('Lisbon');
+        expect(result).not.toContain('hunter2-secret');
+      },
+    );
+
+    it.each(['ai', 'role', 'aria tree'] as const)(
+      'discards a password whose mark the page removes and which it then shows during a %s capture',
+      async (mode) => {
+        await page.setContent('<input aria-label="Password" type="password" value="hunter2-secret">');
+        expect(await captures[mode]()).not.toContain('hunter2-secret');
+        let shown = false;
+        const removeMarkThenShow = async () => {
+          if (shown) return;
+          shown = true;
+          await page.locator('input').evaluate((field, mark) => {
+            field.removeAttribute(mark);
+          }, PASSWORD_FIELD_MARKER_ATTRIBUTE);
+          await page.locator('input').evaluate((field) => {
+            field.setAttribute('type', 'text');
+          });
+        };
+        if (mode === 'ai') {
+          const capture = page.ariaSnapshot.bind(page);
+          vi.spyOn(page, 'ariaSnapshot').mockImplementation(async (opts) => {
+            await removeMarkThenShow();
+            return await capture(opts);
+          });
+          const result = await captures[mode]();
+          expect(result).toContain('[redacted]');
+          expect(result).not.toContain('hunter2-secret');
+        } else {
+          afterNativeTreeRead(removeMarkThenShow);
+          await expect(captures[mode]()).rejects.toThrow('Field sensitivity changed');
+        }
+        expect(shown).toBe(true);
+      },
+    );
+
     it.each(Object.keys(captures) as (keyof typeof captures)[])(
       'masks them in a %s snapshot and keeps ordinary values',
       async (mode) => {
@@ -663,14 +732,30 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(attach).not.toHaveBeenCalled();
     });
 
-    it('checks each frame once and remembers an empty password field through CDP', async () => {
+    it('reads only the frame that shows a field and remembers its empty password field through CDP', async () => {
       await page.setContent('<input aria-label="Password" type="password"><iframe srcdoc="<p>Offer</p>"></iframe>');
       const reads = page.frames().map((frame) => vi.spyOn(frame, 'locator'));
       const attach = vi.spyOn(page.context(), 'newCDPSession');
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
-      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 1]);
+      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 0]);
       expect(attach).toHaveBeenCalled();
       expect(await page.locator('input').getAttribute(PASSWORD_FIELD_MARKER_ATTRIBUTE)).toBe('');
+
+      reads.forEach((read) => read.mockClear());
+      attach.mockClear();
+      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
+      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 0]);
+      expect(attach).not.toHaveBeenCalled();
+    });
+
+    it('remembers an empty password field shown in a child frame', async () => {
+      await page.setContent('<h1>Sign in</h1><iframe></iframe><iframe srcdoc="<p>Offer</p>"></iframe>');
+      const frame = page.frames()[1];
+      await frame.setContent('<input aria-label="Password" type="password">');
+      const offer = vi.spyOn(page.frames()[2], 'locator');
+      expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
+      expect(offer).not.toHaveBeenCalled();
+      expect(await frame.locator('input').getAttribute(PASSWORD_FIELD_MARKER_ATTRIBUTE)).toBe('');
     });
 
     describe('when a frame change voids the first attempt', () => {

@@ -365,6 +365,82 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     },
   );
 
+  const removesUnknownAttributes = (password: string) =>
+    `<input aria-label="City" value="Lisbon-visible">${password}<script>
+      new MutationObserver((records) => {
+        for (const { target, attributeName } of records)
+          if (attributeName.startsWith('data-')) target.removeAttribute(attributeName);
+      }).observe(document.body, { attributes: true, subtree: true });
+    </script>`;
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'masks only the password in a %s snapshot of a page that removes attributes it does not know',
+    async (mode) => {
+      await page.setContent(removesUnknownAttributes(PASSWORD));
+      for (let i = 0; i < 2; i++) {
+        const snapshot = await captures[mode]();
+        expect(snapshot).not.toContain(SECRET);
+        expect(snapshot).toContain('[redacted]');
+        expect(snapshot).toContain('Lisbon-visible');
+      }
+      expect(await page.locator('input').last().getAttribute('data-bc-password')).toBeNull();
+
+      await page
+        .locator('input')
+        .last()
+        .evaluate((input) => {
+          input.setAttribute('type', 'text');
+        });
+      expectNotShown(await captured(mode));
+      expectNotShown(await captured(mode));
+    },
+  );
+
+  it.each([false, true])(
+    'enters a password on a page that removes attributes it does not know (slowly=%s)',
+    async (slowly) => {
+      await page.setContent(removesUnknownAttributes('<input aria-label="Password" type="password">'));
+      await typeViaPlaywright({ cdpUrl: 'test', selector: 'input[type=password]', text: SECRET, slowly });
+      expect(await page.locator('input[type=password]').inputValue()).toBe(SECRET);
+      for (const mode of Object.keys(captures) as (keyof typeof captures)[]) {
+        const snapshot = await captures[mode]();
+        expect(snapshot).not.toContain(SECRET);
+        expect(snapshot).toContain('[redacted]');
+        expect(snapshot).toContain('Lisbon-visible');
+      }
+    },
+    30_000,
+  );
+
+  it.each([false, true])('watches only the frame of the password it enters (slowly=%s)', async (slowly) => {
+    await page.setContent('<input aria-label="Password" type="password"><iframe srcdoc="<p>Offer</p>"></iframe>');
+    const attach = vi.spyOn(page.context(), 'newCDPSession');
+    await typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly });
+    expect(attach.mock.calls.map(([target]) => target)).not.toContain(page.frames()[1]);
+    expect(await page.locator('input').getAttribute('data-bc-password')).toBe('');
+  });
+
+  it('stays masked when browserclaw entered it in a child frame before any snapshot and the page removed the mark since', async () => {
+    await page.setContent('<h1>Sign in</h1><iframe></iframe><iframe srcdoc="<p>Offer</p>"></iframe>');
+    const [, frame, offer] = page.frames();
+    await frame.setContent('<input aria-label="Password" type="password">');
+    const attach = vi.spyOn(page.context(), 'newCDPSession');
+    await typeViaPlaywright({
+      cdpUrl: 'test',
+      selector: 'iframe >> nth=0 >> internal:control=enter-frame >> input',
+      text: SECRET,
+    });
+    expect(await frame.locator('input').inputValue()).toBe(SECRET);
+    expect(attach.mock.calls.map(([target]) => target)).not.toContain(offer);
+
+    await dropMarkAndShow(frame.locator('input'));
+    for (const mode of ['ai', 'aria refs'] as const) {
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    }
+  }, 30_000);
+
   it('lets the page free a password field it has removed', async () => {
     await page.setContent(PASSWORD);
     await captures.role();
