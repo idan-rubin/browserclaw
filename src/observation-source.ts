@@ -54,7 +54,7 @@ function add(source: Source, url: string | undefined): Source {
   return source && url !== undefined && !source.includes(url) ? [...source, url] : source;
 }
 
-function remember(map: Map<string, Source>, key: string, source: Source) {
+function remember<T>(map: Map<string, T>, key: string, source: T) {
   map.delete(key);
   map.set(key, source);
   if (map.size > 500) {
@@ -96,7 +96,8 @@ export class PageSources {
 export class SessionSources {
   private readonly owner = Symbol();
   private readonly root: boolean;
-  private readonly contexts = new Map<number, Source>();
+  private readonly contexts = new Map<number, { frameId?: string; origin?: string; source: Source }>();
+  private readonly preflights = new Map<string, string[]>();
   private readonly workerSource: Source;
 
   constructor(
@@ -156,6 +157,13 @@ export class SessionSources {
     switch (method) {
       case 'Page.frameNavigated':
         this.frame(fields(params.frame));
+        if (params.type === 'BackForwardCacheRestore') {
+          const id = field(fields(params.frame)?.id);
+          const frame = id === undefined ? undefined : page.frames.get(id);
+          if (frame?.owner === this.owner)
+            for (const ctx of this.contexts.values())
+              if (ctx.frameId === id) ctx.source = add(frame.source, ctx.origin);
+        }
         break;
       case 'Page.frameDetached':
         // A swap from the old renderer can arrive after the new renderer commits.
@@ -176,7 +184,8 @@ export class SessionSources {
             : id !== undefined
               ? page.frames.get(id)?.source
               : undefined;
-        this.contexts.set(ctx.id, add(source, origin(ctx.origin)));
+        const site = origin(ctx.origin);
+        this.contexts.set(ctx.id, { frameId: id, origin: site, source: add(source, site) });
         break;
       }
       case 'Runtime.executionContextDestroyed':
@@ -191,7 +200,7 @@ export class SessionSources {
         const id = error ? fields(params.exceptionDetails)?.executionContextId : params.executionContextId;
         return {
           kind: error ? 'error' : 'console',
-          source: typeof id === 'number' ? this.contexts.get(id) : undefined,
+          source: typeof id === 'number' ? this.contexts.get(id)?.source : undefined,
         };
       }
       case 'Page.javascriptDialogOpening':
@@ -210,12 +219,26 @@ export class SessionSources {
           else if (url !== undefined) source = params.frameId === page.main ? [url] : add(page.source, url);
           if (loader !== undefined) remember(page.loaders, loader, source);
         } else if (this.worker) source = this.workerSource;
-        else if (loader !== undefined) source = page.loaders.get(loader);
-        else {
+        else if (loader !== undefined) {
+          source = page.loaders.get(loader);
+          if (source === undefined && !page.loaders.has(loader)) {
+            const frame = page.frames.get(field(params.frameId) ?? '');
+            if (frame?.loaderId === loader && frame.owner === this.owner) source = frame.source;
+          }
+        } else {
           const initiator = fields(params.initiator);
           if (initiator?.type === 'preflight') {
             const id = field(initiator.requestId);
-            if (id !== undefined) source = page.requests.get(session + ':' + id);
+            if (id !== undefined) {
+              const trigger = session + ':' + id;
+              source = page.requests.get(trigger);
+              if (!page.requests.has(trigger)) {
+                // Chrome can announce OPTIONS before the initiating request.
+                const pending = this.preflights.get(id) ?? [];
+                remember(this.preflights, id, pending);
+                source = pending;
+              }
+            }
           } else {
             const frame = page.frames.get(field(params.frameId) ?? '');
             if (frame?.owner === this.owner) source = frame.source;
@@ -226,6 +249,12 @@ export class SessionSources {
           if (page.requests.has(key))
             combined = previous && source ? [...new Set([...previous, ...source])] : undefined;
           remember(page.requests, key, combined);
+          const id = String(params.requestId);
+          const pending = this.preflights.get(id);
+          if (pending) {
+            this.preflights.delete(id);
+            if (combined) pending.push(...combined);
+          }
         }
         return {
           kind: 'request',

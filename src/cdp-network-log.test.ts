@@ -295,10 +295,25 @@ it('preserves a newly committed child when the old session reports its swap late
   expect(send('Page.javascriptDialogOpening', { frameId: 'sub' }, 'child')?.source).toBeUndefined();
 });
 
+function observationFixture() {
+  const { log, attach } = fixture();
+  const send = (method: string, params: Record<string, unknown>, sessionId = 'main') =>
+    log.receive({
+      sessionId,
+      method,
+      params:
+        method === 'Network.requestWillBeSent'
+          ? {
+              request: { url: 'https://api.test/', method: params.initiator !== undefined ? 'OPTIONS' : 'GET' },
+              ...params,
+            }
+          : params,
+    })?.source;
+  return { send, attach };
+}
+
 it('requires every document in a shared renderer for unattributed diagnostics and preserves missing request sources', () => {
-  const { log } = fixture();
-  const send = (method: string, params: Record<string, unknown>) =>
-    log.receive({ sessionId: 'main', method, params })?.source;
+  const { send } = observationFixture();
   const diagnostic = (entry: object = {}) => send('Log.entryAdded', { entry });
   expect(diagnostic()).toBeUndefined();
   send('Page.frameNavigated', { frame: { id: 'tab', url: 'https://top.test/', loaderId: 'top' } });
@@ -309,8 +324,57 @@ it('requires every document in a shared renderer for unattributed diagnostics an
   expect(diagnostic({ networkRequestId: 'missing' })).toBeUndefined();
   expect(send('Network.responseReceived', {})).toBeUndefined();
   const request = { frameId: 'tab', requestId: 'preflight', initiator: { type: 'preflight', requestId: 'unknown' } };
-  expect(send('Network.requestWillBeSent', request)).toBeUndefined();
+  expect(send('Network.requestWillBeSent', request)).toEqual([]);
   expect(send('Network.requestWillBeSent', { frameId: 'tab', loaderId: 'stale', requestId: 'late' })).toBeUndefined();
   send('Page.frameDetached', { frameId: 'frame', reason: 'remove' });
   expect(diagnostic()).toEqual(['https://top.test']);
+});
+
+it('attributes early restored contexts to the committed document without changing old events', () => {
+  const { send } = observationFixture();
+  const frame = { id: 'tab', url: 'https://a.test/', loaderId: 'a' };
+  send('Page.frameNavigated', { frame });
+  send('Page.frameNavigated', { frame: { ...frame, url: 'https://b.test/', loaderId: 'b' } });
+  send('Runtime.executionContextCreated', {
+    context: { id: 1, origin: 'https://a.test', auxData: { frameId: 'tab' } },
+  });
+  const before = send('Runtime.consoleAPICalled', { executionContextId: 1 });
+  send('Page.frameNavigated', { frame, type: 'BackForwardCacheRestore' });
+  expect(before).toEqual(['https://b.test', 'https://a.test']);
+  expect(send('Runtime.consoleAPICalled', { executionContextId: 1 })).toEqual(['https://a.test']);
+  expect(send('Runtime.exceptionThrown', { exceptionDetails: { executionContextId: 1 } })).toEqual(['https://a.test']);
+});
+
+it('recovers only an exact live loader after the loader cache turns over', () => {
+  const { send } = observationFixture();
+  send('Page.frameNavigated', { frame: { id: 'tab', url: 'https://top.test/', loaderId: 'top' } });
+  for (let i = 0; i < 501; i++)
+    send('Page.frameNavigated', {
+      frame: { id: 'sub', parentId: 'tab', url: 'https://child.test/', loaderId: String(i) },
+    });
+  const request = { frameId: 'tab', loaderId: 'top', requestId: 'fetch' };
+  expect(send('Network.requestWillBeSent', request)).toEqual(['https://top.test']);
+  expect(send('Network.responseReceived', { requestId: 'fetch' })).toEqual(['https://top.test']);
+  expect(send('Network.requestWillBeSent', { ...request, frameId: 'sub' })).toBeUndefined();
+  expect(send('Network.requestWillBeSent', { ...request, loaderId: '0' })).toBeUndefined();
+});
+
+it('keeps early preflights hidden until their own session identifies the request', () => {
+  const { send, attach } = observationFixture();
+  send('Page.frameNavigated', { frame: { id: 'tab', url: 'https://top.test/', loaderId: 'top' } });
+  attach('child', 'iframe', 'sub', 'main');
+  send(
+    'Page.frameNavigated',
+    { frame: { id: 'sub', parentId: 'tab', url: 'https://child.test/', loaderId: 'subdoc' } },
+    'child',
+  );
+  const pending = send(
+    'Network.requestWillBeSent',
+    { requestId: 'options', initiator: { type: 'preflight', requestId: 'fetch' } },
+    'child',
+  );
+  send('Network.requestWillBeSent', { requestId: 'fetch', loaderId: 'top' });
+  expect(pending).toEqual([]);
+  send('Network.requestWillBeSent', { requestId: 'fetch', loaderId: 'subdoc' }, 'child');
+  expect(pending).toEqual(['https://top.test', 'https://child.test']);
 });
