@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import type { BrowserClaw, CrawlPage } from '../browser.js';
+import { type BrowserClaw, CrawlPage } from '../browser.js';
 import type { SnapshotOptions } from '../types.js';
 
 import {
@@ -131,6 +131,42 @@ describe.skipIf(realBrowserExecutable === undefined)(
         }
       },
       30_000,
+    );
+
+    it.each(['same-site', 'another-site'])(
+      'attributes console and errors to a cached %s child after restore',
+      async (frame) => {
+        const child = frame === 'same-site' ? site.origin : site.crossOrigin;
+        site.page(
+          '/activity',
+          '<script>addEventListener("message",()=>{console.log("restored-child-log");throw Error("restored-child-error")})</script>',
+          { cacheable: true },
+        );
+        site.page('/activity-host', `<iframe src="${child}/activity"></iframe>${MARK_RESTORED}`, { cacheable: true });
+        const tab = await browser.open(site.origin + '/activity-host');
+        try {
+          await tab.waitFor({ loadState: 'load' });
+          await tab.goto(site.crossOrigin + '/elsewhere');
+          await tab.goBack({ timeoutMs: 5000 });
+          expect(await title(tab)).toBe('restored');
+          await tab.evaluate('()=>frames[0].postMessage("report","*")');
+          const activity = async (page: CrawlPage) => [
+            (await page.consoleLogs()).some((entry) => entry.text.includes('restored-child-log')),
+            (await page.pageErrors()).some((entry) => entry.message.includes('restored-child-error')),
+          ];
+          await expect.poll(() => activity(tab), { timeout: 3000 }).toEqual([true, true]);
+          if (frame === 'another-site') {
+            const restricted = new CrawlPage(browser.url, tab.id, {
+              dangerouslyAllowPrivateNetwork: true,
+              blockedHostnames: ['localhost'],
+            });
+            expect(await activity(restricted)).toEqual([false, false]);
+          }
+        } finally {
+          await browser.close(tab.id);
+        }
+      },
+      15000,
     );
 
     const modes: [string, SnapshotOptions][] = [

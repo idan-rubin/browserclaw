@@ -1,8 +1,9 @@
 import type { Frame } from 'playwright-core';
 
 import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
-import { withSnapshotFrameGuard } from '../snapshot/capture-guard.js';
 import { assertCaptureFrameUrlAllowed, type CaptureOptions } from '../snapshot/capture-policy.js';
+
+import { withPageDocumentRead } from './document-read.js';
 
 export async function withAllowedVisualCapture<T>(opts: Omit<CaptureOptions<T>, 'frame'>): Promise<T> {
   const main = opts.page.mainFrame();
@@ -21,9 +22,8 @@ export async function withAllowedVisualCapture<T>(opts: Omit<CaptureOptions<T>, 
   opts.page.on('frameattached', record);
   opts.page.on('framenavigated', record);
   try {
-    return await withSnapshotFrameGuard({
+    return await withPageDocumentRead({
       ...opts,
-      frame: main,
       // Release the native capture queue before reporting a document change.
       abortOnNavigation: false,
       run: async (assertCurrent, signal) => {

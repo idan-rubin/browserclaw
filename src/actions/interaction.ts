@@ -274,7 +274,7 @@ export async function pressAndHoldViaCdp(opts: {
 
   const { x, y } = opts;
   const previousUrl = page.url();
-  const receipt = recordActionReceipt(page, { fileChooser: 'pressAndHold' });
+  const receipt = recordActionReceipt(page, { ...opts, fileChooser: 'pressAndHold' });
   try {
     // No abortPromise: the call settles only after mouseReleased was sent, so a following action cannot race it.
     await assertInteractionNavigationCompletedSafely({
@@ -394,7 +394,7 @@ async function clickStrictTargetWithReceipt(opts: {
   ssrfPolicy?: SsrfPolicy;
 }): Promise<ActionReceipt> {
   const { page, deadline } = opts.search;
-  const receipt = recordActionReceipt(page, { fileChooser: opts.action });
+  const receipt = recordActionReceipt(page, { ...opts, fileChooser: opts.action });
   try {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
@@ -456,7 +456,10 @@ export async function clickViaPlaywright(opts: {
     signal.addEventListener('abort', abortListener, { once: true });
   }
 
-  const receipt = recordActionReceipt(page, { fileChooser: opts.doubleClick === true ? 'doubleClick' : 'click' });
+  const receipt = recordActionReceipt(page, {
+    ...opts,
+    fileChooser: opts.doubleClick === true ? 'doubleClick' : 'click',
+  });
   try {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
@@ -578,7 +581,7 @@ export async function hoverViaPlaywright(opts: {
   const page = await getRestoredPageForTarget(opts);
   const label = resolved.ref ?? resolved.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
-  const receipt = recordActionReceipt(page);
+  const receipt = recordActionReceipt(page, opts);
 
   try {
     opts.signal?.throwIfAborted();
@@ -618,7 +621,7 @@ export async function typeViaPlaywright(opts: {
   const page = await getRestoredPageForTarget(opts);
   const label = resolved.ref ?? resolved.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
-  const receipt = recordActionReceipt(page);
+  const receipt = recordActionReceipt(page, opts);
 
   try {
     opts.signal?.throwIfAborted();
@@ -673,7 +676,7 @@ export async function selectOptionViaPlaywright(opts: {
   const label = resolved.ref ?? resolved.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
   const previousUrl = page.url();
-  const receipt = recordActionReceipt(page);
+  const receipt = recordActionReceipt(page, opts);
 
   try {
     opts.signal?.throwIfAborted();
@@ -717,7 +720,7 @@ export async function dragViaPlaywright(opts: {
   const endLabel = resolvedEnd.ref ?? resolvedEnd.selector ?? '';
   const deadline = interactionDeadline(opts.timeoutMs);
   const previousUrl = page.url();
-  const receipt = recordActionReceipt(page);
+  const receipt = recordActionReceipt(page, opts);
   let rejectCleanupWait!: (reason: Error) => void;
   const cleanupTimeout = new Promise<never>((_, reject) => {
     rejectCleanupWait = reject;
@@ -794,7 +797,7 @@ export async function fillFormViaPlaywright(opts: {
 }): Promise<ActionReceipt> {
   const page = await getRestoredPageForTarget(opts);
   const previousUrl = page.url();
-  const receipt = recordActionReceipt(page);
+  const receipt = recordActionReceipt(page, opts);
 
   try {
     await assertInteractionNavigationCompletedSafely({

@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 
 import { createHistoryRestore, type FrameTree } from './cdp-history.js';
+import { createCdpNetworkLog } from './cdp-network-log.js';
 
 const frame = { id: 'page', loaderId: 'restore' };
 const child = { id: 'child', loaderId: 'inner', parentId: frame.id };
@@ -93,4 +94,37 @@ it.each(['pending', 'complete'])('finishes the live page when a child detaches w
     method: 'Page.lifecycleEvent',
     params: { frameId: frame.id, loaderId: frame.loaderId, name: 'load' },
   });
+});
+
+it('rebinds a detached child context through the replayed commit before reporting its activity', () => {
+  const log = createCdpNetworkLog();
+  const { send, restore, emit, readTree } = setup();
+  log.receive({
+    method: 'Target.attachedToTarget',
+    params: { sessionId: 's', targetInfo: { type: 'page', targetId: frame.id } },
+  });
+  const event = (method: string, params: object) => log.receive({ sessionId: 's', method, params })?.source;
+  const parent = { ...frame, url: 'https://parent.test/' };
+  const inner = { ...child, url: 'https://child.test/' };
+  event('Page.frameNavigated', { frame: parent });
+  event('Page.frameNavigated', { frame: inner });
+  event('Page.frameDetached', { frameId: child.id, reason: 'remove' });
+  event('Page.frameNavigated', { frame: { ...frame, url: 'https://away.test/', loaderId: 'away' } });
+  const context = {
+    id: 3,
+    uniqueId: 'restored',
+    name: '',
+    origin: 'https://child.test',
+    auxData: { frameId: child.id },
+  };
+  event('Runtime.executionContextCreated', { context });
+  send('Runtime.executionContextCreated', { context });
+  const activity = () => event('Runtime.consoleAPICalled', { executionContextId: 3 });
+  expect(activity()).toBeUndefined();
+  emit.mockImplementation((message: Record<string, unknown>) => log.receive(message));
+  restore();
+  event('Page.frameNavigated', { frame: parent, type: 'BackForwardCacheRestore' });
+  readTree.mock.calls[0][1]({ frame: parent, childFrames: [{ frame: inner }] });
+  expect(activity()).toEqual(['https://parent.test', 'https://child.test']);
+  expect(event('Runtime.exceptionThrown', { exceptionDetails: { executionContextId: 3 } })).toEqual(activity());
 });

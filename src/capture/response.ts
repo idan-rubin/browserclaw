@@ -3,6 +3,7 @@ import type { Request, Response } from 'playwright-core';
 import { raceWithAbort } from '../abort.js';
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, truncateUtf16Safe } from '../connection.js';
+import { currentSource } from '../observation-source.js';
 import {
   assertBrowserNavigationAllowed,
   assertBrowserServerAddressAllowed,
@@ -65,6 +66,7 @@ async function captureResponse<T>(
   if (!pattern) throw new Error('url is required');
   const method = opts.method?.toUpperCase();
   const stop = new AbortController();
+  let source: readonly string[] | undefined;
   let matched: Request | undefined;
   let finish!: () => void;
   const completed = new Promise<void>((resolve) => {
@@ -97,7 +99,10 @@ async function captureResponse<T>(
         (item) => {
           if (!matchUrlPattern(pattern, item.url()) || (method !== undefined && item.request().method() !== method))
             return false;
-          matched ??= item.request();
+          if (!matched) {
+            matched = item.request();
+            source = currentSource('response');
+          }
           return true;
         },
         { timeout, signal: stop.signal },
@@ -105,6 +110,12 @@ async function captureResponse<T>(
       stop.signal,
     );
     await assertResponseAllowed(response, opts, stop.signal);
+    if (!source || source.length === 0)
+      throw new Error("Could not identify the response's producing document. Retry the request.");
+    const policy = withBrowserNavigationPolicy(opts.ssrfPolicy, {
+      browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
+    });
+    await Promise.all(source.map((url) => assertBrowserNavigationAllowed({ url, ...policy, signal: stop.signal })));
     // A timed-out stream must not start a bulk read when it eventually finishes.
     await raceWithAbort(completed, stop.signal);
     stop.signal.throwIfAborted();

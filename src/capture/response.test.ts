@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as ChromeLauncherModule from '../chrome-launcher.js';
+import { dispatchObservation } from '../observation-source.js';
 
 const { getPage, proxyRouted } = vi.hoisted(() => ({ getPage: vi.fn(), proxyRouted: vi.fn(() => false) }));
 vi.mock('../connection.js', () => ({
@@ -28,7 +29,7 @@ interface RequestFixture {
 
 function captureFixture(
   body: () => Promise<Buffer>,
-  opts: { url?: string; completion?: string; redirectedFrom?: string; serverAddr?: string } = {},
+  opts: { url?: string; completion?: string; redirectedFrom?: string; serverAddr?: string; source?: string[] } = {},
 ) {
   const url = opts.url ?? 'https://93.184.216.34/data';
   const previous = opts.redirectedFrom;
@@ -51,7 +52,12 @@ function captureFixture(
   const events = new EventEmitter();
   const page = Object.assign(events, {
     waitForResponse: vi.fn((predicate: (value: typeof response) => boolean) => {
-      if (!predicate(response)) return Promise.reject(new Error('Response did not match'));
+      if (
+        !dispatchObservation({ kind: 'response', source: opts.source ?? ['https://93.184.216.34'] }, () =>
+          predicate(response),
+        )
+      )
+        return Promise.reject(new Error('Response did not match'));
       events.emit(opts.completion ?? 'requestfinished', request);
       return Promise.resolve(response);
     }),
@@ -91,7 +97,9 @@ describe('response body completion budget', () => {
     const { page, response } = fixture(() => Promise.resolve(Buffer.from('late')));
     page.waitForResponse.mockImplementation(async (predicate) => {
       await new Promise((resolve) => setTimeout(resolve, 30));
-      expect(predicate(response)).toBe(true);
+      expect(
+        dispatchObservation({ kind: 'response', source: ['https://93.184.216.34'] }, () => predicate(response)),
+      ).toBe(true);
       return response;
     });
     const result = waitForRequestViaPlaywright({ cdpUrl: 'http://localhost:9222', url: '/data', timeoutMs: 50 });
@@ -143,7 +151,9 @@ describe('response body completion budget', () => {
       const responseUrl = 'https://93.184.216.34/api/nested/items';
       Object.assign(response, { url: () => responseUrl });
       page.waitForResponse.mockImplementation((predicate: (value: typeof response) => boolean) => {
-        expect(predicate(response)).toBe(true);
+        expect(
+          dispatchObservation({ kind: 'response', source: ['https://93.184.216.34'] }, () => predicate(response)),
+        ).toBe(true);
         expect(predicate({ ...response, url: () => responseUrl + '/suffix' })).toBe(false);
         page.emit('requestfinished', response.request());
         return Promise.resolve(response);
@@ -201,6 +211,14 @@ describe('response capture address policy', () => {
 
   afterEach(() => {
     proxyRouted.mockReturnValue(false);
+  });
+
+  it.each(captures)('requires a known and allowed producer for a public response', async (capture) => {
+    for (const source of [[], ['https://93.184.216.34', 'http://127.0.0.1']]) {
+      const { response } = captureFixture(ready, { source });
+      await expect(capture({ cdpUrl, url: '/data' })).rejects.toThrow(/producing document|internal\/loopback/);
+      expect(response.body).not.toHaveBeenCalled();
+    }
   });
 
   it.each(captures)('refuses a response from a private address without reading its body', async (capture) => {

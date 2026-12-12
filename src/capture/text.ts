@@ -1,8 +1,9 @@
 import { assertPageNavigationCompletedSafely } from '../actions/navigation.js';
 import { getPageForTargetId } from '../connection.js';
 import { truncateUtf16Safe } from '../page-utils.js';
-import { withSnapshotFrameGuard } from '../snapshot/capture-guard.js';
 import type { SsrfPolicy } from '../types.js';
+
+import { withPageDocumentRead } from './document-read.js';
 
 const TEXT_TIMEOUT_MS = 20_000;
 const MAX_TEXT_CHARS = 40_000;
@@ -35,9 +36,9 @@ export async function getPageTextViaPlaywright(opts: {
   const read = async () => {
     const page = await getPageForTargetId(opts);
     signal.throwIfAborted();
-    return withSnapshotFrameGuard({
+    return withPageDocumentRead({
       page,
-      frame: page.mainFrame(),
+      ...opts,
       signal,
       run: async (assertCurrent) => {
         if (opts.ssrfPolicy) await assertPageNavigationCompletedSafely({ ...opts, page, response: null });

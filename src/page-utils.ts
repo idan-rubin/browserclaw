@@ -12,6 +12,7 @@ import {
   StaleRefError,
   TargetNotFoundError,
 } from './errors.js';
+import { currentSource, observe } from './observation-source.js';
 import { BrowserCdpEndpointBlockedError, InvalidBrowserNavigationUrlError } from './security.js';
 import { STEALTH_SCRIPT } from './stealth.js';
 import type { PageState, ContextState, NetworkRequest, DialogHandler, ActionDialog } from './types.js';
@@ -49,7 +50,7 @@ function recordDialog(state: PageState, dialog: Dialog, by: ActionDialog['by']):
     by,
   };
   const log = (state.dialogLog ??= []);
-  log.push(entry);
+  log.push(observe(entry, currentSource('dialog')));
   if (log.length > MAX_DIALOG_LOG) log.splice(0, log.length - MAX_DIALOG_LOG);
   dialogRecords.set(dialog, entry);
   return entry;
@@ -63,9 +64,7 @@ export function markDialogHandled(dialog: Dialog, handled: 'accepted' | 'dismiss
 
 /** @internal Dialogs recorded after `sinceSeq`. */
 export function dialogsSince(state: PageState, sinceSeq: number): ActionDialog[] {
-  return (state.dialogLog ?? [])
-    .filter((entry) => (entry as ActionDialog & { seq: number }).seq > sinceSeq)
-    .map(({ type, message, handled, by }) => ({ type, message, handled, by }));
+  return (state.dialogLog ?? []).filter((entry) => (entry as ActionDialog & { seq: number }).seq > sinceSeq);
 }
 
 /** @internal Record the launch mode without extending the public connection result. */
@@ -226,23 +225,33 @@ export function ensurePageState(page: Page): PageState {
 
     page.on('console', (msg) => {
       const location = msg.location();
-      state.console.push({
-        type: truncateObservedPageText(msg.type()),
-        text: truncateObservedPageText(msg.text()),
-        timestamp: new Date().toISOString(),
-        location: { ...location, url: truncateObservedPageText(location.url) },
-      });
+      state.console.push(
+        observe(
+          {
+            type: truncateObservedPageText(msg.type()),
+            text: truncateObservedPageText(msg.text()),
+            timestamp: new Date().toISOString(),
+            location: { ...location, url: truncateObservedPageText(location.url) },
+          },
+          currentSource('console'),
+        ),
+      );
       // Evict oldest entries in bulk to avoid O(n) shift() on every overflow
       if (state.console.length > MAX_CONSOLE_MESSAGES + 50) state.console.splice(0, 50);
     });
 
     page.on('pageerror', (err) => {
-      state.errors.push({
-        message: truncateObservedPageText(err.message !== '' ? err.message : String(err)),
-        name: err.name !== '' ? truncateObservedPageText(err.name) : undefined,
-        stack: err.stack !== undefined && err.stack !== '' ? truncateObservedPageText(err.stack) : undefined,
-        timestamp: new Date().toISOString(),
-      });
+      state.errors.push(
+        observe(
+          {
+            message: truncateObservedPageText(err.message !== '' ? err.message : String(err)),
+            name: err.name !== '' ? truncateObservedPageText(err.name) : undefined,
+            stack: err.stack !== undefined && err.stack !== '' ? truncateObservedPageText(err.stack) : undefined,
+            timestamp: new Date().toISOString(),
+          },
+          currentSource('error'),
+        ),
+      );
       if (state.errors.length > MAX_PAGE_ERRORS + 20) state.errors.splice(0, 20);
     });
 

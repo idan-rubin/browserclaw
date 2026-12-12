@@ -24,6 +24,13 @@ describe('visible page text', () => {
     const frame = { isDetached: () => false };
     const events = Object.assign(new EventEmitter(), {
       mainFrame: () => frame,
+      context: () => ({
+        newCDPSession: () =>
+          Promise.resolve({
+            send: () => Promise.resolve({ frameTree: { frame: { loaderId: 'doc', url } } }),
+            detach: () => Promise.resolve(),
+          }),
+      }),
       url: () => url,
       locator: (selector: string) => ({
         first: () => ({

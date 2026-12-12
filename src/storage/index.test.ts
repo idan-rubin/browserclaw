@@ -9,6 +9,9 @@ import {
   storageSetViaPlaywright,
 } from './index.js';
 
+vi.mock('../capture/document-read.js', () => ({
+  withPageDocumentRead: ({ run }: { run: () => Promise<unknown> }) => run(),
+}));
 const { getPage } = vi.hoisted(() => ({ getPage: vi.fn() }));
 vi.mock('../connection.js', () => ({ getPageForTargetId: getPage, ensurePageState: vi.fn() }));
 

@@ -44,7 +44,13 @@ function fixture() {
     offset += chunk.byteLength;
     return { data: chunk.toString('base64'), base64Encoded: true, eof: offset >= exported.byteLength };
   });
-  const session = { send, detach: vi.fn().mockResolvedValue(undefined) };
+  const session = {
+    send: (method: string, params?: { size?: number }) =>
+      method === 'Page.getFrameTree'
+        ? Promise.resolve({ frameTree: { frame: { loaderId: 'doc', url: frame.url() } } })
+        : send(method, params),
+    detach: vi.fn().mockResolvedValue(undefined),
+  };
   const page = Object.assign(new EventEmitter(), {
     url: frame.url,
     mainFrame: () => frame,
