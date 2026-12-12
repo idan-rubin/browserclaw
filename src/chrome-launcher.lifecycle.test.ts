@@ -267,9 +267,11 @@ describe.skipIf(process.platform === 'win32')('launchChrome when the spawned bro
     }
   });
 
-  it('control: the same responder counts as ready while the browser is running', async () => {
-    const { userDataDir, executablePath } = fakeBrowser('touch "$0.started"\nexec sleep 30');
+  it('control: a responder the running browser announced on stderr counts as ready', async () => {
     const cdpPort = await freePort();
+    const { userDataDir, executablePath } = fakeBrowser(
+      `echo "DevTools listening on ws://127.0.0.1:${String(cdpPort)}/devtools/browser/fake" >&2\ntouch "$0.started"\nexec sleep 30`,
+    );
     let other: Awaited<ReturnType<typeof startConnectionCdpServer>> | undefined;
     let running: RunningChrome | undefined;
     try {
@@ -281,6 +283,84 @@ describe.skipIf(process.platform === 'win32')('launchChrome when the spawned bro
     } finally {
       running?.proc.kill('SIGKILL');
       await other?.close();
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: 'announced nothing', socket: undefined },
+    { name: 'announced another browser socket', socket: 'other' },
+  ])('does not adopt a responder on the requested port when the running browser $name', async ({ socket }) => {
+    const cdpPort = await freePort();
+    const announce =
+      socket === undefined
+        ? ''
+        : `echo "DevTools listening on ws://127.0.0.1:${String(cdpPort)}/devtools/browser/${socket}" >&2\n`;
+    const { userDataDir, executablePath } = fakeBrowser(`${announce}touch "$0.started"\nsleep 1.5\nexit 7`);
+    let other: Awaited<ReturnType<typeof startConnectionCdpServer>> | undefined;
+    try {
+      const launching = launchChrome({ executablePath, userDataDir, cdpPort });
+      const rejected = expect(launching).rejects.toThrow(/exited before CDP became ready \(code 7, signal null\)/);
+      await waitForFile(`${executablePath}.started`);
+      other = await startConnectionCdpServer({ port: cdpPort });
+      await rejected;
+    } finally {
+      await other?.close();
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('asks for an ephemeral port and reads the chosen one from the profile directory', async () => {
+    const other = await startConnectionCdpServer();
+    const chosenPort = Number(new URL(other.httpUrl).port);
+    const { userDataDir, executablePath } = fakeBrowser(
+      `echo "$@" > "$0.args"\nprintf '%s\\n%s' ${String(chosenPort)} /devtools/browser/fake > "$(dirname "$0")/DevToolsActivePort"\nexec sleep 30`,
+    );
+    let running: RunningChrome | undefined;
+    try {
+      running = await launchChrome({ executablePath, userDataDir });
+      expect(running.cdpPort).toBe(chosenPort);
+      expect(fs.readFileSync(`${executablePath}.args`, 'utf8')).toContain('--remote-debugging-port=0 ');
+    } finally {
+      running?.proc.kill('SIGKILL');
+      await other.close();
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('neither adopts nor removes a port file that another browser wrote before the launch', async () => {
+    const other = await startConnectionCdpServer();
+    const { userDataDir, executablePath } = fakeBrowser('sleep 1.5\nexit 7');
+    const portFile = path.join(userDataDir, 'DevToolsActivePort');
+    const written = `${new URL(other.httpUrl).port}\n/devtools/browser/fake`;
+    fs.writeFileSync(portFile, written);
+    try {
+      await expect(launchChrome({ executablePath, userDataDir })).rejects.toThrow(
+        /^Failed to start Chrome CDP\. Chrome process exited before CDP became ready \(code 7, signal null\)/,
+      );
+      expect(fs.readFileSync(portFile, 'utf8')).toBe(written);
+      expect(other.connections).toBe(0);
+    } finally {
+      await other.close();
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('control: the same port file written by the launched browser is adopted', async () => {
+    const other = await startConnectionCdpServer();
+    const port = new URL(other.httpUrl).port;
+    const { userDataDir, executablePath } = fakeBrowser(
+      `printf '%s\\n%s' ${port} /devtools/browser/fake > "$(dirname "$0")/DevToolsActivePort"\nexec sleep 30`,
+    );
+    fs.writeFileSync(path.join(userDataDir, 'DevToolsActivePort'), '1\n/devtools/browser/stale');
+    let running: RunningChrome | undefined;
+    try {
+      running = await launchChrome({ executablePath, userDataDir });
+      expect(running.cdpPort).toBe(Number(port));
+      expect(other.connections).toBeGreaterThan(0);
+    } finally {
+      running?.proc.kill('SIGKILL');
+      await other.close();
       fs.rmSync(userDataDir, { recursive: true, force: true });
     }
   });

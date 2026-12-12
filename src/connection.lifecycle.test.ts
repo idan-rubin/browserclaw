@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 
 import { listPagesViaPlaywright } from './actions/navigation.js';
 import {
+  acquireBrowserConnectionLease,
   connectBrowser,
   disconnectBrowser,
   hasCachedPlaywrightBrowserConnection,
@@ -50,6 +51,26 @@ describe('connectBrowser discovery under a strict policy', () => {
       await advertised.close();
     }
   }, 20_000);
+});
+
+describe('acquireBrowserConnectionLease release', () => {
+  it.each([
+    {
+      reason: 'The browser this handle launched has exited.',
+      expected: 'The browser this handle launched has exited.',
+    },
+    {
+      reason: undefined,
+      expected: 'The browser handle this operation belongs to was stopped before it could reconnect.',
+    },
+  ])('ends the lease with the reason its holder gave ($reason)', async ({ reason, expected }) => {
+    const lease = acquireBrowserConnectionLease('http://127.0.0.1:1');
+    expect(await lease.release(reason)).toBe(true);
+    expect(() => {
+      lease.signal.throwIfAborted();
+    }).toThrow(expected);
+    expect(await lease.release()).toBe(false);
+  });
 });
 
 describe('connectBrowser cancellation of a queued attempt', () => {

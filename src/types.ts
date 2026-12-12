@@ -39,7 +39,10 @@ export interface SsrfPolicy {
    * `dangerouslyAllowPrivateNetwork: true`.
    */
   hostnameAllowlist?: string[];
-  /** Hostname patterns to deny (supports `*.example.com`); takes precedence over all private-network exemptions. */
+  /**
+   * Hostname patterns (supports `*.example.com`) or IP addresses to deny. An address also denies every
+   * hostname that resolves to it. Takes precedence over all private-network exemptions.
+   */
   blockedHostnames?: string[];
   /**
    * Require every navigation to target an IP-literal URL, an exact `allowedHostnames`
@@ -108,7 +111,7 @@ export interface LaunchOptions {
   headless?: boolean;
   /** Path to a specific browser executable. Auto-detected if omitted. */
   executablePath?: string;
-  /** CDP port to use; launch throws if it is already in use. Default: the first free port of 9222-9226 and 9229 */
+  /** CDP port to use; launch throws if it is already in use. Default: a free port picked by the operating system */
   cdpPort?: number;
   /** Disable Chrome's sandbox (needed in some Docker/CI environments). Default: `false` */
   noSandbox?: boolean;
@@ -159,6 +162,11 @@ export interface LaunchOptions {
    * Videos are saved when the page or context is closed.
    */
   recordVideo?: { dir: string; size?: { width: number; height: number } };
+  /**
+   * Directories that `download()`, `waitForDownload()` and `traceStop()` may write a caller-chosen path into.
+   * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
+   */
+  allowedOutputRoots?: string[];
 }
 
 /** Options for connecting to an existing browser instance. */
@@ -190,6 +198,11 @@ export interface ConnectOptions {
   recordVideo?: { dir: string; size?: { width: number; height: number } };
   /** Inject stealth patches. See `LaunchOptions.stealth` — same caveat applies. Default: `false`. */
   stealth?: boolean;
+  /**
+   * Directories that `download()`, `waitForDownload()` and `traceStop()` may write a caller-chosen path into.
+   * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
+   */
+  allowedOutputRoots?: string[];
 }
 
 // ── Snapshot ──
@@ -513,8 +526,9 @@ export interface WaitOptions {
   state?: 'attached' | 'detached' | 'visible' | 'hidden';
   /**
    * Wait until the URL matches. A string must match the whole URL; use `**` wildcards
-   * (`'**\/checkout/success'`) or a RegExp to match part of it. A function receives a `URL`
-   * and runs in Node, so unlike `fn` it can use closures.
+   * (`'**\/checkout/success'`) or a RegExp to match part of it. A wildcard matches any
+   * characters, `/` included. A function receives a `URL` and runs in Node, so unlike `fn`
+   * it can use closures.
    */
   url?: string | RegExp | ((url: URL) => boolean);
   /** Wait for a specific page load state */
@@ -625,9 +639,9 @@ export interface CookieData {
 export interface BrowserTab {
   /** CDP target ID (used to identify this tab in API calls) */
   targetId: string;
-  /** Page title */
+  /** Page title; empty when the navigation policy blocks the tab's address */
   title: string;
-  /** Current URL */
+  /** Current URL; empty when the navigation policy blocks it */
   url: string;
   /** Target type (usually `'page'`) */
   type: string;

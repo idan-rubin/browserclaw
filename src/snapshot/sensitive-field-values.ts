@@ -22,6 +22,20 @@ export const REDACTED_FIELD_VALUE = '[redacted]';
 // listbox: a select shown as a list (size, multiple) keeps its choice in its options.
 const VALUE_FIELD_ROLES = new Set(['combobox', 'listbox', 'searchbox', 'spinbutton', 'textbox']);
 
+function normalizePrintedText(text: string): string {
+  return text
+    .replace(/[\u200b\u00ad]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function repeatsPrintedText(name: string, printed: ReadonlySet<string>): boolean {
+  if (name === '' || printed.size === 0) return false;
+  const normalized = normalizePrintedText(name);
+  for (const text of printed) if (normalized.includes(text)) return true;
+  return false;
+}
+
 async function describeFieldViaCdp(session: CDPSession, backendNodeId: number): Promise<FieldDescriptor | null> {
   const described = await session.send('DOM.describeNode', { backendNodeId }).catch(() => null);
   if (described === null || described.node.nodeName === '') return null;
@@ -41,20 +55,35 @@ async function describeFieldViaCdp(session: CDPSession, backendNodeId: number): 
 
 export async function redactSensitiveAXNodeValues(session: CDPSession, nodes: AXNode[]): Promise<void> {
   const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+  const parents = new Map<string, AXNode>();
+  for (const node of nodes) for (const id of node.childIds ?? []) parents.set(id, node);
   const redact = (field: AXNode): void => {
+    const printed = new Set<string>();
     const pending = [field];
     const seen = new Set<AXNode>();
     for (let node = pending.pop(); node; node = pending.pop()) {
       if (seen.has(node)) continue;
       seen.add(node);
+      printed.add(normalizePrintedText(axValue(node.value)));
       if (axValue(node.value)) node.value = { value: REDACTED_FIELD_VALUE };
-      if (node !== field && axValue(node.name)) node.name = { value: REDACTED_FIELD_VALUE };
-      // An option's tooltip repeats its text; the aria tree prints it as a description.
-      if (node !== field && axValue(node.description)) node.description = { value: REDACTED_FIELD_VALUE };
+      if (node !== field) {
+        printed.add(normalizePrintedText(axValue(node.name)));
+        printed.add(normalizePrintedText(axValue(node.description)));
+        if (axValue(node.name)) node.name = { value: REDACTED_FIELD_VALUE };
+        // An option's tooltip repeats its text; the aria tree prints it as a description.
+        if (axValue(node.description)) node.description = { value: REDACTED_FIELD_VALUE };
+      }
       for (const id of node.childIds ?? []) {
         const child = byId.get(id);
         if (child) pending.push(child);
       }
+    }
+    printed.delete('');
+    // A cell or row is named from its content, the value of a field inside it included.
+    for (let node = parents.get(field.nodeId); node && !seen.has(node); node = parents.get(node.nodeId)) {
+      seen.add(node);
+      if (repeatsPrintedText(axValue(node.name), printed)) node.name = { value: REDACTED_FIELD_VALUE };
+      if (repeatsPrintedText(axValue(node.description), printed)) node.description = { value: REDACTED_FIELD_VALUE };
     }
   };
   // A select with nothing selected has no value and still prints its options.
@@ -70,21 +99,20 @@ export async function redactSensitiveAXNodeValues(session: CDPSession, nodes: AX
     }
     return false;
   };
-  await Promise.all(
-    nodes
-      .filter(
-        (node) =>
-          VALUE_FIELD_ROLES.has(axValue(node.role).toLowerCase()) &&
-          (axValue(node.value) !== '' || printsContent(node)),
-      )
-      .map(async (node) => {
-        const field =
-          node.backendDOMNodeId !== undefined && node.backendDOMNodeId > 0
-            ? await describeFieldViaCdp(session, node.backendDOMNodeId)
-            : null;
-        if (!field || isSensitiveFieldDescriptor(field)) redact(node);
-      }),
+  const fields = nodes.filter(
+    (node) =>
+      VALUE_FIELD_ROLES.has(axValue(node.role).toLowerCase()) && (axValue(node.value) !== '' || printsContent(node)),
   );
+  const sensitive = await Promise.all(
+    fields.map(async (node) => {
+      const field =
+        node.backendDOMNodeId !== undefined && node.backendDOMNodeId > 0
+          ? await describeFieldViaCdp(session, node.backendDOMNodeId)
+          : null;
+      return !field || isSensitiveFieldDescriptor(field);
+    }),
+  );
+  for (const [index, field] of fields.entries()) if (sensitive[index]) redact(field);
 }
 
 // A capture scoped to an element inside a field does not contain the field, so it is looked for above the root.
@@ -132,13 +160,41 @@ function withRedactedName(line: string): string {
     : `${parsed.prefix}${parsed.roleRaw} "${REDACTED_FIELD_VALUE}"${parsed.suffix}`;
 }
 
+const YAML_ESCAPES = new Map([
+  ['b', '\b'],
+  ['f', '\f'],
+  ['n', '\n'],
+  ['r', '\r'],
+  ['t', '\t'],
+]);
+
+function unquotedYamlValue(raw: string): string {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  return raw
+    .slice(1, -1)
+    .replace(/\\(?:x([0-9a-fA-F]{2})|(.))/gs, (_escape, hex: string | undefined, char: string) =>
+      hex === undefined ? (YAML_ESCAPES.get(char) ?? char) : String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+}
+
+function printedInlineText(line: string): string {
+  const text = snapshotLineText(line);
+  return text?.inline === true ? unquotedYamlValue(text.rest.slice(2)) : '';
+}
+
 export async function redactAiSnapshotFieldValues(
   aiSnapshot: string,
   isSensitive: (ref: string) => Promise<boolean>,
 ): Promise<string> {
   const lines = aiSnapshot.split('\n');
-  const fields: { ref: string | null; own: number[]; nested: number[] }[] = [];
+  const parents: number[] = [];
+  const open: number[] = [];
+  const fields: { ref: string | null; index: number; own: number[]; nested: number[] }[] = [];
   for (const [index, line] of lines.entries()) {
+    const depth = getIndentLevel(line);
+    open.length = Math.min(open.length, depth);
+    parents.push(open.at(depth - 1) ?? -1);
+    open[depth] = index;
     const parsed = parseSnapshotLine(line);
     if (!parsed || !VALUE_FIELD_ROLES.has(parsed.role)) continue;
     const text = snapshotLineText(line);
@@ -146,7 +202,7 @@ export async function redactAiSnapshotFieldValues(
     const nested: number[] = [];
     if (text?.rest === ':') {
       // A field prints its content as descendants of any role: an editable box its text, a select its options.
-      const childDepth = getIndentLevel(line) + 1;
+      const childDepth = depth + 1;
       for (let i = index + 1; i < lines.length && getIndentLevel(lines[i]) >= childDepth; i += 1) {
         const child = snapshotLineText(lines[i]);
         // A property one level down is the field's own (its placeholder); deeper ones belong to its content.
@@ -154,22 +210,31 @@ export async function redactAiSnapshotFieldValues(
         if (child?.inline === true || child?.named === true || property) nested.push(i);
       }
     }
-    if (own.length + nested.length > 0) fields.push({ ref: parseAiSnapshotRef(parsed.ref), own, nested });
+    if (own.length + nested.length > 0) fields.push({ ref: parseAiSnapshotRef(parsed.ref), index, own, nested });
   }
   const values = new Set<number>();
   const names = new Set<number>();
   await Promise.all(
-    fields.map(async ({ ref, own, nested }) => {
+    fields.map(async ({ ref, index, own, nested }) => {
       if (ref !== null && !(await isSensitive(ref))) return;
-      for (const index of [...own, ...nested]) values.add(index);
-      for (const index of nested) names.add(index);
+      for (const line of [...own, ...nested]) values.add(line);
+      for (const line of nested) names.add(line);
+      const printed = new Set<string>();
+      for (const line of [...own, ...nested]) printed.add(normalizePrintedText(printedInlineText(lines[line])));
+      for (const line of nested) printed.add(normalizePrintedText(parseSnapshotLine(lines[line])?.name ?? ''));
+      printed.delete('');
+      // A cell or row is named from its content, the value of a field inside it included.
+      for (let line = parents[index]; line >= 0; line = parents[line])
+        if (repeatsPrintedText(parseSnapshotLine(lines[line])?.name ?? '', printed)) names.add(line);
     }),
   );
-  for (const index of values) {
+  for (const index of new Set([...values, ...names])) {
     let line = names.has(index) ? withRedactedName(lines[index]) : lines[index];
-    const text = snapshotLineText(line);
-    if (text?.inline === true) line = `${line.slice(0, line.length - text.rest.length + 2)}${REDACTED_FIELD_VALUE}`;
-    else if (text === null) line = line.replace(SNAPSHOT_PROPERTY_LINE, `$1 ${REDACTED_FIELD_VALUE}`);
+    if (values.has(index)) {
+      const text = snapshotLineText(line);
+      if (text?.inline === true) line = `${line.slice(0, line.length - text.rest.length + 2)}${REDACTED_FIELD_VALUE}`;
+      else if (text === null) line = line.replace(SNAPSHOT_PROPERTY_LINE, `$1 ${REDACTED_FIELD_VALUE}`);
+    }
     lines[index] = line;
   }
   return lines.join('\n');

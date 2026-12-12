@@ -34,6 +34,12 @@ describe('coordinate click cancellation', () => {
     expect(mocks.guard).toHaveBeenCalledWith(expect.objectContaining(options));
   });
 
+  it.each([5001, -1, Number.NaN])('rejects delayMs %s before acquiring the page', async (delayMs) => {
+    await expect(mouseClickViaPlaywright({ ...options, delayMs })).rejects.toThrow('mouseClick delayMs');
+    expect(mocks.page).not.toHaveBeenCalled();
+    expect(mocks.click).not.toHaveBeenCalled();
+  });
+
   it('rejects abort during page acquisition without dispatching mouse input', async () => {
     const controller = new AbortController();
     const reason = new Error('cancel acquisition');

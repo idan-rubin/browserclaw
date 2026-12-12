@@ -69,8 +69,13 @@ vi.mock('../page-target.js', () => ({
   },
 }));
 
-const { createPageViaPlaywright, assertPageNavigationCompletedSafely, listPagesViaPlaywright, navigateViaPlaywright } =
-  await import('./navigation.js');
+const {
+  createPageViaPlaywright,
+  assertPageNavigationCompletedSafely,
+  listPagesViaPlaywright,
+  navigateViaPlaywright,
+  waitForTabViaPlaywright,
+} = await import('./navigation.js');
 const { createFakeNavigationFence } = await import('./navigation-fence.test-support.js');
 const { InvalidBrowserNavigationUrlError } = await import('../security.js');
 
@@ -370,6 +375,10 @@ describe('listPagesViaPlaywright browser-internal filter', () => {
   beforeEach(() => {
     mockConnectBrowser.mockReset();
     mockPageTargetId.mockReset();
+    mockAssertBrowserNavigationAllowed.mockReset();
+    mockAssertBrowserNavigationAllowed.mockResolvedValue(undefined);
+    mockAssertBrowserNavigationResultAllowed.mockReset();
+    mockAssertBrowserNavigationResultAllowed.mockResolvedValue(undefined);
   });
 
   function pageWithUrl(url: string): FakePage {
@@ -432,6 +441,103 @@ describe('listPagesViaPlaywright browser-internal filter', () => {
 
     const tabs = await listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222' });
     expect(tabs.map((t) => t.targetId)).toEqual(['t-cnt', 't-cntp', 't-enewtab', 't-bnewtab', 't-real']);
+  });
+
+  it.each(['http://169.254.169.254/latest/meta-data/', 'file:///etc/hosts'])(
+    'lists a tab at %s, which the policy blocks, without its title or address',
+    async (blockedUrl) => {
+      const blockedPage = pageWithUrl(blockedUrl);
+      const realPage = pageWithUrl('https://example.test/');
+      const browser = { contexts: () => [{ pages: () => [blockedPage, realPage] }] };
+      mockConnectBrowser.mockResolvedValue({
+        browser: browser as unknown as Browser,
+        cdpUrl: 'http://localhost:9222',
+      });
+      mockPageTargetId.mockImplementation((p: FakePage) => Promise.resolve(p === blockedPage ? 't-blocked' : 't-real'));
+      mockAssertBrowserNavigationAllowed.mockImplementation((opts: { url: string }) =>
+        opts.url === blockedUrl ? Promise.reject(new InvalidBrowserNavigationUrlError('blocked')) : Promise.resolve(),
+      );
+      const ssrfPolicy = { dangerouslyAllowPrivateNetwork: false };
+
+      const tabs = await listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222', ssrfPolicy });
+      expect(tabs).toEqual([
+        { targetId: 't-blocked', title: '', url: '', type: 'page' },
+        { targetId: 't-real', title: 'browser-owned title', url: 'https://example.test/', type: 'page' },
+      ]);
+      expect(mockAssertBrowserNavigationAllowed).toHaveBeenCalledWith(
+        expect.objectContaining({ url: blockedUrl, ssrfPolicy }),
+      );
+    },
+  );
+
+  it('lists a blank tab without checking its address', async () => {
+    const browser = { contexts: () => [{ pages: () => [pageWithUrl('about:blank')] }] };
+    mockConnectBrowser.mockResolvedValue({
+      browser: browser as unknown as Browser,
+      cdpUrl: 'http://localhost:9222',
+    });
+    mockPageTargetId.mockResolvedValue('t-blank');
+    mockAssertBrowserNavigationAllowed.mockRejectedValue(new InvalidBrowserNavigationUrlError('blocked'));
+
+    await expect(listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222' })).resolves.toEqual([
+      { targetId: 't-blank', title: 'browser-owned title', url: 'about:blank', type: 'page' },
+    ]);
+  });
+
+  it('fails the listing when a tab address cannot be checked', async () => {
+    const browser = { contexts: () => [{ pages: () => [pageWithUrl('https://example.test/')] }] };
+    mockConnectBrowser.mockResolvedValue({
+      browser: browser as unknown as Browser,
+      cdpUrl: 'http://localhost:9222',
+    });
+    mockPageTargetId.mockResolvedValue('t-real');
+    mockAssertBrowserNavigationAllowed.mockRejectedValue(new Error('policy check failed'));
+
+    await expect(listPagesViaPlaywright({ cdpUrl: 'http://localhost:9222' })).rejects.toThrow('policy check failed');
+  });
+
+  it('checks only matching tabs and skips a denied match', async () => {
+    const unrelated = pageWithUrl('https://other.test/');
+    const denied = pageWithUrl('https://blocked.test/orders');
+    const allowed = pageWithUrl('https://allowed.test/orders');
+    const browser = { contexts: () => [{ pages: () => [unrelated, denied, allowed] }] };
+    mockConnectBrowser.mockResolvedValue({ browser: browser as unknown as Browser, cdpUrl: 'test' });
+    mockPageTargetId.mockImplementation((page) => Promise.resolve(page === allowed ? 'allowed' : 'other'));
+    mockAssertBrowserNavigationAllowed.mockImplementation(({ url }: { url: string }) => {
+      if (url === denied.url()) throw new InvalidBrowserNavigationUrlError('blocked');
+      return Promise.resolve();
+    });
+    const tab = await waitForTabViaPlaywright({
+      cdpUrl: 'test',
+      urlContains: '/orders',
+      titleContains: 'browser-owned',
+    });
+    expect(tab.targetId).toBe('allowed');
+    expect(mockPageTargetId).not.toHaveBeenCalledWith(unrelated);
+    expect(mockAssertBrowserNavigationAllowed).toHaveBeenCalledTimes(2);
+    expect(mockAssertBrowserNavigationAllowed).toHaveBeenCalledWith(expect.objectContaining({ url: allowed.url() }));
+  });
+
+  it('stops waiting for a tab at its deadline while a tab address is still being checked', async () => {
+    const browser = { contexts: () => [{ pages: () => [pageWithUrl('https://example.test/')] }] };
+    mockConnectBrowser.mockResolvedValue({
+      browser: browser as unknown as Browser,
+      cdpUrl: 'http://localhost:9222',
+    });
+    mockPageTargetId.mockResolvedValue('t-real');
+    const slowCheck = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 1600));
+    mockAssertBrowserNavigationAllowed.mockImplementation(slowCheck);
+    mockAssertBrowserNavigationResultAllowed.mockImplementation(slowCheck);
+    vi.useFakeTimers();
+    try {
+      const outcome = expect(
+        waitForTabViaPlaywright({ cdpUrl: 'http://localhost:9222', urlContains: 'example.test', timeoutMs: 1000 }),
+      ).rejects.toThrow('Timed out waiting for tab: url contains "example.test"');
+      await vi.advanceTimersByTimeAsync(1600);
+      await outcome;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('matches prefixes case-insensitively and after trimming', async () => {

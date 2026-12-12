@@ -327,6 +327,10 @@ export const OPTION_SPECS = {
     call: 'page.screenshotWithLabels(refs, options?)',
     args: [null, keys<PageOpts<'screenshotWithLabels', 1>>({ maxLabels: '?', type: '?', timeoutMs: '?' })],
   },
+  'page.pdf': {
+    call: 'page.pdf(options?)',
+    args: [keys<PageOpts<'pdf', 0>>({ timeoutMs: '?', maxBytes: '?' })],
+  },
   'page.traceStart': {
     call: 'page.traceStart(options?)',
     args: [keys<TraceStartOptions>({ screenshots: '?', snapshots: '?', sources: '?' })],
@@ -359,6 +363,18 @@ export const OPTION_SPECS = {
   'page.setCookies': {
     call: 'page.setCookies(cookies, options?)',
     args: [null, keys<PageOpts<'setCookies', 1>>({ signal: '?' })],
+  },
+  'page.storageGet': {
+    call: 'page.storageGet(kind, key?, options?)',
+    args: [null, null, keys<PageOpts<'storageGet', 2>>({ timeoutMs: '?' })],
+  },
+  'page.storageSet': {
+    call: 'page.storageSet(kind, key, value, options?)',
+    args: [null, null, null, keys<PageOpts<'storageSet', 3>>({ timeoutMs: '?' })],
+  },
+  'page.storageClear': {
+    call: 'page.storageClear(kind, options?)',
+    args: [null, keys<PageOpts<'storageClear', 1>>({ timeoutMs: '?' })],
   },
   'page.download': {
     call: 'page.download(ref, path, options?)',
@@ -409,6 +425,7 @@ export const OPTION_SPECS = {
           ssrfPolicy: '?',
           allowInternal: '?',
           recordVideo: '?',
+          allowedOutputRoots: '?',
         },
         { ssrfPolicy: { keys: SSRF_POLICY_KEYS } },
       ),
@@ -419,7 +436,14 @@ export const OPTION_SPECS = {
     args: [
       null,
       keys<ConnectOptions>(
-        { ssrfPolicy: '?', allowInternal: '?', authToken: '?', recordVideo: '?', stealth: '?' },
+        {
+          ssrfPolicy: '?',
+          allowInternal: '?',
+          authToken: '?',
+          recordVideo: '?',
+          stealth: '?',
+          allowedOutputRoots: '?',
+        },
         { ssrfPolicy: { keys: SSRF_POLICY_KEYS } },
       ),
     ],

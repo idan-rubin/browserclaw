@@ -189,16 +189,52 @@ async function signalChromeProcess(proc: ChildProcess, signal: NodeJS.Signals, t
   return await waitForChromeProcessExit(proc, timeoutMs);
 }
 
+/** @internal What a launched browser reports about its own debugging endpoint. */
+export interface LaunchedCdpEndpoint {
+  port: number;
+  browserPath: string;
+}
+
+const DEVTOOLS_ACTIVE_PORT_FILE = 'DevToolsActivePort';
+const DEVTOOLS_ACTIVE_PORT_PATTERN = /^(\d+)\r?\n(\S+)\s*$/;
+const DEVTOOLS_LISTENING_PATTERN = /(?:^|\n)DevTools listening on ws:\/\/\S+?:(\d+)(\/devtools\/browser\/\S+)\r?\n/;
+
+function launchedCdpEndpoint(rawPort: string, browserPath: string): LaunchedCdpEndpoint | undefined {
+  const port = Number(rawPort);
+  if (!/^\d+$/.test(rawPort) || port < 1 || port > 65535) return;
+  if (!/^\/devtools\/browser\/[\w-]+$/.test(browserPath)) return;
+  return { port, browserPath };
+}
+
+// Chrome writes the port and browser socket path it chose into its profile directory.
+function readDevToolsActivePortFile(userDataDir: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(userDataDir, DEVTOOLS_ACTIVE_PORT_FILE), 'utf8');
+  } catch {
+    return;
+  }
+}
+
+function readDevToolsActivePort(userDataDir: string, earlier?: string): LaunchedCdpEndpoint | undefined {
+  const content = readDevToolsActivePortFile(userDataDir);
+  if (content === undefined || content === earlier) return;
+  const written = DEVTOOLS_ACTIVE_PORT_PATTERN.exec(content);
+  return written ? launchedCdpEndpoint(written[1], written[2]) : undefined;
+}
+
 /** @internal Byte-bounded diagnostics retain recovery markers even after their text is evicted. */
 export function createChromeLaunchStderrDiagnostics(maxBytes = 65536) {
   const storage = Buffer.allocUnsafe(Math.max(0, maxBytes));
   let totalBytes = 0;
   let markerScanTail = '';
   let singletonInUse = false;
+  let devToolsEndpoint: LaunchedCdpEndpoint | undefined;
   return {
     append(chunk: Buffer) {
       const scanText = markerScanTail + chunk.toString('utf8');
       singletonInUse ||= CHROME_SINGLETON_IN_USE_PATTERN.test(scanText);
+      const listening = devToolsEndpoint === undefined ? DEVTOOLS_LISTENING_PATTERN.exec(scanText) : null;
+      if (listening) devToolsEndpoint = launchedCdpEndpoint(listening[1], listening[2]);
       markerScanTail = scanText.slice(-256);
       if (chunk.length >= maxBytes) {
         chunk.copy(storage, 0, chunk.length - maxBytes);
@@ -221,10 +257,14 @@ export function createChromeLaunchStderrDiagnostics(maxBytes = 65536) {
     hasSingletonConflict(): boolean {
       return singletonInUse;
     },
+    devToolsEndpoint(): LaunchedCdpEndpoint | undefined {
+      return devToolsEndpoint;
+    },
     clear() {
       totalBytes = 0;
       markerScanTail = '';
       singletonInUse = false;
+      devToolsEndpoint = undefined;
     },
   };
 }
@@ -813,13 +853,6 @@ async function ensurePortAvailable(port: number, retries = 2): Promise<void> {
   throw new Error(`Port ${String(port)} is already in use`);
 }
 
-export async function reserveFreePortFromList(candidates: readonly number[]): Promise<number> {
-  for (const port of candidates) {
-    if (await isPortAvailable(port)) return port;
-  }
-  throw new Error(`No free port found among [${candidates.join(', ')}]`);
-}
-
 // ── Profile Decoration ──
 
 function safeReadJson(filePath: string): Record<string, unknown> | null {
@@ -1368,6 +1401,20 @@ export async function isChromeCdpReady(
   return await canRunCdpHealthCommand(endpoint, handshakeTimeoutMs);
 }
 
+// Ready only when the loopback port serves the browser socket the launched browser reported.
+async function isLaunchedChromeCdpReady(
+  launched: LaunchedCdpEndpoint,
+  timeoutMs = 500,
+  handshakeTimeoutMs = 800,
+): Promise<boolean> {
+  const cdpUrl = `http://127.0.0.1:${String(launched.port)}`;
+  const endpoint = await getChromeWebSocketEndpoint(cdpUrl, timeoutMs).catch(() => null);
+  if (endpoint === null) return false;
+  if (cdpEndpointAuthority(endpoint.url) !== cdpEndpointAuthority(cdpUrl)) return false;
+  if (parseCdpUrl(endpoint.url).pathname !== launched.browserPath) return false;
+  return await canRunCdpHealthCommand(endpoint, handshakeTimeoutMs);
+}
+
 async function canRunCdpHealthCommand(endpoint: CdpEndpoint, timeoutMs = 800): Promise<boolean> {
   let ws: Ws;
   const deadline = Date.now() + timeoutMs;
@@ -1517,13 +1564,8 @@ export function buildChromeLaunchArgs(opts: BuildChromeLaunchArgsOptions): strin
 }
 
 export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChrome> {
-  let cdpPort: number;
-  if (opts.cdpPort !== undefined) {
-    await ensurePortAvailable(opts.cdpPort);
-    cdpPort = opts.cdpPort;
-  } else {
-    cdpPort = await reserveFreePortFromList(COMMON_CDP_PORTS);
-  }
+  const requestedPort = opts.cdpPort ?? 0;
+  if (requestedPort !== 0) await ensurePortAvailable(requestedPort);
 
   const exe = resolveBrowserExecutable({ executablePath: opts.executablePath });
   if (!exe)
@@ -1549,7 +1591,7 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
 
   const spawnChrome = async (spawnOpts?: { detached?: boolean }, runOpts?: { forceHeadless?: boolean }) => {
     const args = buildChromeLaunchArgs({
-      cdpPort,
+      cdpPort: requestedPort,
       userDataDir,
       headless: opts.headless === true || runOpts?.forceHeadless === true,
       noSandbox: opts.noSandbox === true,
@@ -1607,17 +1649,11 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
     ensureCleanExit(userDataDir);
   } catch {}
 
-  const cdpUrl = `http://127.0.0.1:${String(cdpPort)}`;
-
-  const extraArgsForProxyCheck = Array.isArray(opts.chromeArgs)
-    ? opts.chromeArgs.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
-    : [];
-  if (hasChromeProxyRoutingArg(extraArgsForProxyCheck)) markCdpUrlProxyRouted(cdpUrl);
-  else clearCdpUrlProxyRouted(cdpUrl);
-
   const launchOnceAndWait = async (
     allowSingletonRecovery: boolean,
-  ): Promise<{ proc: Awaited<ReturnType<typeof spawnChrome>> }> => {
+  ): Promise<{ proc: Awaited<ReturnType<typeof spawnChrome>>; cdpPort: number }> => {
+    // A file already there names another browser's endpoint, and stays if that browser still owns the profile.
+    const earlier = readDevToolsActivePortFile(userDataDir);
     const proc = await spawnChrome();
     const stderrDiagnostics = createChromeLaunchStderrDiagnostics();
     const onStderr = (chunk: Buffer) => {
@@ -1626,15 +1662,20 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
     proc.stderr.on('data', onStderr);
 
     const exited = () => processHasExited(proc);
+    const reported = () => stderrDiagnostics.devToolsEndpoint() ?? readDevToolsActivePort(userDataDir, earlier);
+    const readyEndpoint = async (): Promise<LaunchedCdpEndpoint | undefined> => {
+      const endpoint = reported();
+      return endpoint !== undefined && (await isLaunchedChromeCdpReady(endpoint)) ? endpoint : undefined;
+    };
     const readyDeadline = Date.now() + 15000;
     let pollDelay = 200;
-    let ready = false;
+    let ready: LaunchedCdpEndpoint | undefined;
     while (Date.now() < readyDeadline) {
       if (exited()) break;
-      const reachable = await isChromeCdpReady(cdpUrl, 500);
+      const endpoint = await readyEndpoint();
       if (exited()) break;
-      if (reachable) {
-        ready = true;
+      if (endpoint) {
+        ready = endpoint;
         break;
       }
       await new Promise((r) => setTimeout(r, pollDelay));
@@ -1643,16 +1684,18 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
 
     let exitDetail = '';
     if (!ready) {
-      const reachable = !exited() && (await isChromeCdpReady(cdpUrl, 500));
+      const endpoint = exited() ? undefined : await readyEndpoint();
       if (exited()) {
         await waitForStreamClose(proc.stderr, 200);
         exitDetail = ` Chrome process exited before CDP became ready (code ${String(proc.exitCode)}, signal ${String(proc.signalCode)}).`;
       } else {
-        ready = reachable;
+        ready = endpoint;
       }
     }
 
     if (!ready) {
+      const failedPort = reported()?.port ?? requestedPort;
+      const portDetail = failedPort === 0 ? '' : ` on port ${String(failedPort)}`;
       const stderrOutput = stderrDiagnostics.text().trim();
       if (
         allowSingletonRecovery &&
@@ -1676,16 +1719,23 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
         const lockFile = path.join(userDataDir, 'SingletonLock');
         if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile);
       } catch {}
-      throw new Error(`Failed to start Chrome CDP on port ${String(cdpPort)}.${exitDetail}${sandboxHint}${stderrHint}`);
+      throw new Error(`Failed to start Chrome CDP${portDetail}.${exitDetail}${sandboxHint}${stderrHint}`);
     }
 
     proc.stderr.off('data', onStderr);
     proc.stderr.resume();
     stderrDiagnostics.clear();
-    return { proc };
+    return { proc, cdpPort: ready.port };
   };
 
-  const { proc } = await launchOnceAndWait(true);
+  const { proc, cdpPort } = await launchOnceAndWait(true);
+
+  const cdpUrl = `http://127.0.0.1:${String(cdpPort)}`;
+  const extraArgsForProxyCheck = Array.isArray(opts.chromeArgs)
+    ? opts.chromeArgs.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+    : [];
+  if (hasChromeProxyRoutingArg(extraArgsForProxyCheck)) markCdpUrlProxyRouted(cdpUrl);
+  else clearCdpUrlProxyRouted(cdpUrl);
 
   return {
     pid: proc.pid ?? -1,

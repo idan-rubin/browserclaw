@@ -292,6 +292,20 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
     );
 
     it.each(Object.keys(captures) as (keyof typeof captures)[])(
+      'masks a sensitive value repeated in the name of its row in a %s snapshot',
+      async (mode) => {
+        await page.setContent(
+          '<table><tr><td>Card <input autocomplete="cc-number" value="4111-card"></td></tr>' +
+            '<tr><td>City <input value="Lisbon-visible"></td></tr></table>',
+        );
+        const captured = await captures[mode]();
+        expect(captured).not.toContain('4111-card');
+        expect(captured).toContain('[redacted]');
+        expect(captured).toContain('Lisbon-visible');
+      },
+    );
+
+    it.each(Object.keys(captures) as (keyof typeof captures)[])(
       'masks text nested inside a sensitive editable field in a %s snapshot',
       async (mode) => {
         const editable = 'role="textbox" contenteditable="true"';

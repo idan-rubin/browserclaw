@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 import type { Page } from 'playwright-core';
@@ -8,7 +9,27 @@ import type * as Connection from '../connection.js';
 import { armFileUploadViaPlaywright, setInputFilesViaPlaywright, uploadViaPlaywright } from './interaction.js';
 import type * as UploadFiles from './upload-files.js';
 
-const mocks = vi.hoisted(() => ({ page: vi.fn(), restored: vi.fn(), locator: vi.fn(), files: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  page: vi.fn(),
+  restored: vi.fn(),
+  locator: vi.fn(),
+  files: vi.fn(),
+  document: vi.fn((frame: { document: string; origin: string }) =>
+    Promise.resolve({ id: frame.document, origin: frame.origin }),
+  ),
+  documents: vi.fn((page: { frames: () => { document: string; origin: string }[] }) =>
+    Promise.resolve({
+      documents: new Set(page.frames().map((frame) => frame.document)),
+      origins: new Set(
+        page
+          .frames()
+          .map((frame) => frame.origin)
+          .filter((origin) => origin !== 'null'),
+      ),
+    }),
+  ),
+}));
+vi.mock('./frame-origin.js', () => ({ frameDocument: mocks.document, pageDocuments: mocks.documents }));
 vi.mock('../connection.js', async (importOriginal) => ({
   ...(await importOriginal<typeof Connection>()),
   getPageForTargetId: mocks.page,
@@ -24,13 +45,30 @@ vi.mock('./navigation.js', () => ({
   assertInteractionNavigationCompletedSafely: (opts: { action: () => Promise<unknown> }) => opts.action(),
 }));
 
-function fixture() {
+interface FakeFrame {
+  url: () => string;
+  parentFrame: () => FakeFrame | null;
+  origin: string;
+  document: string;
+}
+
+function fakeFrame(
+  url: string,
+  parent: FakeFrame | null = null,
+  origin = URL.canParse(url) ? new URL(url).origin : 'null',
+): FakeFrame {
+  return { url: () => url, parentFrame: () => parent, origin, document: randomUUID() };
+}
+
+function fixture(frames: FakeFrame[] = [fakeFrame('about:blank')], owner: FakeFrame | null = frames[0]) {
   const events: string[] = [];
   const setFiles = vi.fn().mockResolvedValue(undefined);
-  const chooser = { setFiles, element: () => null };
+  const input = { ownerFrame: () => Promise.resolve(owner), evaluate: vi.fn().mockResolvedValue(undefined) };
+  const chooser = { setFiles, element: () => input };
   const emitter = new EventEmitter();
   const page = Object.assign(emitter, {
     url: () => 'about:blank',
+    frames: () => frames,
     keyboard: { press: vi.fn().mockResolvedValue(undefined) },
     waitForEvent: (_name: string, opts: { signal: AbortSignal }) =>
       new Promise((resolve, reject) => {
@@ -104,6 +142,121 @@ describe('atomic upload', () => {
     expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
     const options: unknown = control.setFiles.mock.calls[0]?.[1];
     expect(options).toHaveProperty('signal', expect.any(AbortSignal));
+  });
+
+  it.each([
+    ['another origin', fakeFrame('https://other.example/collect')],
+    [
+      'another origin nested in the page',
+      fakeFrame('https://other.example/collect', fakeFrame('https://app.example/form')),
+    ],
+    [
+      'a blank document under another origin',
+      fakeFrame('about:blank', fakeFrame('https://other.example/collect'), 'https://other.example'),
+    ],
+    ['the same host over another scheme', fakeFrame('http://app.example/form')],
+    [
+      'a data document in the page',
+      fakeFrame('data:text/html,<input type=file>', fakeFrame('https://app.example/form')),
+    ],
+    [
+      'a sandboxed frame at the armed address',
+      fakeFrame('https://app.example/form', fakeFrame('https://app.example/form'), 'null'),
+    ],
+    ['a detached document', null],
+  ])('refuses a chooser opened by %s after arming', async (_name, owner) => {
+    const control = fixture([fakeFrame('https://app.example/form')], owner);
+    await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toThrow(
+      'not in the page when the upload was armed',
+    );
+    expect(mocks.files).not.toHaveBeenCalled();
+    expect(control.setFiles).not.toHaveBeenCalled();
+    expect(control.page.keyboard.press).toHaveBeenCalledWith('Escape');
+  });
+
+  it('refuses a foreign chooser for a two-phase arm as well', async () => {
+    const control = fixture([fakeFrame('https://app.example/form')], fakeFrame('https://other.example/collect'));
+    const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
+    control.emitter.emit('filechooser');
+    await expect(done).rejects.toThrow('not in the page when the upload was armed');
+    expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it('refuses a chooser from a frame that left the armed origin after arming', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const widget = fakeFrame('https://app.example/widget', main);
+    const control = fixture([main, widget], widget);
+    const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
+    widget.url = () => 'https://other.example/collect';
+    widget.origin = 'https://other.example';
+    widget.document = randomUUID();
+    control.emitter.emit('framenavigated', widget);
+    control.emitter.emit('filechooser');
+    await expect(done).rejects.toThrow('not in the page when the upload was armed');
+    expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it('refuses a frame added after arming at the address of a frame with no origin of its own', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const sandboxed = fakeFrame('https://widget.example/upload', main, 'null');
+    const control = fixture([main, sandboxed], fakeFrame('https://widget.example/upload', main));
+    await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toThrow(
+      'not in the page when the upload was armed',
+    );
+    expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it('delivers files to an armed document with no origin of its own that moved within itself', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const embedded = fakeFrame('data:text/html,<input type=file>', main);
+    const control = fixture([main, embedded], embedded);
+    const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
+    embedded.url = () => 'data:text/html,<input type=file>#details';
+    control.emitter.emit('framenavigated', embedded);
+    control.emitter.emit('filechooser');
+    await done;
+    expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
+  });
+
+  it('refuses an armed frame that loaded another document at the same address', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const sandboxed = fakeFrame('https://widget.example/upload', main, 'null');
+    const control = fixture([main, sandboxed], sandboxed);
+    const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
+    sandboxed.origin = 'https://widget.example';
+    sandboxed.document = randomUUID();
+    control.emitter.emit('framenavigated', sandboxed);
+    control.emitter.emit('filechooser');
+    await expect(done).rejects.toThrow('not in the page when the upload was armed');
+    expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it('delivers files to a document with no origin of its own that was in the page when armed', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const sandboxed = fakeFrame('https://app.example/form', main, 'null');
+    const control = fixture([main, sandboxed], sandboxed);
+    await uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] });
+    expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
+    expect(mocks.document).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another page of the armed origin', (main: FakeFrame) => [main], () => fakeFrame('https://app.example/next')],
+    [
+      'a frame embedded when the upload was armed',
+      (main: FakeFrame) => [main, fakeFrame('https://widget.example/upload', main)],
+      (main: FakeFrame) => fakeFrame('https://widget.example/upload', main),
+    ],
+    [
+      'a blank frame of the armed document',
+      (main: FakeFrame) => [main],
+      (main: FakeFrame) => fakeFrame('about:blank', main, 'https://app.example'),
+    ],
+  ])('delivers files to %s', async (_name, frames, owner) => {
+    const main = fakeFrame('https://app.example/form');
+    const control = fixture(frames(main), owner(main));
+    await uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] });
+    expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
   });
 
   it('cancels the armed chooser immediately when the click fails', async () => {

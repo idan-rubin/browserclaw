@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CookieData } from '../types.js';
 
-import { cookiesSetManyViaPlaywright, storageGetViaPlaywright } from './index.js';
+import {
+  cookiesSetManyViaPlaywright,
+  storageClearViaPlaywright,
+  storageGetViaPlaywright,
+  storageSetViaPlaywright,
+} from './index.js';
 
 const { getPage } = vi.hoisted(() => ({ getPage: vi.fn() }));
 vi.mock('../connection.js', () => ({ getPageForTargetId: getPage, ensurePageState: vi.fn() }));
@@ -34,6 +39,45 @@ describe('storage key preservation', () => {
       expect(result.values.normal).toBe('control');
       expect(Object.getPrototypeOf(result.values)).toBe(Object.prototype);
     }
+  });
+});
+
+describe('storage deadlines', () => {
+  const cdpUrl = 'http://localhost:9222';
+  const calls = [
+    ['read', (timeoutMs?: number) => storageGetViaPlaywright({ cdpUrl, kind: 'local', timeoutMs })],
+    [
+      'write',
+      (timeoutMs?: number) => storageSetViaPlaywright({ cdpUrl, kind: 'local', key: 'k', value: 'v', timeoutMs }),
+    ],
+    ['clear', (timeoutMs?: number) => storageClearViaPlaywright({ cdpUrl, kind: 'session', timeoutMs })],
+  ] as const;
+
+  afterEach(() => vi.useRealTimers());
+
+  it.each(calls)('stops waiting for a %s the page never answers', async (_name, call) => {
+    vi.useFakeTimers();
+    getPage.mockResolvedValue({ evaluate: () => new Promise(() => undefined) });
+    const byDefault = expect(call()).rejects.toMatchObject({
+      name: 'TimeoutError',
+      message: 'Timeout 8000ms exceeded.',
+    });
+    const shortened = expect(call(500)).rejects.toMatchObject({
+      name: 'TimeoutError',
+      message: 'Timeout 500ms exceeded.',
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await shortened;
+    await vi.advanceTimersByTimeAsync(7500);
+    await byDefault;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(calls)('returns a %s the page answers in time', async (_name, call) => {
+    vi.useFakeTimers();
+    getPage.mockResolvedValue({ evaluate: () => Promise.resolve([]) });
+    await call();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

@@ -61,7 +61,9 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
     expect(result.snapshot).toContain('Data frame');
     expect(result.snapshot).toContain('Blob frame');
     expect((await target.screenshot()).subarray(1, 4).toString()).toBe('PNG');
-    expect((await target.pdf()).subarray(0, 5).toString()).toBe('%PDF-');
+    const pdf = await target.pdf();
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf.subarray(-16).toString()).toContain('%%EOF');
   });
 
   it('captures a page with an embedded Chromium PDF viewer', async () => {
@@ -99,6 +101,42 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
     for (const capture of [() => target.snapshot(), () => target.screenshot(), () => target.pdf()]) {
       await expect(capture()).rejects.toMatchObject({ name: 'InvalidBrowserNavigationUrlError' });
     }
+  });
+
+  it('caps the PDF it returns and keeps page storage calls working', async () => {
+    await page.route('http://localhost/app', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<p>Report</p>' }),
+    );
+    await page.goto('http://localhost/app');
+    const target = new CrawlPage('test', 'target', { allowedHostnames: ['localhost'] });
+    await expect(target.pdf({ maxBytes: 16 })).rejects.toThrow('over the 16 byte limit');
+    const pdf = await target.pdf();
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf.subarray(-16).toString()).toContain('%%EOF');
+    await target.storageSet('local', 'plan', 'monthly', { timeoutMs: 5000 });
+    expect(await target.storageGet('local', 'plan', { timeoutMs: 5000 })).toEqual({ plan: 'monthly' });
+    await target.storageClear('local', { timeoutMs: 5000 });
+    expect(await target.storageGet('local')).toEqual({});
+  });
+
+  it('keeps typed text out of the error when the field goes away mid-action', async () => {
+    await page.setContent('<iframe srcdoc="<input aria-label=Code>"></iframe>');
+    const field = page.frameLocator('iframe').getByLabel('Code');
+    await field.waitFor();
+    const target = new CrawlPage('test', 'target');
+    const { refs } = await target.snapshot({ interactive: true, compact: true });
+    const ref = Object.entries(refs).find(([, info]) => info.role === 'textbox')?.[0] ?? '';
+    await field.evaluate((input: HTMLInputElement) => {
+      input.disabled = true;
+    });
+    const pending = target.type(ref, 'hunter2-secret', { timeoutMs: 5000 }).catch((err: unknown) => err);
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      document.querySelector('iframe')?.remove();
+    });
+    const error = await pending;
+    expect(error).toBeInstanceOf(Error);
+    expect(`${(error as Error).message}\n${String((error as Error).stack)}`).not.toMatch(/hunter2-secret|Call log/);
   });
 
   it('cancels a waiting click without disconnecting another tab', async () => {
