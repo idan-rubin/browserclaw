@@ -1,5 +1,6 @@
 import type { BrowserContext } from 'playwright-core';
 
+import { withPageDocumentRead } from '../capture/document-read.js';
 import { getPageForTargetId, ensurePageState } from '../connection.js';
 import { interactionDeadline, raceDeadline } from '../ref-resolver.js';
 import type { CookieData, StorageKind, SsrfPolicy } from '../types.js';
@@ -13,7 +14,7 @@ export async function cookiesGetViaPlaywright(opts: {
 }): Promise<{ cookies: Awaited<ReturnType<BrowserContext['cookies']>> }> {
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  return { cookies: await page.context().cookies() };
+  return withPageDocumentRead({ ...opts, page, run: async () => ({ cookies: await page.context().cookies() }) });
 }
 
 export async function cookiesSetViaPlaywright(opts: {
@@ -104,28 +105,41 @@ export async function storageGetViaPlaywright(opts: {
 }): Promise<{ values: Record<string, string> }> {
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  const entries = await raceDeadline(
-    page.evaluate(
-      ({ kind, key }: { kind: string; key?: string }): [string, string][] => {
-        const store = kind === 'session' ? window.sessionStorage : window.localStorage;
-        if (key !== undefined && key !== '') {
-          const value = store.getItem(key);
-          return value === null ? [] : [[key, value]];
-        }
-        const out: [string, string][] = [];
-        for (let i = 0; i < store.length; i++) {
-          const k = store.key(i);
-          if (k === null) continue;
-          const v = store.getItem(k);
-          if (v !== null) out.push([k, v]);
-        }
-        return out;
-      },
-      { kind: opts.kind, key: opts.key },
-    ),
-    interactionDeadline(opts.timeoutMs),
-  );
-  return { values: Object.fromEntries(entries) };
+  const deadline = interactionDeadline(opts.timeoutMs);
+  const controller = new AbortController();
+  try {
+    const entries = await raceDeadline(
+      withPageDocumentRead({
+        page,
+        cdpUrl: opts.cdpUrl,
+        ssrfPolicy: opts.ssrfPolicy,
+        signal: controller.signal,
+        run: () =>
+          page.evaluate(
+            ({ kind, key }: { kind: string; key?: string }): [string, string][] => {
+              const store = kind === 'session' ? window.sessionStorage : window.localStorage;
+              if (key !== undefined && key !== '') {
+                const value = store.getItem(key);
+                return value === null ? [] : [[key, value]];
+              }
+              const out: [string, string][] = [];
+              for (let i = 0; i < store.length; i++) {
+                const k = store.key(i);
+                if (k === null) continue;
+                const v = store.getItem(k);
+                if (v !== null) out.push([k, v]);
+              }
+              return out;
+            },
+            { kind: opts.kind, key: opts.key },
+          ),
+      }),
+      deadline,
+    );
+    return { values: Object.fromEntries(entries) };
+  } finally {
+    controller.abort();
+  }
 }
 
 export async function storageSetViaPlaywright(opts: {

@@ -273,3 +273,24 @@ describe('in-flight requests and popups for actions', () => {
     ]);
   });
 });
+
+it('preserves a newly committed child when the old session reports its swap late', () => {
+  const { log, attach } = fixture();
+  const send = (method: string, params: Record<string, unknown>, sessionId = 'main') =>
+    log.receive({ sessionId, method, params });
+  send('Page.frameNavigated', { frame: { id: 'tab', url: 'https://top.test/', loaderId: 'top' } });
+  attach('child', 'iframe', 'sub', 'main');
+  send(
+    'Page.frameNavigated',
+    { frame: { id: 'sub', parentId: 'tab', url: 'https://child.test/', loaderId: 'subdoc' } },
+    'child',
+  );
+  send('Page.frameDetached', { frameId: 'sub', reason: 'swap' });
+  send('Runtime.executionContextCreated', { context: { id: 1, auxData: { frameId: 'sub' } } }, 'child');
+  expect(send('Runtime.consoleAPICalled', { executionContextId: 1 }, 'child')?.source).toEqual([
+    'https://top.test',
+    'https://child.test',
+  ]);
+  send('Page.frameDetached', { frameId: 'sub', reason: 'remove' });
+  expect(send('Page.javascriptDialogOpening', { frameId: 'sub' }, 'child')?.source).toBeUndefined();
+});

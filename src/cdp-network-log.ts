@@ -1,5 +1,7 @@
 import type { Browser } from 'playwright-core';
 
+import type { FrameTree } from './cdp-history.js';
+import { observe, PageSources, SessionSources, type Observation } from './observation-source.js';
 import type { ActionPopup, NetworkRequest, PageState } from './types.js';
 import { truncateUtf16Safe } from './utf16.js';
 
@@ -22,7 +24,11 @@ interface PendingPopup {
   url: string;
 }
 
+export type ReadFrameTree = (session: string, receive: (tree: FrameTree | undefined) => void) => () => void;
+
 interface TargetLog {
+  readTree?: ReadFrameTree;
+  sources: PageSources;
   targetId: string;
   sessionId: string;
   state: Pick<PageState, 'requests' | 'nextRequestId'>;
@@ -46,6 +52,25 @@ const POPUP_PAIRING_WINDOW_MS = 1000;
 
 const pendingByState = new WeakMap<PageState, Map<string, NetworkRequest>>();
 const logByState = new WeakMap<PageState, { log: TargetLog; isOpen: (targetId: string) => boolean }>();
+
+export function documentReader(state: PageState | undefined) {
+  const log = state && logByState.get(state)?.log;
+  const read = log?.readTree;
+  if (!log || !read) return undefined;
+  return async (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    let cancel: (() => void) | undefined;
+    try {
+      return await new Promise<FrameTree | undefined>((resolve) => {
+        cancel = read(log.sessionId, resolve);
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+    } finally {
+      if (cancel) signal.removeEventListener('abort', cancel);
+      signal.throwIfAborted();
+    }
+  };
+}
 
 // Playwright waits for a main-frame commit even when Chromium traverses only a child frame.
 export function watchFrameHistory(state: PageState) {
@@ -103,9 +128,7 @@ export function pendingRequestsForState(
 ): readonly { method: string; url: string; resourceType: string; startedAt: number }[] {
   const entry = logByState.get(state);
   if (!entry) return [];
-  return [...entry.log.inFlight.values()]
-    .sort((a, b) => a.startedAt - b.startedAt)
-    .map(({ method, url, resourceType, startedAt }) => ({ method, url, resourceType, startedAt }));
+  return [...entry.log.inFlight.values()].sort((a, b) => a.startedAt - b.startedAt);
 }
 
 /** Where a page's popup record stands, so an action can read only what it opened. */
@@ -201,10 +224,10 @@ const OBSERVED_METHODS = new Set([
 ]);
 
 /** Observe Chromium's existing Playwright sessions without creating remote request handles. */
-export function createCdpNetworkLog() {
+export function createCdpNetworkLog(readTree?: ReadFrameTree) {
   const targets = new Map<string, TargetLog>();
   const frameTargets = new Map<string, TargetLog>();
-  const sessions = new Map<string, { log: TargetLog; parent?: string; targetId: string }>();
+  const sessions = new Map<string, { log: TargetLog; sources: SessionSources; parent?: string; targetId: string }>();
   const isOpen = (targetId: string): boolean => targets.has(targetId);
 
   const dropInFlight = (log: TargetLog, drop: (request: InFlightRequest) => boolean): void => {
@@ -274,7 +297,11 @@ export function createCdpNetworkLog() {
     const targetId = info?.targetId;
     if (typeof id !== 'string' || !id || typeof targetId !== 'string' || !targetId) return;
     if (info.type === 'page' && !targets.has(targetId)) {
+      const openerId = optionalString(info.openerId);
+      const opener = openerId === undefined ? undefined : (targets.get(openerId) ?? frameTargets.get(openerId));
       const log: TargetLog = {
+        readTree,
+        sources: new PageSources(targetId, info, opener?.sources),
         targetId,
         sessionId: id,
         state: { requests: [], nextRequestId: 0 },
@@ -289,9 +316,7 @@ export function createCdpNetworkLog() {
         dispositions: [],
       };
       targets.set(targetId, log);
-      sessions.set(id, { log, targetId });
-      const openerId = optionalString(info.openerId);
-      const opener = openerId === undefined ? undefined : (targets.get(openerId) ?? frameTargets.get(openerId));
+      sessions.set(id, { log, targetId, sources: new SessionSources(log.sources) });
       const url = optionalString(info.url);
       if (opener) {
         const open = takeRecent(opener.pendingOpens, url);
@@ -307,7 +332,12 @@ export function createCdpNetworkLog() {
     } else if ((info.type === 'iframe' || info.type === 'worker') && typeof sessionId === 'string') {
       const parent = sessions.get(sessionId);
       if (parent) {
-        sessions.set(id, { log: parent.log, parent: sessionId, targetId });
+        sessions.set(id, {
+          log: parent.log,
+          sources: new SessionSources(parent.log.sources, info.type === 'worker', parent.sources, info.parentFrameId),
+          parent: sessionId,
+          targetId,
+        });
         if (info.type === 'iframe') frameTargets.set(targetId, parent.log);
       }
     }
@@ -357,9 +387,13 @@ export function createCdpNetworkLog() {
   }
 
   return {
-    receive(message: Record<string, unknown>): void {
+    receive(message: Record<string, unknown>): Observation | undefined {
       const { method, sessionId } = message;
-      if (typeof method !== 'string' || !OBSERVED_METHODS.has(method)) return;
+      const session = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined;
+      if (typeof method !== 'string') {
+        if (session) session.sources.tree(record(message.result)?.frameTree);
+        return;
+      }
       const params = record(message.params);
       if (!params) return;
       if (method === 'Target.attachedToTarget') {
@@ -370,8 +404,10 @@ export function createCdpNetworkLog() {
         if (typeof params.sessionId === 'string') detach(params.sessionId);
         return;
       }
-      const log = typeof sessionId === 'string' ? sessions.get(sessionId)?.log : undefined;
-      if (!log || typeof sessionId !== 'string') return;
+      if (!session || typeof sessionId !== 'string') return;
+      const observation = session.sources.receive(method, params, sessionId);
+      if (!OBSERVED_METHODS.has(method)) return observation;
+      const log = session.log;
       if (method.startsWith('Page.')) {
         page(method, params, sessionId, log);
         return;
@@ -398,20 +434,26 @@ export function createCdpNetworkLog() {
           url: request.url,
           resourceType: resourceType(params.type),
         };
-        log.state.requests.push(row);
+        log.state.requests.push(observe(row, observation?.source));
         log.pending.set(id, row);
         log.requestKeys.set(row, id);
         log.lastActivityAt = Date.now();
         log.inFlight.delete(id);
-        log.inFlight.set(id, {
-          method: row.method,
-          url: row.url,
-          resourceType: row.resourceType,
-          sessionId,
-          frameId: optionalString(params.frameId),
-          loaderId: optionalString(params.loaderId),
-          startedAt: Date.now(),
-        });
+        log.inFlight.set(
+          id,
+          observe(
+            {
+              method: row.method,
+              url: row.url,
+              resourceType: row.resourceType,
+              sessionId,
+              frameId: optionalString(params.frameId),
+              loaderId: optionalString(params.loaderId),
+              startedAt: Date.now(),
+            },
+            observation?.source,
+          ),
+        );
         if (log.inFlight.size > MAX_IN_FLIGHT) {
           const oldest = log.inFlight.keys().next().value;
           if (oldest !== undefined) log.inFlight.delete(oldest);
@@ -436,6 +478,7 @@ export function createCdpNetworkLog() {
         log.pending.delete(id);
         if (log.inFlight.delete(id)) log.lastActivityAt = Date.now();
       }
+      return observation;
     },
     bind(targetId: string, state: PageState): void {
       const log = targets.get(targetId);

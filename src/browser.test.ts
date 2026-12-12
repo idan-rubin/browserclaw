@@ -117,11 +117,19 @@ it('shows only the CDP origin when an endpoint is unreachable', async () => {
 it('preserves a permissive handle policy through storage, activity, and emulation lookups', async () => {
   const policy = { dangerouslyAllowPrivateNetwork: true };
   const context = {
+    newCDPSession: () =>
+      Promise.resolve({
+        send: () => Promise.resolve({ frameTree: { frame: { loaderId: 'doc', url: 'http://127.0.0.1/' } } }),
+        detach: () => Promise.resolve(),
+      }),
     cookies: vi.fn().mockResolvedValue([]),
     setOffline: vi.fn().mockResolvedValue(undefined),
   };
   const page = {
     on: vi.fn(),
+    off: vi.fn(),
+    url: () => 'http://127.0.0.1/',
+    mainFrame: () => ({ isDetached: () => false }),
     context: () => context,
     evaluate: vi.fn().mockResolvedValue([]),
   } as unknown as Page;

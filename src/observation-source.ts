@@ -1,0 +1,226 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+type Source = readonly string[] | undefined;
+type Fields = Record<string, unknown>;
+interface FrameSource {
+  owner: symbol;
+  parentId?: string;
+  loaderId?: string;
+  source: Source;
+}
+
+export interface Observation {
+  kind: 'console' | 'error' | 'dialog' | 'request' | 'response';
+  source: Source;
+  responseSource?: Source;
+}
+
+const context = new AsyncLocalStorage<Observation>();
+const sources = new WeakMap<object, Source>();
+
+export function dispatchObservation<T>(source: Observation | undefined, dispatch: () => T): T {
+  return source ? context.run(source, dispatch) : dispatch();
+}
+
+export function currentSource(kind: Observation['kind']): Source {
+  const event = context.getStore();
+  return event?.kind === kind ? event.source : kind === 'response' ? event?.responseSource : undefined;
+}
+
+export function observe<T extends object>(row: T, source: Source): T {
+  sources.set(row, source);
+  return row;
+}
+
+export function sourceOf(row: object): Source {
+  return sources.get(row);
+}
+
+function field(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function fields(value: unknown): Fields | undefined {
+  return typeof value === 'object' && value !== null ? (value as Fields) : undefined;
+}
+
+function origin(value: unknown) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return;
+  const url = new URL(value);
+  return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : undefined;
+}
+
+function add(source: Source, url: string | undefined): Source {
+  return source && url !== undefined && !source.includes(url) ? [...source, url] : source;
+}
+
+function remember(map: Map<string, Source>, key: string, source: Source) {
+  map.delete(key);
+  map.set(key, source);
+  if (map.size > 500) {
+    const oldest = map.keys().next();
+    if (oldest.done !== true) map.delete(oldest.value);
+  }
+}
+
+// Adapted from OpenClaw's createCdpObservationSources.
+export class PageSources {
+  readonly frames = new Map<string, FrameSource>();
+  readonly loaders = new Map<string, Source>();
+  readonly requests = new Map<string, Source>();
+  source: Source;
+
+  constructor(
+    public main: string,
+    info: Fields,
+    opener?: PageSources,
+  ) {
+    const url = origin(info.url);
+    this.source =
+      url !== undefined
+        ? [url]
+        : field(info.openerId) !== undefined
+          ? opener?.frames.get(field(info.openerFrameId) ?? '')?.source
+          : info.url === 'about:blank'
+            ? ['about:blank']
+            : undefined;
+  }
+
+  remove(id: string) {
+    if (id === this.main) this.source = undefined;
+    this.frames.delete(id);
+    for (const [child, frame] of this.frames) if (frame.parentId === id) this.remove(child);
+  }
+}
+
+export class SessionSources {
+  private readonly owner = Symbol();
+  private readonly root: boolean;
+  private readonly contexts = new Map<number, Source>();
+  private readonly workerSource: Source;
+
+  constructor(
+    private readonly page: PageSources,
+    private readonly worker = false,
+    parent?: SessionSources,
+    parentFrame?: unknown,
+  ) {
+    this.root = parent === undefined;
+    this.workerSource =
+      parent?.worker === true ? parent.workerSource : page.frames.get(field(parentFrame) ?? '')?.source;
+  }
+
+  private frame(frame?: Fields) {
+    const id = field(frame?.id);
+    if (id === undefined || !frame) return;
+    const page = this.page;
+    const parentId = field(frame.parentId);
+    const loaderId = field(frame.loaderId);
+    const url = origin(frame.securityOrigin) ?? origin(frame.url);
+    const previous = page.frames.get(id);
+    const main = this.root && parentId === undefined;
+    if (main) page.main = id;
+    let source: Source;
+    if (loaderId !== undefined && page.loaders.has(loaderId)) source = add(page.loaders.get(loaderId), url);
+    else if (main) {
+      if (url !== undefined) source = [url];
+      else if (!previous) source = page.source;
+      else if (loaderId !== undefined && previous.loaderId === loaderId) source = previous.source;
+    } else if (url !== undefined) source = add(page.source, url);
+    else source = parentId !== undefined ? page.frames.get(parentId)?.source : this.workerSource;
+    if (main) page.source = source;
+    page.frames.set(id, { owner: this.owner, parentId, loaderId, source });
+    if (loaderId !== undefined) remember(page.loaders, loaderId, source);
+  }
+
+  tree(value: unknown) {
+    const tree = fields(value);
+    if (!tree) return;
+    this.frame(fields(tree.frame));
+    if (Array.isArray(tree.childFrames)) for (const child of tree.childFrames) this.tree(child);
+  }
+
+  receive(method: string, params: Fields, session: string): Observation | undefined {
+    const page = this.page;
+    switch (method) {
+      case 'Page.frameNavigated':
+        this.frame(fields(params.frame));
+        break;
+      case 'Page.frameDetached':
+        // A swap from the old renderer can arrive after the new renderer commits.
+        if (
+          typeof params.frameId === 'string' &&
+          (params.reason !== 'swap' || page.frames.get(params.frameId)?.owner === this.owner)
+        )
+          page.remove(params.frameId);
+        break;
+      case 'Runtime.executionContextCreated': {
+        const ctx = fields(params.context);
+        if (typeof ctx?.id !== 'number') break;
+        const id = field(fields(ctx.auxData)?.frameId);
+        const source = this.worker
+          ? this.workerSource
+          : id === page.main
+            ? page.source
+            : id !== undefined
+              ? page.frames.get(id)?.source
+              : undefined;
+        this.contexts.set(ctx.id, add(source, origin(ctx.origin)));
+        break;
+      }
+      case 'Runtime.executionContextDestroyed':
+        if (typeof params.executionContextId === 'number') this.contexts.delete(params.executionContextId);
+        break;
+      case 'Runtime.executionContextsCleared':
+        this.contexts.clear();
+        break;
+      case 'Runtime.consoleAPICalled':
+      case 'Runtime.exceptionThrown': {
+        const error = method === 'Runtime.exceptionThrown';
+        const id = error ? fields(params.exceptionDetails)?.executionContextId : params.executionContextId;
+        return {
+          kind: error ? 'error' : 'console',
+          source: typeof id === 'number' ? this.contexts.get(id) : undefined,
+        };
+      }
+      case 'Page.javascriptDialogOpening':
+        return {
+          kind: 'dialog',
+          source: add(page.frames.get(field(params.frameId) ?? '')?.source, origin(params.url)),
+        };
+      case 'Network.requestWillBeSent': {
+        const loader = field(params.loaderId);
+        const key = field(params.requestId) !== undefined ? session + ':' + String(params.requestId) : undefined;
+        const previous = key !== undefined ? page.requests.get(key) : undefined;
+        let source: Source;
+        if (params.type === 'Document') {
+          const url = origin(fields(params.request)?.url);
+          if (params.redirectResponse !== undefined) source = add(previous, url);
+          else if (url !== undefined) source = params.frameId === page.main ? [url] : add(page.source, url);
+          if (loader !== undefined) remember(page.loaders, loader, source);
+        } else source = this.worker ? this.workerSource : loader !== undefined ? page.loaders.get(loader) : undefined;
+        if (key !== undefined) {
+          let combined = source;
+          if (page.requests.has(key))
+            combined = previous && source ? [...new Set([...previous, ...source])] : undefined;
+          remember(page.requests, key, combined);
+        }
+        return {
+          kind: 'request',
+          source,
+          responseSource: params.redirectResponse !== undefined ? previous : undefined,
+        };
+      }
+      case 'Network.responseReceived':
+      case 'Log.entryAdded': {
+        const log = method === 'Log.entryAdded';
+        const id = field(log ? fields(params.entry)?.networkRequestId : params.requestId);
+        return {
+          kind: log ? 'console' : 'response',
+          source: id !== undefined ? page.requests.get(session + ':' + id) : undefined,
+        };
+      }
+    }
+    return undefined;
+  }
+}

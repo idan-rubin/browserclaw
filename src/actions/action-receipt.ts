@@ -7,6 +7,7 @@ import {
   popupsForState,
   type PopupMark,
 } from '../cdp-network-log.js';
+import { filterObservations, type ObservationPolicy } from '../observation-policy.js';
 import { dialogsSince, getPageState } from '../page-utils.js';
 import type { ActionReceipt } from '../types.js';
 
@@ -24,7 +25,10 @@ export interface ActionReceiptRecorder {
 
 // Adapted from ego lite (MIT): src/page-model.ts
 /** Start recording popups, dialogs and (optionally) unarmed file choosers for one action on `page`. */
-export function recordActionReceipt(page: Page, opts: { fileChooser?: string } = {}): ActionReceiptRecorder {
+export function recordActionReceipt(
+  page: Page,
+  opts: ObservationPolicy & { fileChooser?: string },
+): ActionReceiptRecorder {
   // Every page an action resolves already has its state; without one there is nothing recorded to read.
   const state = getPageState(page);
   const popupMark: PopupMark | undefined = state ? popupMarkForState(state) : undefined;
@@ -40,7 +44,15 @@ export function recordActionReceipt(page: Page, opts: { fileChooser?: string } =
       discardUnpairedPopupsSince(state, popupMark);
       const fileChoosers = chooser?.stop() ?? [];
       const popups = popupsForState(state, popupMark);
-      const dialogs = dialogsSince(state, dialogSeq);
+      const recorded = dialogsSince(state, dialogSeq);
+      const dialogs = recorded.length
+        ? (await filterObservations(recorded, opts)).map(({ type, message, handled, by }) => ({
+            type,
+            message,
+            handled,
+            by,
+          }))
+        : [];
       return {
         ...(popups.length > 0 ? { popups } : {}),
         ...(dialogs.length > 0 ? { dialogs } : {}),

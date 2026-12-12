@@ -28,7 +28,7 @@ export async function runGuardedInput(
     };
   });
   opts.signal?.addEventListener('abort', onAbort, { once: true });
-  const receipt = recordActionReceipt(page, { fileChooser: opts.fileChooser });
+  const receipt = recordActionReceipt(page, opts);
   try {
     // Mouse/keyboard dispatch cannot be undone; retain the request guard until native work settles.
     await assertInteractionNavigationCompletedSafely({

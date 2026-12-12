@@ -524,7 +524,7 @@ The trace path follows the same rule as download paths: see [Output directories]
 
 ### Response Body
 
-Intercept a network response and read its body.
+Intercept a network response and read its body. Both `responseBody()` and `waitForRequest()` reject a match if BrowserClaw cannot identify its source document or the navigation policy blocks that document.
 
 ```typescript
 const resp = await page.responseBody('/api/data');
@@ -561,10 +561,10 @@ Without a selector, `text()` tries the first `article`, then the first `main`, u
 
 ## Activity Monitoring
 
-Console messages, errors, and network requests are buffered automatically.
+Console messages, errors, and network requests are buffered automatically. BrowserClaw checks their source documents against the current navigation policy when you read them, even after a frame closes. Entries with blocked or unknown sources are omitted. The same rule applies to dialogs in action receipts. Clearing a buffer removes all its entries.
 
 ```typescript
-const logs = await page.consoleLogs(); // all messages
+const logs = await page.consoleLogs(); // all allowed messages
 const errors = await page.consoleLogs({ level: 'error' }); // errors only
 const recent = await page.consoleLogs({ clear: true }); // read and clear buffer
 const pageErrors = await page.pageErrors(); // uncaught exceptions
@@ -573,6 +573,8 @@ const fresh = await page.networkRequests({ clear: true }); // read and clear buf
 ```
 
 ## Storage
+
+BrowserClaw checks the main document before and after `cookies()` and `storageGet()`. If it changes, even on a same-URL reload, retry the read on the intended document. Cookies still cover the browser context.
 
 ```typescript
 // Cookies

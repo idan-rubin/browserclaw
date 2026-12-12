@@ -1,4 +1,7 @@
 interface Frame {
+  url?: string;
+  urlFragment?: string;
+  unreachableUrl?: string;
   id: string;
   loaderId: string;
   parentId?: string;

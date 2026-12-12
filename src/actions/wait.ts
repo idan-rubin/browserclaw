@@ -5,6 +5,7 @@ import type { Frame, JSHandle } from 'playwright-core';
 import { pendingRequestsForState } from '../cdp-network-log.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, resolveBoundedDelayMs } from '../connection.js';
 import { LoadStateTimeoutError } from '../errors.js';
+import { filterObservations, type ObservationPolicy } from '../observation-policy.js';
 import { describeUrlForError } from '../security.js';
 import type { PageState, SsrfPolicy, WaitOptions } from '../types.js';
 
@@ -43,17 +44,18 @@ function urlWaitTimeoutError(
 }
 
 // Adapted from ego lite (MIT): src/driver/page-waits.ts
-function loadStateTimeoutError(
+async function loadStateTimeoutError(
+  opts: ObservationPolicy,
   state: PageState,
   loadState: NonNullable<WaitOptions['loadState']>,
   readyState: string,
   timeoutMs: number,
   cause: unknown,
-): LoadStateTimeoutError {
+): Promise<LoadStateTimeoutError> {
   const now = Date.now();
-  const pendingRequests = pendingRequestsForState(state)
-    .slice(0, MAX_REPORTED_PENDING_REQUESTS)
-    .map(({ method, url, resourceType, startedAt }) => ({ method, url, resourceType, ageMs: now - startedAt }));
+  const pendingRequests = (
+    await filterObservations(pendingRequestsForState(state).slice(0, MAX_REPORTED_PENDING_REQUESTS), opts)
+  ).map(({ method, url, resourceType, startedAt }) => ({ method, url, resourceType, ageMs: now - startedAt }));
   const listed = pendingRequests
     .slice(0, 5)
     .map(
@@ -233,7 +235,7 @@ export async function waitForViaPlaywright(
             }),
           ]);
           clearTimeout(timer);
-          throw loadStateTimeoutError(state, loadState, readyState, totalTimeout, error);
+          throw await loadStateTimeoutError(opts, state, loadState, readyState, totalTimeout, error);
         }
       });
     }

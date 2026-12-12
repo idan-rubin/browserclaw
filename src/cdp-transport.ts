@@ -2,9 +2,10 @@ import { chromium, type Browser, type ConnectOverCDPTransport } from 'playwright
 
 import { createPopupFence } from './actions/popup-fence.js';
 import { createHistoryRestore, type FrameTree } from './cdp-history.js';
-import { cdpNetworkLogs, createCdpNetworkLog } from './cdp-network-log.js';
+import { cdpNetworkLogs, createCdpNetworkLog, type ReadFrameTree } from './cdp-network-log.js';
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
+import { dispatchObservation, type Observation } from './observation-source.js';
 import { isLocalWsl2Browser, windowsDownloadPath } from './wsl-downloads.js';
 
 const MAX_DIAGNOSTIC_TARGETS = 3;
@@ -52,7 +53,6 @@ export async function connectOverPinnedCdp(
       redirected = true;
     },
   });
-  const networkLog = createCdpNetworkLog();
   const directWsl =
     !redirected &&
     isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.advertisedUrl ?? endpoint.url, socket.url);
@@ -60,7 +60,7 @@ export async function connectOverPinnedCdp(
   let queuedSend: Promise<void> | undefined;
   let onMessage: ConnectOverCDPTransport['onmessage'];
   let onClose: ConnectOverCDPTransport['onclose'];
-  const pending: object[] = [];
+  const pending: { message: object; source?: Observation; afterDispatch?: () => void }[] = [];
   let closeReason: string | undefined;
   let closeNotified = false;
   let nextInternalId = -10_000;
@@ -96,16 +96,16 @@ export async function connectOverPinnedCdp(
       onClose(closeReason);
     });
   };
-  const scheduleMessage = (message: object, afterDispatch?: () => void): void => {
+  const scheduleMessage = (message: object, source?: Observation, afterDispatch?: () => void): void => {
     setImmediate(() => {
       if (closeReason !== undefined) return;
       if (!onMessage) {
-        pending.push(message);
+        pending.push({ message, source, afterDispatch });
         return;
       }
       try {
         const dispatch = onMessage as (message: object) => unknown;
-        void Promise.resolve(dispatch(message)).catch((error: unknown) => {
+        void Promise.resolve(dispatchObservation(source, () => dispatch(message))).catch((error: unknown) => {
           close(error instanceof Error ? error.message : String(error));
         });
       } catch (error) {
@@ -115,13 +115,14 @@ export async function connectOverPinnedCdp(
     });
   };
   const deliver = (message: Record<string, unknown>): void => {
-    networkLog.receive(message);
+    const source = networkLog.receive(message);
     const detachedTarget =
       message.method === 'Target.detachedFromTarget' && typeof message.sessionId !== 'string'
         ? record(message.params)?.targetId
         : undefined;
     scheduleMessage(
       message,
+      source,
       typeof detachedTarget === 'string'
         ? () => {
             popupFence.delivered(detachedTarget);
@@ -201,7 +202,9 @@ export async function connectOverPinnedCdp(
     },
     set onmessage(handler) {
       onMessage = handler;
-      if (handler) for (const message of pending.splice(0)) scheduleMessage(message);
+      if (handler)
+        for (const { message, source, afterDispatch } of pending.splice(0))
+          scheduleMessage(message, source, afterDispatch);
     },
     get onclose() {
       return onClose;
@@ -240,21 +243,24 @@ export async function connectOverPinnedCdp(
         }
       }),
   });
+  const readTree: ReadFrameTree = (sessionId, receive) => {
+    if (closeReason !== undefined) throw new Error('CDP transport closed');
+    const id = sendInternal('Page.getFrameTree', {}, sessionId, (reply) => {
+      clearTimeout(timer);
+      receive(record(reply.result)?.frameTree as FrameTree | undefined);
+    });
+    const cancel = (): void => {
+      clearTimeout(timer);
+      if (internalReplies.delete(id)) receive(undefined);
+    };
+    const timer = setTimeout(cancel, 5000);
+    timer.unref();
+    return cancel;
+  };
+  const networkLog = createCdpNetworkLog(readTree);
   const restore = createHistoryRestore({
     emit: scheduleMessage,
-    readTree(sessionId, receive) {
-      const id = sendInternal('Page.getFrameTree', {}, sessionId, (reply) => {
-        clearTimeout(timer);
-        if (closeReason === undefined) receive(record(reply.result)?.frameTree as FrameTree | undefined);
-      });
-      const cancel = (): void => {
-        clearTimeout(timer);
-        if (internalReplies.delete(id)) receive(undefined);
-      };
-      const timer = setTimeout(cancel, 5000);
-      timer.unref();
-      return cancel;
-    },
+    readTree,
     resetRefs(sessionId, uniqueContextId) {
       sendInternal(
         'Runtime.evaluate',
