@@ -23,6 +23,14 @@ const SIGN_IN = `<!doctype html><title>sign in</title>
     });
   </script>`;
 
+const FRAMED_SIGN_IN = `<!doctype html><title>framed sign in</title>
+  <iframe src="/sign-in"></iframe>
+  <script>
+    addEventListener('pageshow', (event) => {
+      if (event.persisted) document.title = 'restored';
+    });
+  </script>`;
+
 describe.skipIf(realBrowserExecutable === undefined)(
   'a password page restored by going back (real Chromium through BrowserClaw)',
   () => {
@@ -33,6 +41,7 @@ describe.skipIf(realBrowserExecutable === undefined)(
     beforeAll(async () => {
       site = await startTestSite();
       site.page('/sign-in', SIGN_IN, { cacheable: true });
+      site.page('/framed-sign-in', FRAMED_SIGN_IN, { cacheable: true });
       site.page('/elsewhere', '<!doctype html><title>elsewhere</title><p>elsewhere</p>', { cacheable: true });
       ({ browser, stop } = await launchScratchBrowser());
     }, 60_000);
@@ -47,14 +56,25 @@ describe.skipIf(realBrowserExecutable === undefined)(
       ['aria refs', { mode: 'role', refsMode: 'aria' }],
       ['role', { mode: 'role' }],
     ];
-    const cases = modes.flatMap(([mode, options]) =>
-      (['the same site', 'another site'] as const).map((next) => ({ mode, options, next })),
+    const places = [
+      { where: 'a page', path: '/sign-in', field: 'document.querySelector("input")', modes },
+      {
+        where: 'a frame of a page',
+        path: '/framed-sign-in',
+        field: 'document.querySelector("iframe").contentDocument.querySelector("input")',
+        modes: modes.slice(0, 2),
+      },
+    ];
+    const cases = places.flatMap(({ modes: covered, ...place }) =>
+      covered.flatMap(([mode, options]) =>
+        (['the same site', 'another site'] as const).map((next) => ({ ...place, mode, options, next })),
+      ),
     );
 
     it.each(cases)(
-      'stays masked in a $mode snapshot after a snapshot of a page on $next, when the restored page shows the password',
-      async ({ options, next }) => {
-        const tab = await browser.open(`${site.origin}/sign-in`);
+      'stays masked in a $mode snapshot of $where after a snapshot of a page on $next, when the restored page shows the password',
+      async ({ path, field, options, next }) => {
+        const tab = await browser.open(`${site.origin}${path}`);
         try {
           expect((await tab.snapshot(options)).snapshot).not.toContain(SECRET);
 
@@ -63,9 +83,10 @@ describe.skipIf(realBrowserExecutable === undefined)(
 
           await tab.evaluate('() => { setTimeout(() => history.back(), 50); }');
           await expect
-            .poll(() => tab.evaluate('() => document.title').catch(() => undefined), { timeout: 10_000 })
-            .toBe('restored');
-          expect(await tab.evaluate('() => document.querySelector("input").type')).toBe('text');
+            .poll(() => tab.evaluate(`() => document.title + ' ' + ${field}.type`).catch(() => undefined), {
+              timeout: 10_000,
+            })
+            .toBe('restored text');
           const restored = (await tab.snapshot(options)).snapshot;
           expect(restored).not.toContain(SECRET);
           expect(restored).toContain('[redacted]');

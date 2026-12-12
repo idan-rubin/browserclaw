@@ -357,20 +357,17 @@ async function observeFieldSensitivity<T>(
             }),
         );
         const loaderId = documents.get(frame);
-        const known =
-          loaderId === undefined
-            ? []
-            : await Promise.all(
-                rememberedPasswordFields(fields, frame, loaderId).map(async (id) => {
-                  const objectId = await session
-                    .send('DOM.resolveNode', { backendNodeId: id, executionContextId, objectGroup: group })
-                    .then(({ object }) => object.objectId)
-                    .catch(() => undefined);
-                  // A field that no longer resolves has been freed by the browser.
-                  if (objectId === undefined) forgetPasswordField(fields, frame, loaderId, id);
-                  return objectId === undefined ? [] : [{ objectId }];
-                }),
-              );
+        const known = await Promise.all(
+          (loaderId === undefined ? [] : rememberedPasswordFields(fields, frame, loaderId)).map(async (id) => {
+            const objectId = await session
+              .send('DOM.resolveNode', { backendNodeId: id, executionContextId, objectGroup: group })
+              .then(({ object }) => object.objectId)
+              .catch(() => undefined);
+            // A field that no longer resolves has been freed by the browser.
+            if (objectId === undefined) forgetPasswordField(fields, frame, id);
+            return objectId === undefined ? [] : [{ objectId }];
+          }),
+        );
         const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
           executionContextId,
           functionDeclaration: OBSERVE_FIELDS,
