@@ -7,11 +7,11 @@ import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
   SENSITIVE_FIELD_SELECTOR,
-  UNMARKED_PASSWORD_FIELD_SELECTOR,
   type FieldDescriptor,
 } from './field-descriptor.js';
 import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
+import { markPasswordFields, remembersPasswordFields } from './password-field-memory.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
 import { SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
 
@@ -209,27 +209,6 @@ async function ordinaryFieldCount(
   }
 }
 
-// A frame that prints no field value is not observed, so an empty password field in it is marked here.
-async function markPasswordFields(frames: Frame[], timeoutMs: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      Promise.allSettled(
-        frames.map(async (frame) => {
-          await frame.locator(UNMARKED_PASSWORD_FIELD_SELECTOR).evaluateAll((fields, marker) => {
-            for (const field of fields) field.setAttribute(marker, '');
-          }, PASSWORD_FIELD_MARKER_ATTRIBUTE);
-        }),
-      ),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export async function takeRedactedAiSnapshotText(
   page: Page,
   timeoutMs: number,
@@ -294,9 +273,9 @@ export async function takeRedactedAiSnapshotText(
   };
   const known = fieldFramesByPage.get(page);
   const guarded = new Set(known?.url === page.url() ? page.frames().filter((frame) => known.frames.has(frame)) : []);
+  await markPasswordFields(page.frames().filter(remembersPasswordFields), remaining());
   const marked = async (text: string): Promise<string> => {
-    const unobserved = page.frames().filter((frame) => !guarded.has(frame));
-    if (showsField && unobserved.length > 0) await markPasswordFields(unobserved, remaining());
+    if (showsField) await markPasswordFields(page.frames(), remaining());
     return text;
   };
   for (let last = false; ; last = true) {

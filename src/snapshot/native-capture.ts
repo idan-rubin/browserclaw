@@ -37,12 +37,17 @@ export async function captureNativeRoleSnapshot(opts: {
             assertCurrent: opts.assertCurrent,
             run: async (rootBackendNodeId) => {
               await session.send('Accessibility.enable');
-              const nodes = await withStableFieldSensitivity(session, opts.remaining(), async () => {
-                const nodes = await readScopedAXNodes(session, rootBackendNodeId);
-                await redactSensitiveAXNodeValues(session, nodes);
-                await redactAXNodesInsideSensitiveField(session, nodes, rootBackendNodeId);
-                return nodes;
-              });
+              const nodes = await withStableFieldSensitivity(
+                session,
+                opts.remaining(),
+                async () => {
+                  const nodes = await readScopedAXNodes(session, rootBackendNodeId);
+                  await redactSensitiveAXNodeValues(session, nodes);
+                  await redactAXNodesInsideSensitiveField(session, nodes, rootBackendNodeId);
+                  return nodes;
+                },
+                opts.page,
+              );
               opts.assertCurrent();
               const captured = buildNativeRoleSnapshot(nodes, rootBackendNodeId, opts.options, opts.assignRef);
               const keep = opts.keep();

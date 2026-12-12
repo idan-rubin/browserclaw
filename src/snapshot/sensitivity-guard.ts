@@ -15,6 +15,7 @@ import {
   type ObservationTopology,
   type TopologyCache,
 } from './observation-session.js';
+import { markPasswordFields, remembersPasswordFields } from './password-field-memory.js';
 
 export class SnapshotFormChangedError extends Error {}
 
@@ -26,10 +27,13 @@ class SnapshotTreeChangedError extends SnapshotFormChangedError {
 
 interface SensitivityState {
   sensitivityChanged: boolean;
+  passwordFields: boolean;
 }
 
-async function retryChangedTree<T>(run: (state: SensitivityState) => Promise<T>): Promise<T> {
-  const state = { sensitivityChanged: false };
+async function retryChangedTree<T>(
+  run: (state: SensitivityState) => Promise<T>,
+  state: SensitivityState = { sensitivityChanged: false, passwordFields: false },
+): Promise<T> {
   try {
     return await run(state);
   } catch (error) {
@@ -132,6 +136,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
       for (const child of select(field, '*')) protectedNodes.add(child);
     }
   }
+  const passwordFields = roots.some(root => select(root, 'input[' + marker + ']').length > 0);
   let sensitivityChanged = false;
   let elementsAdded = false;
   const detached = new Set();
@@ -182,7 +187,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
       clearTimeout(timer);
       inspect(observer.takeRecords());
       observer.disconnect();
-      return { sensitivityChanged, elementsAdded, detached: detached.size };
+      return { sensitivityChanged, elementsAdded, detached: detached.size, passwordFields };
     }
   };
 }`;
@@ -244,8 +249,10 @@ async function observeFieldSensitivity<T>(
           sensitivityChanged: boolean;
           elementsAdded: boolean;
           detached: number;
+          passwordFields: boolean;
         };
         sensitivity.sensitivityChanged ||= flags.sensitivityChanged;
+        sensitivity.passwordFields ||= flags.passwordFields;
         state.elementsAdded ||= flags.elementsAdded;
         if (
           flags.detached > 0 &&
@@ -352,12 +359,22 @@ async function observeFieldSensitivity<T>(
   }
 }
 
-export function withStableFieldSensitivity<T>(
+export async function withStableFieldSensitivity<T>(
   session: CDPSession,
   timeoutMs: number,
   capture: () => Promise<T>,
+  page: Page,
 ): Promise<T> {
-  return retryChangedTree((state) => observeFieldSensitivity(session, state, timeoutMs, capture));
+  const deadline = performance.now() + timeoutMs;
+  const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
+  await markPasswordFields(page.frames().filter(remembersPasswordFields), remaining());
+  const state = { sensitivityChanged: false, passwordFields: false };
+  const result = await retryChangedTree(
+    (sensitivity) => observeFieldSensitivity(session, sensitivity, remaining(), capture),
+    state,
+  );
+  if (state.passwordFields) await markPasswordFields(page.frames(), remaining());
+  return result;
 }
 
 /** Playwright composes AI text from every frame, including frames in separate renderer processes. */

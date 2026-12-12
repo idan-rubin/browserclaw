@@ -3,6 +3,7 @@ import type { Locator, Page } from 'playwright-core';
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
 import { PASSWORD_FIELD_MARKER_ATTRIBUTE } from '../snapshot/field-descriptor.js';
+import { markPasswordFields } from '../snapshot/password-field-memory.js';
 
 const VERIFY_READS = 5;
 const VERIFY_INTERVAL_MS = 50;
@@ -67,7 +68,7 @@ function isRejected(outcome: FillOutcome): outcome is FieldValueOutcome {
  * Read a field's kind, type, value and maxlength. Undefined when the read fails or hits the deadline.
  * A password field is marked on the way, so its value stays masked if the page later shows it.
  */
-export async function readFieldState(
+async function readFieldState(
   locator: Locator,
   deadline: ActionDeadline,
   label: string,
@@ -101,6 +102,19 @@ export async function readFieldState(
     );
   }
   return undefined;
+}
+
+/** Read a field about to be typed into. A password field is remembered, so its value stays masked without its mark. */
+export async function readFieldBeforeEntry(
+  page: Page,
+  locator: Locator,
+  deadline: ActionDeadline,
+  label: string,
+  signal?: AbortSignal,
+): Promise<FieldState | undefined> {
+  const state = await readFieldState(locator, deadline, label, signal);
+  if (state?.type === 'password') await markPasswordFields(page.frames(), deadline.remaining());
+  return state;
 }
 
 async function settledOutcome(
@@ -185,7 +199,7 @@ export async function fillAndVerify(opts: {
   signal?: AbortSignal;
 }): Promise<void> {
   const { page, locator, text, label, deadline, signal } = opts;
-  const before = await readFieldState(locator, deadline, label, signal);
+  const before = await readFieldBeforeEntry(page, locator, deadline, label, signal);
   await locator.fill(text, { timeout: deadline.remaining(), signal });
   if (before === undefined || before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
   const first = await settledOutcome(locator, before, text, deadline, label, signal);
