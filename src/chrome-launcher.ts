@@ -207,13 +207,17 @@ function launchedCdpEndpoint(rawPort: string, browserPath: string): LaunchedCdpE
 }
 
 // Chrome writes the port and browser socket path it chose into its profile directory.
-function readDevToolsActivePort(userDataDir: string): LaunchedCdpEndpoint | undefined {
-  let content: string;
+function readDevToolsActivePortFile(userDataDir: string): string | undefined {
   try {
-    content = fs.readFileSync(path.join(userDataDir, DEVTOOLS_ACTIVE_PORT_FILE), 'utf8');
+    return fs.readFileSync(path.join(userDataDir, DEVTOOLS_ACTIVE_PORT_FILE), 'utf8');
   } catch {
     return;
   }
+}
+
+function readDevToolsActivePort(userDataDir: string, earlier?: string): LaunchedCdpEndpoint | undefined {
+  const content = readDevToolsActivePortFile(userDataDir);
+  if (content === undefined || content === earlier) return;
   const written = DEVTOOLS_ACTIVE_PORT_PATTERN.exec(content);
   return written ? launchedCdpEndpoint(written[1], written[2]) : undefined;
 }
@@ -1648,8 +1652,8 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
   const launchOnceAndWait = async (
     allowSingletonRecovery: boolean,
   ): Promise<{ proc: Awaited<ReturnType<typeof spawnChrome>>; cdpPort: number }> => {
-    // A file left by an earlier browser would name an endpoint this launch does not own.
-    fs.rmSync(path.join(userDataDir, DEVTOOLS_ACTIVE_PORT_FILE), { force: true });
+    // A file already there names another browser's endpoint, and stays if that browser still owns the profile.
+    const earlier = readDevToolsActivePortFile(userDataDir);
     const proc = await spawnChrome();
     const stderrDiagnostics = createChromeLaunchStderrDiagnostics();
     const onStderr = (chunk: Buffer) => {
@@ -1658,7 +1662,7 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
     proc.stderr.on('data', onStderr);
 
     const exited = () => processHasExited(proc);
-    const reported = () => stderrDiagnostics.devToolsEndpoint() ?? readDevToolsActivePort(userDataDir);
+    const reported = () => stderrDiagnostics.devToolsEndpoint() ?? readDevToolsActivePort(userDataDir, earlier);
     const readyEndpoint = async (): Promise<LaunchedCdpEndpoint | undefined> => {
       const endpoint = reported();
       return endpoint !== undefined && (await isLaunchedChromeCdpReady(endpoint)) ? endpoint : undefined;

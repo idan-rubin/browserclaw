@@ -1490,7 +1490,7 @@ function isVendorNewTabUrl(normalized: string): boolean {
   return false;
 }
 
-function isBlankUrl(url: string): boolean {
+export function isBlankUrl(url: string): boolean {
   if (url === '' || url === 'about:blank') return true;
   return isVendorNewTabUrl(url.trim().toLowerCase());
 }

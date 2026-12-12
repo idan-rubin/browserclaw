@@ -33,6 +33,7 @@ import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
 import { fillAndVerify } from './fill-verification.js';
+import { frameSecurityOrigin } from './frame-origin.js';
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
 import { clickStrictTarget, type StrictTargetSearch } from './strict-target.js';
@@ -1050,14 +1051,6 @@ export async function uploadViaPlaywright(
   }
 }
 
-function documentOrigin(frame: Frame): string {
-  const url = frame.url();
-  const origin = URL.canParse(url) ? new URL(url).origin : 'null';
-  if (origin !== 'null') return origin;
-  const parent = frame.parentFrame();
-  return parent ? documentOrigin(parent) : url;
-}
-
 async function armFileChooserUpload(
   opts: FileChooserUploadOptions,
   clickRef?: string,
@@ -1097,6 +1090,10 @@ async function armFileChooserUpload(
           // Dismissal is best-effort, but aborts must still terminate the upload.
         });
       };
+      const armedFrames = new Set<Frame>();
+      const forgetFrame = (frame: Frame) => {
+        armedFrames.delete(frame);
+      };
       try {
         assertCurrent();
         const fileChooserPromise = lifetime.run(
@@ -1106,7 +1103,13 @@ async function armFileChooserUpload(
           }),
         );
         void fileChooserPromise.catch(() => undefined);
-        const armedOrigins = new Set(page.frames().map(documentOrigin));
+        const armedOrigins = new Set<string>();
+        for (const frame of page.frames()) {
+          armedFrames.add(frame);
+          if (URL.canParse(frame.url())) armedOrigins.add(new URL(frame.url()).origin);
+        }
+        armedOrigins.delete('null');
+        page.on('framenavigated', forgetFrame);
         markArmed();
         if (clickRef !== undefined) {
           await lifetime.run(
@@ -1130,7 +1133,21 @@ async function armFileChooserUpload(
         const input = fileChooser.element();
         const owner = await lifetime.run(input.ownerFrame());
         assertCurrent();
-        if (owner === null || !armedOrigins.has(documentOrigin(owner))) {
+        // A document that was there when armed may answer; any other needs an armed origin the browser vouches for.
+        const answers =
+          owner !== null &&
+          (armedFrames.has(owner) ||
+            armedOrigins.has(
+              await lifetime.run(frameSecurityOrigin(owner, lifetime.remainingMs())).catch((err: unknown) => {
+                lifetime.assertCurrent();
+                console.warn(
+                  `[browserclaw] armFileUpload: could not read the chooser's origin: ${err instanceof Error ? err.message : String(err)}`,
+                );
+                return 'null';
+              }),
+            ));
+        assertCurrent();
+        if (!answers) {
           await dismiss();
           throw new Error(
             'armFileUpload: the file chooser was opened by a document that was not in the page when the upload was armed. No file was sent.',
@@ -1180,6 +1197,7 @@ async function armFileChooserUpload(
           }),
         );
       } finally {
+        page.off('framenavigated', forgetFrame);
         if (state.armIdUpload === armId) state.armIdUpload = 0;
       }
     },

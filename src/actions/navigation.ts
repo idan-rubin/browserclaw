@@ -19,6 +19,7 @@ import {
   resolvePageByTargetIdForClose,
   withPageScopedCdpClient,
   isBlockedTarget,
+  isBlankUrl,
   isBlockedPageRef,
   isBrowserInternalTargetUrl,
   quarantineBlockedTarget,
@@ -841,8 +842,9 @@ async function isTabUrlAllowed(
   ssrfPolicy?: SsrfPolicy,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  if (isBlankUrl(url)) return true;
   try {
-    await assertBrowserNavigationResultAllowed({
+    await assertBrowserNavigationAllowed({
       url,
       ...withBrowserNavigationPolicy(ssrfPolicy, proxyModeOpts(cdpUrl)),
       signal,
@@ -1114,14 +1116,32 @@ export async function waitForTabViaPlaywright(opts: {
   if (urlContains === '' && titleContains === '')
     throw new Error('A nonempty urlContains or titleContains is required');
   const timeout = Math.max(1000, Math.min(120000, opts.timeoutMs ?? 30000));
-  const start = Date.now();
   const POLL_INTERVAL_MS = 250;
+  const expiry = new AbortController();
+  const timer = setTimeout(() => {
+    expiry.abort();
+  }, timeout);
+  const expired = new Promise<undefined>((resolve) => {
+    expiry.signal.addEventListener(
+      'abort',
+      () => {
+        resolve(undefined);
+      },
+      { once: true },
+    );
+  });
 
-  while (Date.now() - start < timeout) {
-    const tabs = await listPagesViaPlaywright({ cdpUrl: opts.cdpUrl, ssrfPolicy: opts.ssrfPolicy });
-    const match = tabs.find((tab) => tab.url.includes(urlContains) && tab.title.includes(titleContains));
-    if (match) return match;
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  try {
+    while (!expiry.signal.aborted) {
+      const listing = listPagesViaPlaywright({ cdpUrl: opts.cdpUrl, ssrfPolicy: opts.ssrfPolicy });
+      void listing.catch(() => undefined);
+      const tabs = await Promise.race([listing, expired]);
+      const match = tabs?.find((tab) => tab.url.includes(urlContains) && tab.title.includes(titleContains));
+      if (match) return match;
+      await Promise.race([new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS)), expired]);
+    }
+  } finally {
+    clearTimeout(timer);
   }
 
   const criteria: string[] = [];
