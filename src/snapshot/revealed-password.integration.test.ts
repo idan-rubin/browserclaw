@@ -66,6 +66,36 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     },
   );
 
+  it.each(['ai', 'aria refs'] as const)(
+    'stays masked in a %s snapshot when it was empty at the last snapshot and someone else filled it',
+    async (mode) => {
+      await page.setContent(`<input aria-label="Password" type="password">${SHOW}`);
+      expect(await captures[mode]()).toContain('Password');
+
+      await page.locator('input').pressSequentially(SECRET);
+      await page.getByRole('button', { name: 'Show' }).click();
+      expect(await page.locator('input').getAttribute('type')).toBe('text');
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    },
+  );
+
+  it('stays masked when it was empty in a frame beside a page field that prints its value', async () => {
+    await page.setContent('<input aria-label="City" value="Lisbon-visible"><iframe></iframe>');
+    const frame = page.frames()[1];
+    await frame.setContent(`<input aria-label="Password" type="password">${SHOW}`);
+    expect(await captures.ai()).toContain('Lisbon-visible');
+
+    await frame.locator('input').pressSequentially(SECRET);
+    await frame.getByRole('button', { name: 'Show' }).click();
+    expect(await frame.locator('input').getAttribute('type')).toBe('text');
+    const revealed = await captures.ai();
+    expect(revealed).not.toContain(SECRET);
+    expect(revealed).toContain('[redacted]');
+    expect(revealed).toContain('Lisbon-visible');
+  });
+
   it.each(['type', 'type slowly', 'fill'] as const)(
     'stays masked when browserclaw entered it with %s and the page showed it before any snapshot',
     async (entry) => {

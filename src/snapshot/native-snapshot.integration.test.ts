@@ -16,6 +16,7 @@ vi.mock('../connection.js', async (importOriginal) => ({
 
 import { snapshotAi } from './ai-snapshot.js';
 import { snapshotRole, snapshotAria } from './aria-snapshot.js';
+import { PASSWORD_FIELD_MARKER_ATTRIBUTE } from './field-descriptor.js';
 import { takeRedactedAiSnapshotText } from './sensitive-field-values.js';
 import { withPageFieldSensitivity } from './sensitivity-guard.js';
 
@@ -244,6 +245,40 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
         },
       );
     });
+
+    it.each(['ai', 'role', 'aria tree'] as const)(
+      'discards a shown password whose mark the page removes during a %s capture',
+      async (mode) => {
+        await page.setContent('<input aria-label="Password" type="password" value="hunter2-secret">');
+        expect(await captures[mode]()).not.toContain('hunter2-secret');
+        await page.locator('input').evaluate((field) => {
+          field.setAttribute('type', 'text');
+        });
+        let removed = false;
+        const removeMark = async () => {
+          if (removed) return;
+          removed = true;
+          await page.locator('input').evaluate((field, mark) => {
+            field.removeAttribute(mark);
+          }, PASSWORD_FIELD_MARKER_ATTRIBUTE);
+        };
+        if (mode === 'ai') {
+          const capture = page.ariaSnapshot.bind(page);
+          vi.spyOn(page, 'ariaSnapshot').mockImplementation(async (opts) => {
+            const snapshot = await capture(opts);
+            await removeMark();
+            return snapshot;
+          });
+          const result = await captures[mode]();
+          expect(result).toContain('[redacted]');
+          expect(result).not.toContain('hunter2-secret');
+        } else {
+          afterNativeTreeRead(removeMark);
+          await expect(captures[mode]()).rejects.toThrow('Field sensitivity changed');
+        }
+        expect(removed).toBe(true);
+      },
+    );
 
     it.each(Object.keys(captures) as (keyof typeof captures)[])(
       'masks them in a %s snapshot and keeps ordinary values',
