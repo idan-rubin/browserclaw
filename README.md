@@ -1,11 +1,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png" />
-    <img src="assets/logo.png" alt="BrowserClaw" width="300" />
+    <img src="assets/logo.png" alt="BrowserClaw" width="400" />
   </picture>
 </p>
 
-<h1 align="center">The efficient way for your AI agent to browse the web.</h1>
+<h3 align="center">Efficient browsing for AI agents.</h3>
 
 <p align="center">
   <b>Snapshot in, ref out.</b> browserclaw turns any page into text with numbered refs.<br />
@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/browserclaw"><img src="https://img.shields.io/npm/v/browserclaw.svg" alt="npm version" /></a>
-  <a href="https://github.com/idan-rubin/browserclaw/actions/workflows/ci.yml"><img src="https://github.com/idan-rubin/browserclaw/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/idan-rubin/browserclaw/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/idan-rubin/browserclaw/ci.yml?branch=main&label=CI" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
