@@ -89,6 +89,26 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     },
   );
 
+  it.each(['ai', 'aria refs'] as const)(
+    'keeps a hidden child password masked when revealed as text in %s',
+    async (mode) => {
+      await page.setContent('<input aria-label="City" value="Lisbon-visible"><iframe></iframe>');
+      const frame = page.frames()[1];
+      await frame.setContent('<section hidden>' + PASSWORD + '</section>');
+      const initial = await captures[mode]();
+      expect(initial).toContain('Lisbon-visible');
+      expect(initial).not.toContain('Password');
+      await dropMarkAndShow(frame.locator('input'));
+      await frame.locator('section').evaluate((panel) => {
+        panel.removeAttribute('hidden');
+      });
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+      expect(revealed).toContain('Lisbon-visible');
+    },
+  );
+
   it('stays masked when it was empty in a frame beside a page field that prints its value', async () => {
     await page.setContent('<input aria-label="City" value="Lisbon-visible"><iframe></iframe>');
     const frame = page.frames()[1];

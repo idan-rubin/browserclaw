@@ -732,19 +732,19 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       expect(attach).not.toHaveBeenCalled();
     });
 
-    it('reads only the frame that shows a field and remembers its empty password field through CDP', async () => {
+    it('checks unguarded frames but only starts CDP observation for a new password field', async () => {
       await page.setContent('<input aria-label="Password" type="password"><iframe srcdoc="<p>Offer</p>"></iframe>');
       const reads = page.frames().map((frame) => vi.spyOn(frame, 'locator'));
       const attach = vi.spyOn(page.context(), 'newCDPSession');
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
-      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 0]);
+      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 1]);
       expect(attach).toHaveBeenCalled();
       expect(await page.locator('input').getAttribute(PASSWORD_FIELD_MARKER_ATTRIBUTE)).toBe('');
 
       reads.forEach((read) => read.mockClear());
       attach.mockClear();
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
-      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 0]);
+      expect(reads.map((read) => read.mock.calls.length)).toEqual([1, 1]);
       expect(attach).not.toHaveBeenCalled();
     });
 
@@ -754,7 +754,7 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
       await frame.setContent('<input aria-label="Password" type="password">');
       const offer = vi.spyOn(page.frames()[2], 'locator');
       expect(await takeRedactedAiSnapshotText(page, 5_000)).toContain('Password');
-      expect(offer).not.toHaveBeenCalled();
+      expect(offer).toHaveBeenCalledOnce();
       expect(await frame.locator('input').getAttribute(PASSWORD_FIELD_MARKER_ATTRIBUTE)).toBe('');
     });
 

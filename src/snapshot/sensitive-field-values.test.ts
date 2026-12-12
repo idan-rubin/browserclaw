@@ -336,58 +336,47 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(guarded).not.toHaveBeenCalled();
   });
 
-  function framedPage(text: string, fieldFrame = 1) {
+  function framedPage(text: string, fieldFrame?: number) {
     const counts: ReturnType<typeof vi.fn<() => Promise<number>>>[] = [];
     const frames: Frame[] = [];
     for (let i = 0; i < 4; i++) {
-      const count = vi.fn(() => Promise.resolve(1));
+      const count = vi.fn(() => Promise.resolve(fieldFrame === undefined || fieldFrame === i ? 1 : 0));
       counts.push(count);
       frames.push({ parentFrame: () => (i === 0 ? null : frames[0]), locator: () => ({ count }) } as unknown as Frame);
     }
-    const resolved: string[] = [];
     const page = {
       url: () => 'about:blank',
       mainFrame: () => frames[0],
       frames: () => frames,
       ariaSnapshot: () => Promise.resolve(text),
-      locator: (selector: string) => {
-        resolved.push(selector);
-        return {
-          elementHandles: () =>
-            Promise.resolve([
-              { ownerFrame: () => Promise.resolve(frames[fieldFrame]), dispose: () => Promise.resolve() },
-            ]),
-        };
-      },
     } as unknown as Page;
-    return { page, frames, counts, resolved };
+    return { page, frames, counts };
   }
   const keptFrames = () => remembered.mock.calls.map(([, , frames]) => [...(frames ?? [])]);
 
-  it('looks for password fields only in the frame that shows a field', async () => {
+  it('checks unguarded frames and keeps only the one containing a password', async () => {
     remembered.mockClear();
-    const { page, frames, counts, resolved } = framedPage(
+    const { page, frames, counts } = framedPage(
       '- heading "News"\n- iframe [ref=f1e4]:\n  - link "Offer" [ref=f2e1]\n- searchbox "Search" [ref=f1e3]',
+      0,
     );
     await takeRedactedAiSnapshotText(page, 1000);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 0, 0, 0]);
-    expect(resolved).toEqual([]);
+    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
     expect(keptFrames()).toEqual([[frames[0]]]);
   });
 
   it('keeps the password fields of a child frame that shows a field, with the frames above it', async () => {
     remembered.mockClear();
-    const { page, frames, counts, resolved } = framedPage(
+    const { page, frames, counts } = framedPage(
       '- iframe [ref=e2]:\n  - group [ref=f2e3]:\n    - textbox "Password" [ref=f2e4]\n    - textbox "Code" [ref=f2e5]\n- link "Help" [ref=e6]',
       2,
     );
     await takeRedactedAiSnapshotText(page, 1000);
-    expect(resolved).toEqual(['aria-ref=f2e4']);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([0, 0, 1, 0]);
+    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
     expect(keptFrames()).toEqual([[frames[2], frames[0]]]);
   });
 
-  it('looks in every frame when a field of a child frame has no ref to tell its frame by', async () => {
+  it('checks every frame even when a field has no ref', async () => {
     remembered.mockClear();
     const { page, frames, counts } = framedPage('- iframe [ref=e2]:\n  - textbox "Password"');
     await takeRedactedAiSnapshotText(page, 1000);

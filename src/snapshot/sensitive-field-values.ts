@@ -274,57 +274,23 @@ async function ordinaryFieldCount(
   }
 }
 
-function shownFields(aiSnapshot: string): { main: boolean; framed: string[] } | undefined {
-  const owners: number[] = [];
-  const framed = new Map<number, string>();
-  let main = false;
-  for (const [index, line] of aiSnapshot.split('\n').entries()) {
-    const depth = getIndentLevel(line);
-    owners.length = Math.min(owners.length, depth);
-    const owner = owners.at(depth - 1) ?? -1;
-    const parsed = parseSnapshotLine(line);
-    owners[depth] = parsed?.role === 'iframe' ? index : owner;
-    if (!parsed || !VALUE_FIELD_ROLES.has(parsed.role)) continue;
-    if (owner === -1) {
-      main = true;
-      continue;
-    }
-    const ref = parseAiSnapshotRef(parsed.ref);
-    if (ref === null) return undefined;
-    if (!framed.has(owner)) framed.set(owner, ref);
-  }
-  return { main, framed: [...framed.values()] };
-}
-
-async function frameOfRef(page: Page, ref: string): Promise<Frame | null> {
-  const handles = await page.locator(`aria-ref=${ref}`).elementHandles();
-  try {
-    return handles.length === 1 ? await handles[0].ownerFrame() : null;
-  } finally {
-    void Promise.all(handles.map((handle) => handle.dispose().catch(() => undefined)));
-  }
-}
-
 async function unmarkedPasswordFrames(
   page: Page,
   aiSnapshot: string,
   guarded: ReadonlySet<Frame>,
   timeoutMs: number,
 ): Promise<Frame[]> {
-  const fields = shownFields(aiSnapshot);
-  const unguarded = (frames: readonly Frame[]): Frame[] => frames.filter((frame) => !guarded.has(frame));
-  const main = fields?.main === true ? [page.mainFrame()] : [];
-  if (fields?.framed.length === 0 && unguarded(main).length === 0) return [];
+  const frames = page.frames().filter((frame) => !guarded.has(frame));
+  if (
+    frames.length === 0 ||
+    !aiSnapshot.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''))
+  )
+    return [];
+  // A hidden password field can live in a frame with no snapshot refs.
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       (async () => {
-        const framed = fields
-          ? await Promise.all(fields.framed.map((ref) => frameOfRef(page, ref))).catch(() => [null])
-          : [null];
-        const frames = unguarded(
-          framed.includes(null) ? page.frames() : [...new Set([...main, ...(framed as Frame[])])],
-        );
         const counts = await Promise.allSettled(
           frames.map(async (frame) => await frame.locator(UNMARKED_PASSWORD_FIELD_SELECTOR).count()),
         );
@@ -336,7 +302,7 @@ async function unmarkedPasswordFrames(
       })(),
       new Promise<Frame[]>((resolve) => {
         timer = setTimeout(() => {
-          resolve(unguarded(page.frames()));
+          resolve(frames);
         }, timeoutMs);
       }),
     ]);
