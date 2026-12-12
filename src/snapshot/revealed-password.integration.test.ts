@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { chromium, type Browser, type Locator, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CrawlPage } from '../browser.js';
@@ -22,6 +22,12 @@ const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.
 
 const SECRET = 'hunter2-secret';
 const SHOW = "<button onclick=\"document.querySelector('input').type = 'text'\">Show</button>";
+const PASSWORD = `<input aria-label="Password" type="password" value="${SECRET}">`;
+const dropMarkAndShow = (field: Locator) =>
+  field.evaluate((input) => {
+    input.removeAttribute('data-bc-password');
+    input.setAttribute('type', 'text');
+  });
 
 describe.skipIf(executablePath === undefined)('a revealed password field (real Chromium)', () => {
   let browser: Browser;
@@ -95,6 +101,68 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     expect(revealed).toContain('[redacted]');
     expect(revealed).toContain('Lisbon-visible');
   });
+
+  it.each(Object.keys(captures) as (keyof typeof captures)[])(
+    'stays masked in a %s snapshot after the page removes the mark and shows the password',
+    async (mode) => {
+      await page.setContent(`${PASSWORD}<input aria-label="City" value="Lisbon-visible">`);
+      expect(await captures[mode]()).not.toContain(SECRET);
+      const field = page.locator('input').first();
+      expect(await field.getAttribute('data-bc-password')).toBe('');
+
+      await dropMarkAndShow(field);
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+      expect(revealed).toContain('Lisbon-visible');
+    },
+  );
+
+  it.each(['ai', 'aria refs', 'role'] as const)(
+    'stays masked in a %s snapshot when it was empty at the last snapshot and the page removed the mark since',
+    async (mode) => {
+      await page.setContent('<input aria-label="Password" type="password">');
+      expect(await captures[mode]()).toContain('Password');
+
+      await page.locator('input').pressSequentially(SECRET);
+      await dropMarkAndShow(page.locator('input'));
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    },
+  );
+
+  it.each(['ai', 'aria refs'] as const)(
+    'stays masked in a %s snapshot after a frame removes the mark and shows the password',
+    async (mode) => {
+      await page.setContent('<input aria-label="City" value="Lisbon-visible"><iframe></iframe>');
+      const frame = page.frames()[1];
+      await frame.setContent(PASSWORD);
+      expect(await captures[mode]()).not.toContain(SECRET);
+
+      await dropMarkAndShow(frame.locator('input'));
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+      expect(revealed).toContain('Lisbon-visible');
+    },
+  );
+
+  it.each(['ai', 'role'] as const)(
+    'stays masked in a %s snapshot when the mark is removed in a document loaded after the first snapshot',
+    async (mode) => {
+      await page.setContent('<input aria-label="Password" type="password" value="earlier-secret">');
+      expect(await captures[mode]()).not.toContain('earlier-secret');
+
+      await page.reload();
+      await page.setContent(PASSWORD);
+      expect(await captures[mode]()).not.toContain(SECRET);
+      await dropMarkAndShow(page.locator('input'));
+      const revealed = await captures[mode]();
+      expect(revealed).not.toContain(SECRET);
+      expect(revealed).toContain('[redacted]');
+    },
+  );
 
   it.each(['type', 'type slowly', 'fill'] as const)(
     'stays masked when browserclaw entered it with %s and the page showed it before any snapshot',

@@ -207,6 +207,51 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(guarded).not.toHaveBeenCalled();
   });
 
+  function pageKeepingFields() {
+    const calls: string[] = [];
+    const sets: object[] = [];
+    const evaluateAll = vi.fn((_mark: unknown, _arg: { fields: object }) => {
+      calls.push('mark');
+      return Promise.resolve();
+    });
+    const page = singleFramePage({
+      url: () => 'about:blank',
+      ariaSnapshot: () => {
+        calls.push('sample');
+        return Promise.resolve('- textbox "Password" [ref=e1]');
+      },
+      locator: () => ({ evaluateAll }),
+      evaluateHandle: () => {
+        calls.push('keep');
+        sets.push({ dispose: () => Promise.resolve() });
+        return Promise.resolve(sets.at(-1));
+      },
+    });
+    const markedThrough = () => evaluateAll.mock.calls.map(([, arg]) => arg.fields);
+    return { page, calls, sets, evaluateAll, markedThrough };
+  }
+
+  it('marks a frame before its next sample, through the set of fields kept for it outside the page', async () => {
+    const { page, calls, sets, markedThrough } = pageKeepingFields();
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(calls).toEqual(['sample', 'keep', 'mark']);
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(calls.slice(3)).toEqual(['mark', 'sample']);
+    expect(sets).toHaveLength(1);
+    expect(markedThrough()).toEqual([sets[0], sets[0]]);
+  });
+
+  it('keeps a new set of fields for a frame whose document was replaced', async () => {
+    const { page, sets, evaluateAll, markedThrough } = pageKeepingFields();
+    await takeRedactedAiSnapshotText(page, 1000);
+    evaluateAll.mockRejectedValueOnce(new Error('Execution context was destroyed'));
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(sets).toHaveLength(2);
+    expect(markedThrough()).toEqual([sets[0], sets[0], sets[1]]);
+    await takeRedactedAiSnapshotText(page, 1000);
+    expect(markedThrough().slice(3)).toEqual([sets[1]]);
+  });
+
   it('guards a page from the sample that prints a field value until a sample prints none', async () => {
     guarded.mockClear();
     let text = '- textbox "City" [ref=e1]: Lisbon';
