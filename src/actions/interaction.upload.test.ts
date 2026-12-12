@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 import type { Page } from 'playwright-core';
@@ -45,6 +46,7 @@ interface FakeFrame {
   url: () => string;
   parentFrame: () => FakeFrame | null;
   origin: string;
+  document: string;
 }
 
 function fakeFrame(
@@ -52,7 +54,7 @@ function fakeFrame(
   parent: FakeFrame | null = null,
   origin = URL.canParse(url) ? new URL(url).origin : 'null',
 ): FakeFrame {
-  return { url: () => url, parentFrame: () => parent, origin };
+  return { url: () => url, parentFrame: () => parent, origin, document: randomUUID() };
 }
 
 function fixture(frames: FakeFrame[] = [fakeFrame('about:blank')], owner: FakeFrame | null = frames[0]) {
@@ -184,6 +186,7 @@ describe('atomic upload', () => {
     const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
     widget.url = () => 'https://other.example/collect';
     widget.origin = 'https://other.example';
+    widget.document = randomUUID();
     control.emitter.emit('framenavigated', widget);
     control.emitter.emit('filechooser');
     await expect(done).rejects.toThrow('not in the page when the upload was armed');
@@ -210,6 +213,19 @@ describe('atomic upload', () => {
     control.emitter.emit('filechooser');
     await done;
     expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
+  });
+
+  it('refuses an armed frame that loaded another document at the same address', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const sandboxed = fakeFrame('https://widget.example/upload', main, 'null');
+    const control = fixture([main, sandboxed], sandboxed);
+    const { done } = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: ['file.txt'] });
+    sandboxed.origin = 'https://widget.example';
+    sandboxed.document = randomUUID();
+    control.emitter.emit('framenavigated', sandboxed);
+    control.emitter.emit('filechooser');
+    await expect(done).rejects.toThrow('not in the page when the upload was armed');
+    expect(control.setFiles).not.toHaveBeenCalled();
   });
 
   it('delivers files to a document with no origin of its own that was in the page when armed', async () => {

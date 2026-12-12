@@ -186,6 +186,38 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     expect(await late.locator('#file').evaluate((input: HTMLInputElement) => input.files?.length)).toBe(0);
   });
 
+  it.each<[string, string, string]>([
+    [
+      'refuses a frame that dropped its sandbox and',
+      'sandbox="allow-scripts"',
+      'not in the page when the upload was armed',
+    ],
+    ['answers a frame of an armed site that', '', 'sent'],
+  ])('%s was loaded again at its address after arming', async (_name, sandbox, expected) => {
+    await page.route('http://93.184.216.35/widget', (route) =>
+      route.fulfill({ contentType: 'text/html', body: picker }),
+    );
+    await openForm(`<iframe ${sandbox} src="http://93.184.216.35/widget"></iframe>`);
+    const embedded = page.frameLocator('iframe');
+    await embedded.getByRole('button', { name: 'Pick' }).waitFor();
+    const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
+    const outcome = armed.done.then(
+      () => 'sent',
+      (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    );
+    const loaded = page.waitForEvent('framenavigated');
+    await page.locator('iframe').evaluate((frame: HTMLIFrameElement) => {
+      frame.removeAttribute('sandbox');
+      frame.setAttribute('src', frame.src);
+    });
+    expect((await loaded).url()).toBe('http://93.184.216.35/widget');
+    await embedded.getByRole('button', { name: 'Pick' }).click();
+    expect(await outcome).toContain(expected);
+    expect(await embedded.locator('#file').evaluate((input: HTMLInputElement) => input.files?.length)).toBe(
+      expected === 'sent' ? 1 : 0,
+    );
+  });
+
   it('answers a chooser from a frame the page fills in itself after arming', async () => {
     await openForm();
     const armed = await armFileUploadViaPlaywright({ cdpUrl: 'test', paths: [path], timeoutMs: 10_000 });
