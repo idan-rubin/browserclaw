@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { chromium } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 
 import { BrowserClaw } from './browser.js';
@@ -25,14 +25,31 @@ async function closeBrowserFromOutside(cdpUrl: string): Promise<void> {
 }
 
 describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)', () => {
-  it('takes a port outside the well-known debugging range and ends when its browser exits', async () => {
-    const userDataDir = mkdtempSync(path.join(tmpdir(), 'browserclaw-launched-'));
-    const launched = await BrowserClaw.launch({
+  let userDataDir: string;
+  let launched: BrowserClaw;
+
+  beforeEach(async () => {
+    userDataDir = mkdtempSync(path.join(tmpdir(), 'browserclaw-launched-'));
+    launched = await BrowserClaw.launch({
       headless: true,
       userDataDir,
       noSandbox: process.platform === 'linux',
       executablePath,
     });
+  }, 30_000);
+  afterEach(async () => {
+    await launched.stop().catch((err: unknown) => {
+      console.warn(`[browserclaw] cleanup stop failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    rmSync(userDataDir, { recursive: true, force: true });
+  });
+
+  it('takes a port outside the well-known debugging range', async () => {
+    expect([9222, 9223, 9224, 9225, 9226, 9229]).not.toContain(Number(new URL(launched.url).port));
+    expect(await launched.tabs()).not.toHaveLength(0);
+  });
+
+  it('ends when its browser exits and leaves the freed port alone', async () => {
     const port = Number(new URL(launched.url).port);
     let requests = 0;
     const standIn = createServer((_req, res) => {
@@ -40,9 +57,6 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
       res.writeHead(404).end();
     });
     try {
-      expect([9222, 9223, 9224, 9225, 9226, 9229]).not.toContain(port);
-      expect(await launched.tabs()).not.toHaveLength(0);
-
       await closeBrowserFromOutside(launched.url);
       const outcome = (): Promise<string> =>
         launched.tabs().then(
@@ -60,11 +74,7 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
       expect(await outcome()).toBe('The browser this handle launched has exited.');
       expect(requests).toBe(0);
     } finally {
-      await launched.stop().catch((err: unknown) => {
-        console.warn(`[browserclaw] cleanup stop failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
       if (standIn.listening) await new Promise((resolve) => standIn.close(resolve));
-      rmSync(userDataDir, { recursive: true, force: true });
     }
   }, 60_000);
 });

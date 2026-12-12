@@ -104,7 +104,7 @@ describe.skipIf(executablePath === undefined)('output paths (real Chromium)', ()
     ).rejects.toThrow('outside allowed directories');
   }, 60_000);
 
-  it('refuses a download from a loopback address when no policy is passed', async () => {
+  it('refuses a download the page starts from a loopback address when no policy is passed', async () => {
     const loopback = origin.replace('localhost', '127.0.0.1');
     await page.route('http://93.184.216.34/reports', (route) =>
       route.fulfill({ contentType: 'text/html', body: `<a href="${loopback}/report.txt">Report</a>` }),
@@ -112,9 +112,13 @@ describe.skipIf(executablePath === undefined)('output paths (real Chromium)', ()
     await page.goto('http://93.184.216.34/reports');
     const target = new CrawlPage('test', 'target');
     const path = join(managed, 'loopback.txt');
-    await expect(target.download(await linkRef(target, 'Report'), path, { timeoutMs: 15_000 })).rejects.toThrow(
+    const refused = expect(target.waitForDownload({ path, timeoutMs: 15_000 })).rejects.toThrow(
       'internal/loopback address blocked',
     );
+    await page.evaluate(() => {
+      setTimeout(() => document.querySelector('a')?.click(), 500);
+    });
+    await refused;
     expect(existsSync(path)).toBe(false);
   }, 60_000);
 
