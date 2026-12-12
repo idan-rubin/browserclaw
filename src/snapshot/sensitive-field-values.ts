@@ -6,13 +6,12 @@ import { takeAiSnapshotText } from '../connection.js';
 import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
-  PASSWORD_FIELD_SELECTOR,
   SENSITIVE_FIELD_SELECTOR,
+  UNMARKED_PASSWORD_FIELD_SELECTOR,
   type FieldDescriptor,
 } from './field-descriptor.js';
 import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
-import { remembersPasswordFields } from './password-field-memory.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
 import { rememberPasswordFields, SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
 
@@ -275,21 +274,37 @@ async function ordinaryFieldCount(
   }
 }
 
-const KEPT_FIELD_SELECTOR = `${PASSWORD_FIELD_SELECTOR}, input[${PASSWORD_FIELD_MARKER_ATTRIBUTE}]`;
-
-async function showsPasswordField(page: Page, timeoutMs: number): Promise<boolean> {
+async function unmarkedPasswordFrames(
+  page: Page,
+  aiSnapshot: string,
+  guarded: ReadonlySet<Frame>,
+  timeoutMs: number,
+): Promise<Frame[]> {
+  const frames = page.frames().filter((frame) => !guarded.has(frame));
+  if (
+    frames.length === 0 ||
+    !aiSnapshot.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''))
+  )
+    return [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const counts = await Promise.race([
-      Promise.allSettled(page.frames().map(async (frame) => await frame.locator(KEPT_FIELD_SELECTOR).count())),
-      new Promise<undefined>((resolve) => {
+    return await Promise.race([
+      (async () => {
+        const counts = await Promise.allSettled(
+          frames.map(async (frame) => await frame.locator(UNMARKED_PASSWORD_FIELD_SELECTOR).count()),
+        );
+        // A frame that cannot be read may hold one.
+        return frames.filter((_frame, index) => {
+          const count = counts[index];
+          return count.status === 'rejected' || count.value > 0;
+        });
+      })(),
+      new Promise<Frame[]>((resolve) => {
         timer = setTimeout(() => {
-          resolve(undefined);
+          resolve(frames);
         }, timeoutMs);
       }),
     ]);
-    // A frame that cannot be read may hold one.
-    return counts?.every((count) => count.status === 'fulfilled' && count.value === 0) !== true;
   } finally {
     clearTimeout(timer);
   }
@@ -304,7 +319,7 @@ export async function takeRedactedAiSnapshotText(
   const until = Date.now() + timeoutMs;
   const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
   let warned = false;
-  let showsField = false;
+  let shown = '';
   const sample = async (guarded: ReadonlySet<Frame>): Promise<{ text: string; printed?: Set<Frame> }> => {
     const covered = guarded.size > 0 && page.frames().every((frame) => guarded.has(frame)) ? undefined : guarded;
     const mainDocumentOnly = covered?.size === 1 && covered.has(page.mainFrame());
@@ -313,7 +328,7 @@ export async function takeRedactedAiSnapshotText(
     const capture = async (): Promise<string> => {
       printed.clear();
       raw = await takeAiSnapshotText(page, remaining(), opts);
-      showsField ||= raw.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''));
+      shown = raw;
       if (opts.fieldWatch && mainDocumentOnly) opts.signal?.throwIfAborted();
       return await redactAiSnapshotFieldValues(raw, async (ref) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -358,13 +373,14 @@ export async function takeRedactedAiSnapshotText(
     }
   };
   const known = fieldFramesByPage.get(page);
-  const fieldFrames = known?.url === page.url() ? known.frames : undefined;
-  // A password field the page has since shown as text is marked again only where the capture is guarded.
-  const remembers = remembersPasswordFields(page);
-  const guarded = new Set(page.frames().filter((frame) => remembers || fieldFrames?.has(frame) === true));
+  const guarded = new Set(known?.url === page.url() ? page.frames().filter((frame) => known.frames.has(frame)) : []);
+  // A guarded frame's guard keeps its password fields.
   const marked = async (text: string): Promise<string> => {
-    if (showsField && !remembers && (await showsPasswordField(page, remaining())))
-      await rememberPasswordFields(page, remaining()).catch((error: unknown) => {
+    const frames = new Set<Frame>();
+    for (const frame of await unmarkedPasswordFrames(page, shown, guarded, remaining()))
+      for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) frames.add(owner);
+    if (frames.size > 0)
+      await rememberPasswordFields(page, remaining(), frames).catch((error: unknown) => {
         opts.signal?.throwIfAborted();
         console.warn(
           `[browserclaw] could not keep a password field masked for later snapshots (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
