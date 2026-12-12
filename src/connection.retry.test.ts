@@ -24,6 +24,19 @@ describe('CDP connection retry classification', () => {
     }
   });
 
+  it('requires WebSocket discovery before starting a transport even with a broad policy', async () => {
+    const cdp = await startConnectionCdpServer({ advertisedBrowserUrl: null });
+    const connect = vi.spyOn(transport, 'connectOverPinnedCdp');
+    try {
+      await expect(connectBrowser(cdp.httpUrl, undefined, { dangerouslyAllowPrivateNetwork: true })).rejects.toThrow(
+        'did not expose a usable WebSocket URL',
+      );
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      await cdp.close();
+    }
+  });
+
   it('control: retries an ordinary connect timeout', async () => {
     const cdp = await startConnectionCdpServer();
     const connect = vi.spyOn(transport, 'connectOverPinnedCdp').mockRejectedValue(new Error('Timeout 5000ms exceeded'));

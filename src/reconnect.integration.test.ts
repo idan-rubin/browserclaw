@@ -169,6 +169,7 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
       headless: true,
       userDataDir,
       cdpPort: chromePort,
+      ssrfPolicy: { hostnameAllowlist: ['example.com'] },
       noSandbox: process.platform === 'linux',
       executablePath,
     });
@@ -196,6 +197,19 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     connected.push(browser);
     return { browser, proxy };
   }
+
+  it('reconnects to its launched Chrome when only public navigation hosts are allowed', async () => {
+    const url = chrome.url;
+    const { browser } = await connectBrowser(url);
+    await browser.close();
+    await vi.waitFor(() => {
+      expect(hasCachedPlaywrightBrowserConnection(url)).toBe(false);
+    });
+
+    const page = await chrome.currentPage();
+    expect(await page.evaluate('() => 1 + 1')).toBe(2);
+    await expect(page.goto('http://127.0.0.1/')).rejects.toThrow();
+  });
 
   it('stays authenticated for tab queries and after the connection is re-made', async () => {
     const { browser, proxy } = await connect();

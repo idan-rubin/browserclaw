@@ -101,7 +101,7 @@ describe('CDP bearer token after the first connect', () => {
     const elsewhere = await startConnectionCdpServer();
     const cdp = await startConnectionCdpServer({ listSocketPort: Number(new URL(elsewhere.httpUrl).port) });
     try {
-      await connectBrowser(cdp.httpUrl, 'tok3n');
+      await connectBrowser(cdp.httpUrl, 'tok3n', { dangerouslyAllowPrivateNetwork: true });
       const seen = cdp.authSeen.length;
 
       await tryTerminateExecutionViaCdp(cdp.httpUrl, 'T1');
@@ -119,7 +119,14 @@ describe('CDP bearer token after the first connect', () => {
     const cdp = await startConnectionCdpServer();
     try {
       cdp.advertiseBrowserSocketOn(Number(new URL(elsewhere.httpUrl).port));
-      const { browser } = await asNewClient(cdp.httpUrl, 'tok3n');
+      const { browser } = await connectBrowser(
+        cdp.httpUrl,
+        'tok3n',
+        { dangerouslyAllowPrivateNetwork: true },
+        undefined,
+        undefined,
+        'own',
+      );
       expect(browser.isConnected()).toBe(true);
       expect(cdp.authSeen).toContain(BEARER);
       expect(elsewhere.authSeen).toEqual(['']);
@@ -134,8 +141,8 @@ describe('CDP bearer token after the first connect', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(cdpNetwork, 'fetchCdpJson').mockRejectedValue(new Error('private upstream diagnostic'));
     try {
-      await tryTerminateExecutionViaCdp('https://test:fixture@cdp.example.test/fixture-path?q=fixture', 'T1');
-      expect(warn.mock.calls).toEqual([['[browserclaw] CDP discovery request to https://cdp.example.test failed']]);
+      await tryTerminateExecutionViaCdp('https://test:fixture@127.0.0.1/fixture-path?q=fixture', 'T1');
+      expect(warn.mock.calls).toEqual([['[browserclaw] CDP discovery request to https://127.0.0.1 failed']]);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -145,7 +152,7 @@ describe('CDP bearer token after the first connect', () => {
     const elsewhere = await startConnectionCdpServer();
     const cdp = await startConnectionCdpServer();
     try {
-      const { browser } = await connectBrowser(cdp.httpUrl, 'tok3n');
+      const { browser } = await connectBrowser(cdp.httpUrl, 'tok3n', { dangerouslyAllowPrivateNetwork: true });
       cdp.advertiseBrowserSocketOn(Number(new URL(elsewhere.httpUrl).port));
       await browser.close();
       await vi.waitFor(() => {

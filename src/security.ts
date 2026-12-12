@@ -136,19 +136,18 @@ function hasExplicitCdpAllowlist(policy: SsrfPolicy): boolean {
 
 const discoveredCdpAuthorityChangeByPolicy = new WeakMap<SsrfPolicy, boolean>();
 
-function allowsDiscoveredCdpAuthorityChange(policy?: SsrfPolicy): boolean {
-  const prepared = policy ? discoveredCdpAuthorityChangeByPolicy.get(policy) : undefined;
+function allowsDiscoveredCdpAuthorityChange(policy: SsrfPolicy): boolean {
+  const prepared = discoveredCdpAuthorityChangeByPolicy.get(policy);
   if (prepared !== undefined) return prepared;
-  const hasExplicitAllowedHostnames = (policy?.allowedHostnames ?? []).some((hostname) => hostname.trim().length > 0);
-  return !policy || (!hasExplicitAllowedHostnames && isPrivateNetworkAllowedByPolicy(policy));
+  const hasExplicitAllowedHostnames = (policy.allowedHostnames ?? []).some((hostname) => hostname.trim().length > 0);
+  return !hasExplicitAllowedHostnames && isPrivateNetworkAllowedByPolicy(policy);
 }
 
 /**
  * Pin a policy to the configured CDP hostname so `/json/*` discovery cannot use a broader allowlist.
  * `allowedHostnames` also skips private-network checks; keep it only if the caller or loopback auto-allow already did.
  */
-export function scopeCdpPolicyToConfiguredEndpoint(cdpUrl: string, ssrfPolicy?: SsrfPolicy): SsrfPolicy | undefined {
-  if (!ssrfPolicy) return undefined;
+export function scopeCdpPolicyToConfiguredEndpoint(cdpUrl: string, ssrfPolicy: SsrfPolicy = {}): SsrfPolicy {
   let hostname: string;
   try {
     hostname = new URL(cdpUrl).hostname;
@@ -176,29 +175,19 @@ export function cdpEndpointAuthority(url: string): string {
   return `${usesTls ? 'tls' : 'plain'}://${parsed.hostname}:${port}`;
 }
 
-function keepsConfiguredCdpAuthority(discoveredUrl: string, configuredUrl: string): boolean {
-  try {
-    return cdpEndpointAuthority(discoveredUrl) === cdpEndpointAuthority(configuredUrl);
-  } catch {
-    return false;
-  }
-}
-
-function keepsConfiguredCdpHost(discoveredUrl: string, configuredUrl: string): boolean {
-  try {
-    return normalizeHostname(new URL(discoveredUrl).hostname) === normalizeHostname(new URL(configuredUrl).hostname);
-  } catch {
-    return false;
-  }
-}
-
 function assertDiscoveredCdpEndpointMatchesConfigured(
   discoveredUrl: string,
   configuredUrl: string,
-  ssrfPolicy?: SsrfPolicy,
+  ssrfPolicy: SsrfPolicy,
 ): void {
   if (allowsDiscoveredCdpAuthorityChange(ssrfPolicy)) return;
-  if (keepsConfiguredCdpAuthority(discoveredUrl, configuredUrl)) return;
+  let matches: boolean;
+  try {
+    matches = cdpEndpointAuthority(discoveredUrl) === cdpEndpointAuthority(configuredUrl);
+  } catch {
+    matches = false;
+  }
+  if (matches) return;
   throw new BrowserCdpEndpointBlockedError(
     'CDP endpoint blocked: discovered CDP endpoint changed configured authority',
   );
@@ -211,8 +200,7 @@ export interface CdpEndpointSourceOptions {
 }
 
 /**
- * Validate a CDP endpoint URL against an SSRF policy. No-op without a policy, except that a
- * discovered endpoint on another host than the configured one is held to the default policy.
+ * Validate a CDP endpoint URL under the default SSRF restrictions or a supplied policy.
  * Loopback hostnames (`localhost`, `127.0.0.1`, `[::1]`) are allowed by default
  * when no explicit `allowedHostnames` or `hostnameAllowlist` is provided.
  * To reach a non-loopback private/internal endpoint, add its hostname to
@@ -231,18 +219,12 @@ export async function assertCdpEndpointAllowed(
 /** @internal Validate and retain the DNS result used by the actual CDP dial. */
 export async function resolveCdpEndpointPin(
   cdpUrl: string,
-  ssrfPolicy?: SsrfPolicy,
+  ssrfPolicy: SsrfPolicy = {},
   options?: CdpEndpointSourceOptions,
   signal?: AbortSignal,
-): Promise<PinnedHostname | undefined> {
+): Promise<PinnedHostname> {
   if (options?.source === 'discovered' && options.configuredUrl !== undefined)
     assertDiscoveredCdpEndpointMatchesConfigured(cdpUrl, options.configuredUrl, ssrfPolicy);
-  const leavesConfiguredHost =
-    options?.source === 'discovered' &&
-    options.configuredUrl !== undefined &&
-    !keepsConfiguredCdpHost(cdpUrl, options.configuredUrl);
-  const policy = ssrfPolicy ?? (leavesConfiguredHost ? {} : undefined);
-  if (!policy) return;
   let parsed: URL;
   try {
     parsed = new URL(cdpUrl);
@@ -254,14 +236,14 @@ export async function resolveCdpEndpointPin(
     throw new BrowserCdpEndpointBlockedError('CDP endpoint blocked: unsupported protocol (use http/https/ws/wss)');
   }
   const isLoopback = isCdpLoopbackHostname(parsed.hostname.replace(/\.+$/, ''));
-  const hasExplicitAllowlist = hasExplicitCdpAllowlist(policy);
+  const hasExplicitAllowlist = hasExplicitCdpAllowlist(ssrfPolicy);
   const effectivePolicy =
     isLoopback && !hasExplicitAllowlist && options?.source !== 'discovered'
       ? {
-          ...policy,
-          allowedHostnames: Array.from(new Set([...(policy.allowedHostnames ?? []), parsed.hostname])),
+          ...ssrfPolicy,
+          allowedHostnames: Array.from(new Set([...(ssrfPolicy.allowedHostnames ?? []), parsed.hostname])),
         }
-      : policy;
+      : ssrfPolicy;
   try {
     return await resolvePinnedHostnameWithPolicy(parsed.hostname, { policy: effectivePolicy, signal });
   } catch (error) {

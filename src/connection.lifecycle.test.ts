@@ -19,16 +19,14 @@ describe('connectBrowser discovery under a strict policy', () => {
     await disconnectBrowser();
   });
 
-  it('rejects a discovered endpoint that changes authority and never lets Playwright dial it', async () => {
+  it.each([undefined, STRICT_POLICY])('rejects changed discovery authority with policy %j', async (policy) => {
     const forbidden = await startTcpSink();
     forbidden.release();
     const cdp = await startFakeCdpServer({
       versionWsUrl: () => `ws://127.0.0.1:${String(forbidden.port)}/devtools/browser/x`,
     });
     try {
-      await expect(connectBrowser(cdp.httpUrl, undefined, STRICT_POLICY)).rejects.toThrow(
-        BrowserCdpEndpointBlockedError,
-      );
+      await expect(connectBrowser(cdp.httpUrl, undefined, policy)).rejects.toThrow(BrowserCdpEndpointBlockedError);
       await sleep(50);
       expect(forbidden.connections).toBe(0);
     } finally {
@@ -37,14 +35,14 @@ describe('connectBrowser discovery under a strict policy', () => {
     }
   });
 
-  it('control: without a policy the advertised endpoint is dialed', async () => {
+  it('control: a broad private-network opt-in dials the advertised endpoint', async () => {
     const advertised = await startTcpSink();
     advertised.release();
     const cdp = await startFakeCdpServer({
       versionWsUrl: () => `ws://127.0.0.1:${String(advertised.port)}/devtools/browser/x`,
     });
     try {
-      await expect(connectBrowser(cdp.httpUrl)).rejects.toThrow();
+      await expect(connectBrowser(cdp.httpUrl, undefined, { dangerouslyAllowPrivateNetwork: true })).rejects.toThrow();
       expect(advertised.connections).toBeGreaterThan(0);
     } finally {
       await cdp.close();

@@ -295,6 +295,8 @@ await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; br
 ```
 
 Always call `stop()` when finished: it closes a Chrome you launched, even if connected handles remain, and leaves one you only connected to running.
+Loopback CDP connections work by default. For a private remote Chrome, pass its exact hostname in `connect`’s `ssrfPolicy.allowedHostnames`.
+
 Navigation to private or loopback addresses is blocked by default. When the user asks for local access, allow only that host: `launch({ ssrfPolicy: { allowedHostnames: ['localhost'] } })` (list the exact host you navigate to, for example `127.0.0.1`). Use `dangerouslyAllowPrivateNetwork: true` only when the user asks for the whole private network. `hostnameAllowlist` is a filter and grants no private-network access.
 
 ## Recovery

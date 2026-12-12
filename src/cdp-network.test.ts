@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 
 import { BrowserClaw } from './browser.js';
@@ -13,7 +13,7 @@ import { getChromeWebSocketEndpoint, getChromeWebSocketUrl, isChromeReachable } 
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import { connectBrowser, disconnectBrowser } from './connection.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
-import { createPinnedLookup } from './security.js';
+import { BrowserCdpEndpointBlockedError, createPinnedLookup } from './security.js';
 
 const { dnsMock } = vi.hoisted(() => ({ dnsMock: vi.fn() }));
 vi.mock('node:dns/promises', async (importOriginal) => ({
@@ -41,10 +41,32 @@ async function httpFixture(handler: (req: IncomingMessage, res: ServerResponse) 
 }
 
 describe('pinned CDP network', () => {
+  beforeEach(async () => {
+    const dns = await vi.importActual<typeof DnsPromises>('node:dns/promises');
+    dnsMock.mockImplementation(dns.lookup);
+  });
+
   afterEach(async () => {
     await disconnectBrowser();
     vi.restoreAllMocks();
     dnsMock.mockReset();
+  });
+
+  it('bounds the initial DNS lookup for both reachability and connect', async () => {
+    vi.useFakeTimers();
+    dnsMock.mockReturnValue(Promise.race([]));
+    const url = 'https://unresolved-cdp.example.test';
+    try {
+      const probe = expect(isChromeReachable(url, 100)).resolves.toBe(false);
+      const connect = expect(BrowserClaw.connect(url)).rejects.toThrow('Cannot connect to Chrome');
+      await vi.advanceTimersByTimeAsync(100);
+      await probe;
+      await vi.advanceTimersByTimeAsync(2900);
+      await connect;
+      expect(dnsMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('uses the configured WebSocket when only HTTP discovery is rate limited', async () => {
@@ -313,6 +335,12 @@ describe('pinned CDP network', () => {
     const started = Date.now();
     await expect(getChromeWebSocketUrl('http://dns-hangs.invalid:9222', 30, undefined, {})).rejects.toThrow();
     expect(Date.now() - started).toBeLessThan(300);
+  });
+
+  it('enforces the default CDP policy before probing a configured private address', async () => {
+    await expect(BrowserClaw.connect('http://192.168.1.100:9222')).rejects.toBeInstanceOf(
+      BrowserCdpEndpointBlockedError,
+    );
   });
 
   it('carries the policy-validated DNS answer through discovery and Playwright without a dial-time lookup', async () => {

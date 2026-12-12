@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
+import { BrowserClaw } from './browser.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
-import { connectBrowser, disconnectBrowser } from './connection.js';
+import { connectBrowser, disconnectBrowser, getStealthEnabledForCdpUrl } from './connection.js';
 import { startFakeCdpServer } from './fake-cdp.test-support.js';
 import { BrowserCdpEndpointBlockedError } from './security.js';
 
@@ -28,18 +29,23 @@ describe('CDP discovery authority with explicit private-host trust', () => {
     }
   });
 
-  it('control: a broad private-network opt-in actually connects to the same discovered changed port', async () => {
+  it('allows a changed port for an opted-in handle and denies reuse by a default-policy handle', async () => {
     const target = await startConnectionCdpServer();
     const discovery = await startFakeCdpServer({
       versionWsUrl: () => `${target.httpUrl.replace('http:', 'ws:')}/devtools/browser/fake`,
     });
     try {
-      const connected = await connectBrowser(discovery.httpUrl, undefined, {
-        dangerouslyAllowPrivateNetwork: true,
+      const connected = await BrowserClaw.connect(discovery.httpUrl, {
+        ssrfPolicy: { dangerouslyAllowPrivateNetwork: true },
       });
-      expect(connected.browser.isConnected()).toBe(true);
+      await expect(BrowserClaw.connect(discovery.httpUrl, { stealth: true })).rejects.toBeInstanceOf(
+        BrowserCdpEndpointBlockedError,
+      );
+      expect(getStealthEnabledForCdpUrl(discovery.httpUrl)).toBe(false);
+      await connected.tabs();
       expect(target.handshakes).toBe(1);
       expect(target.connections).toBe(1);
+      await connected.stop();
     } finally {
       await disconnectBrowser();
       await discovery.close();

@@ -2284,9 +2284,11 @@ describe('security.ts', () => {
   });
 
   describe('assertCdpEndpointAllowed', () => {
-    it('is a no-op when no policy is provided', async () => {
+    it('allows configured loopback and blocks private endpoints when no policy is provided', async () => {
       await expect(assertCdpEndpointAllowed('http://localhost:9222')).resolves.toBeUndefined();
-      await expect(assertCdpEndpointAllowed('http://169.254.169.254/')).resolves.toBeUndefined();
+      await expect(assertCdpEndpointAllowed('http://192.168.1.100:9222')).rejects.toThrow(
+        BrowserCdpEndpointBlockedError,
+      );
     });
 
     it('blocks a discovered endpoint whose authority differs from the configured endpoint', async () => {
@@ -2319,8 +2321,8 @@ describe('security.ts', () => {
 
     it('scopes discovery to a public CDP host without granting it a private-IP exemption', async () => {
       const scoped = scopeCdpPolicyToConfiguredEndpoint('http://cdp.example.com:9222', STRICT_POLICY);
-      expect(scoped?.allowedHostnames).toEqual([]);
-      expect(scoped?.hostnameAllowlist).toEqual(['cdp.example.com']);
+      expect(scoped.allowedHostnames).toEqual([]);
+      expect(scoped.hostnameAllowlist).toEqual(['cdp.example.com']);
       await expect(
         resolvePinnedHostnameWithPolicy('cdp.example.com', { lookupFn: mockPrivateLookup(), policy: scoped }),
       ).rejects.toThrow(InvalidBrowserNavigationUrlError);
@@ -2336,38 +2338,31 @@ describe('security.ts', () => {
     });
 
     it('keeps the private exemption for a loopback host and for a caller-allow-listed host', async () => {
-      expect(scopeCdpPolicyToConfiguredEndpoint('http://127.0.0.1:9222', STRICT_POLICY)?.allowedHostnames).toEqual([
+      expect(scopeCdpPolicyToConfiguredEndpoint('http://127.0.0.1:9222', STRICT_POLICY).allowedHostnames).toEqual([
         '127.0.0.1',
       ]);
       const allowListed = scopeCdpPolicyToConfiguredEndpoint('http://cdp.corp.example:9222', {
         ...STRICT_POLICY,
         allowedHostnames: ['cdp.corp.example'],
       });
-      expect(allowListed?.allowedHostnames).toEqual(['cdp.corp.example']);
+      expect(allowListed.allowedHostnames).toEqual(['cdp.corp.example']);
       await expect(
         resolvePinnedHostnameWithPolicy('cdp.corp.example', { lookupFn: mockPrivateLookup(), policy: allowListed }),
       ).resolves.toBeDefined();
     });
 
-    it('holds a discovered endpoint on another host to the default policy when none is passed', async () => {
-      const configuredUrl = 'http://192.168.1.50:9222';
-      for (const discoveredUrl of [
-        'ws://192.168.1.100:9222/devtools/browser/abc',
-        'ws://169.254.169.254/devtools/browser/abc',
-      ]) {
-        await expect(
-          assertCdpEndpointAllowed(discoveredUrl, undefined, { source: 'discovered', configuredUrl }),
-        ).rejects.toThrow(BrowserCdpEndpointBlockedError);
-      }
-      for (const discoveredUrl of [
-        'ws://192.168.1.50:9222/devtools/browser/abc',
-        'ws://192.168.1.50:9333/devtools/browser/abc',
-        'ws://93.184.216.34:9222/devtools/browser/abc',
-      ]) {
-        await expect(
-          assertCdpEndpointAllowed(discoveredUrl, undefined, { source: 'discovered', configuredUrl }),
-        ).resolves.toBeUndefined();
-      }
+    it.each([
+      'ws://192.168.1.100:9222/devtools/browser/abc',
+      'ws://169.254.169.254/devtools/browser/abc',
+      'ws://93.184.216.34:9222/devtools/browser/abc',
+      'ws://127.0.0.1:9333/devtools/browser/abc',
+    ])('rejects a changed discovery authority without a policy (%s)', async (url) => {
+      await expect(
+        assertCdpEndpointAllowed(url, undefined, {
+          source: 'discovered',
+          configuredUrl: 'http://127.0.0.1:9222',
+        }),
+      ).rejects.toThrow('discovered CDP endpoint changed configured authority');
     });
 
     it('does not enforce discovered-authority matching when private network is allowed', async () => {
@@ -2425,8 +2420,15 @@ describe('security.ts', () => {
       },
     );
 
-    it('is a no-op when policy is undefined explicitly', async () => {
-      await expect(assertCdpEndpointAllowed('http://localhost:9222', undefined)).resolves.toBeUndefined();
+    it('permits same-authority loopback discovery using the default policy', async () => {
+      const configuredUrl = 'http://127.0.0.1:9222';
+      const scoped = scopeCdpPolicyToConfiguredEndpoint(configuredUrl);
+      await expect(
+        assertCdpEndpointAllowed('ws://127.0.0.1:9222/devtools/browser/abc', scoped, {
+          source: 'discovered',
+          configuredUrl,
+        }),
+      ).resolves.toBeUndefined();
     });
 
     it('allows loopback hostnames even under a strict policy', async () => {

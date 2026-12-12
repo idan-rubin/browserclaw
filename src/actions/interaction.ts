@@ -49,6 +49,7 @@ const MAX_HOLD_MS = 30_000;
 const MAX_MOUSE_MOVE_STEPS = 100;
 const MAX_MOUSE_CLICK_COUNT = 100;
 const WHEEL_FRAME_WAIT_MS = 250;
+const DRAG_RELEASE_TIMEOUT_MS = 250;
 const MOUSE_BUTTONS = new Set(['left', 'right', 'middle']);
 const DEFAULT_SCROLL_TIMEOUT_MS = 20_000;
 const CHECKABLE_ROLES = new Set(['menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'switch']);
@@ -716,16 +717,34 @@ export async function dragViaPlaywright(opts: {
   const deadline = interactionDeadline(opts.timeoutMs);
   const previousUrl = page.url();
   const receipt = recordActionReceipt(page);
+  let rejectCleanupWait!: (reason: Error) => void;
+  const cleanupTimeout = new Promise<never>((_, reject) => {
+    rejectCleanupWait = reject;
+  });
 
   try {
     opts.signal?.throwIfAborted();
     await assertInteractionNavigationCompletedSafely({
+      abortPromise: cleanupTimeout,
       action: async () => {
         const start = await resolveLocator(page, resolvedStart, { deadline, signal: opts.signal });
         const end = await resolveLocator(page, resolvedEnd, { deadline, signal: opts.signal });
         await awaitTargetPresence(page, start.locator, presenceTarget(resolvedStart), deadline, opts.signal);
         await awaitTargetPresence(page, end.locator, presenceTarget(resolvedEnd), deadline, opts.signal);
-        await start.locator.dragTo(end.locator, { timeout: deadline.remaining(), signal: opts.signal });
+        try {
+          await start.locator.dragTo(end.locator, { timeout: deadline.remaining(), signal: opts.signal });
+        } catch (error) {
+          // Keep late mouse-up navigation guarded even when the caller's cleanup budget expires.
+          const timer = setTimeout(rejectCleanupWait, Math.min(deadline.remaining(), DRAG_RELEASE_TIMEOUT_MS), error);
+          try {
+            await page.mouse.up();
+          } catch {
+            console.warn('[browserclaw] could not release the mouse after a failed drag');
+          } finally {
+            clearTimeout(timer);
+          }
+          throw error;
+        }
       },
       cdpUrl: opts.cdpUrl,
       page,

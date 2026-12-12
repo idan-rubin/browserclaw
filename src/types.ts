@@ -526,8 +526,8 @@ export interface WaitOptions {
   state?: 'attached' | 'detached' | 'visible' | 'hidden';
   /**
    * Wait until the URL matches. A string must match the whole URL; use `**` wildcards
-   * (`'**\/checkout/success'`) or a RegExp to match part of it. A wildcard matches any
-   * characters, `/` included. A function receives a `URL` and runs in Node, so unlike `fn`
+   * (`'**\/checkout/success'`) or a RegExp to match part of it. A single star stays within
+   * a segment and two stars can span slashes. A function receives a `URL` and runs in Node, so unlike `fn`
    * it can use closures.
    */
   url?: string | RegExp | ((url: URL) => boolean);

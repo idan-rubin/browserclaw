@@ -711,7 +711,13 @@ export async function navigateViaPlaywright(opts: {
   await assertBrowserNavigationAllowed({ url, ...withBrowserNavigationPolicy(policy, proxyModeOpts(opts.cdpUrl)) });
 
   const timeout = Math.max(1000, Math.min(120000, opts.timeoutMs ?? 20000));
-  let page = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: policy });
+  const pageSelection = {
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    cdpPolicy: opts.ssrfPolicy,
+    ssrfPolicy: policy,
+  };
+  let page = await getPageForTargetId(pageSelection);
   let pageState = ensurePageState(page);
 
   const navigate = async () =>
@@ -770,11 +776,11 @@ export async function navigateViaPlaywright(opts: {
       page,
       targetId: opts.targetId,
       reason: 'retry navigate after detached frame',
-      ssrfPolicy: policy,
+      ssrfPolicy: opts.ssrfPolicy,
     }).catch(() => {
       /* intentional no-op */
     });
-    page = await getPageForTargetId({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, ssrfPolicy: policy });
+    page = await getPageForTargetId(pageSelection);
     pageState = ensurePageState(page);
     navigationResult = await navigateWithDownloadCapture();
   }
@@ -987,7 +993,7 @@ export async function createPageViaPlaywright(opts: {
     });
   }
 
-  const { browser } = await connectBrowser(opts.cdpUrl, undefined, policy, { stealth: opts.stealth });
+  const { browser } = await connectBrowser(opts.cdpUrl, undefined, opts.ssrfPolicy, { stealth: opts.stealth });
   const context = opts.recordVideo
     ? (recordingContexts.get(opts.cdpUrl) ??
       (await createRecordingContext(browser, opts.cdpUrl, opts.recordVideo, opts.stealth)))

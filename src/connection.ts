@@ -18,7 +18,7 @@ import {
   hasProxyEnvConfigured,
   isCdpUrlProxyRouted,
 } from './chrome-launcher.js';
-import { connectionOwnerSignal } from './connection-operation.js';
+import { connectionOwner } from './connection-operation.js';
 import { BrowserTabNotFoundError, UnresponsiveCdpTargetError } from './errors.js';
 import { pageTargetId } from './page-target.js';
 import {
@@ -38,7 +38,6 @@ import {
   cdpEndpointAuthority,
   describeCdpEndpointForError,
   getHeadersWithAuth,
-  isPrivateNetworkAllowedByPolicy,
   scopeCdpPolicyToConfiguredEndpoint,
   stripUrlCredentials,
   assertBrowserNavigationResultAllowed,
@@ -260,7 +259,7 @@ function noProxyValueCoversLocalhost(value: string | undefined): boolean {
       .map((entry) => entry.trim().toLowerCase())
       .filter(Boolean),
   );
-  return entries.has('localhost') && entries.has('127.0.0.1') && entries.has('[::1]');
+  return entries.has('localhost') && entries.has('127.0.0.1') && (entries.has('[::1]') || entries.has('::1'));
 }
 
 function noProxyAlreadyCoversLocalhost(): boolean {
@@ -352,6 +351,7 @@ export { getHeadersWithAuth, stripUrlCredentials } from './security.js';
 
 interface CachedConnection {
   endpointPolicy?: SsrfPolicy;
+  dial?: { endpoint: CdpEndpoint; policyKey: string };
   browser: Browser;
   cdpUrl: string;
   onDisconnected?: () => void;
@@ -474,6 +474,7 @@ export function acquireBrowserConnectionLease(
       if (state.records.size === 0 && connectionLeasesByCdpUrl.get(normalized) === state) {
         delete state.credentials;
         connectionLeasesByCdpUrl.delete(normalized);
+        lastPolicyByCdpUrl.delete(normalized);
         sessionByCdpUrl.delete(normalized);
       }
       if (!shouldRetire && !orphanedRedial) return false;
@@ -710,7 +711,7 @@ function takeCachedConnection(normalized: string, expectedBrowser?: Browser): Ca
 
 export function evictStaleConnection(cdpUrl: string, expectedBrowser: Browser): void {
   const normalized = normalizeCdpUrl(cdpUrl);
-  if (connectionOwnerSignal(normalized)?.aborted !== true) retireStaleAdapter(normalized, expectedBrowser);
+  if (connectionOwner(normalized)?.signal.aborted !== true) retireStaleAdapter(normalized, expectedBrowser);
 }
 
 function retireStaleAdapter(normalized: string, expectedBrowser: Browser): void {
@@ -823,7 +824,8 @@ export async function connectBrowser(
   const ownToken = authToken !== undefined && authToken !== '' ? authToken : undefined;
   // A caller that brings its own credentials is a new client; any other call is made for a handle that is already open.
   const bringsCredentials = credentials === 'own' || ownToken !== undefined;
-  const ownerSignal = bringsCredentials ? undefined : connectionOwnerSignal(normalized);
+  const owner = bringsCredentials ? undefined : connectionOwner(normalized);
+  const ownerSignal = owner?.signal;
   if (ownerSignal) {
     signal = signal ? AbortSignal.any([ownerSignal, signal]) : ownerSignal;
     signal.throwIfAborted();
@@ -841,20 +843,36 @@ export async function connectBrowser(
   await leaseRetirements.get(normalized)?.catch(() => undefined);
   assertSameSession();
   signal?.throwIfAborted();
-  if (observeOptions?.stealth === true && stealthByCdpUrl.get(normalized) !== true)
-    stealthByCdpUrl.set(normalized, true);
-  const effectiveObserveOptions: ObserveOptions = { stealth: getStealthEnabledForCdpUrl(normalized) };
-  const observeCached = async (connected: CachedConnection): Promise<CachedConnection> => {
-    if (observeOptions?.stealth === true) await observeBrowser(connected.browser, { stealth: true });
-    return connected;
-  };
+  const wantsStealth = observeOptions?.stealth === true;
 
   // Only return a cached connection once its initialization has completed.
   // A new client presents only its own token; a re-dial for an open handle reuses the session's.
   const tokenToDial = (): string | undefined => (bringsCredentials ? ownToken : sessionByCdpUrl.get(normalized)?.token);
   let dialToken = tokenToDial();
-  if (ssrfPolicy !== undefined) lastPolicyByCdpUrl.set(normalized, ssrfPolicy);
-  const effectivePolicy = ssrfPolicy ?? lastPolicyByCdpUrl.get(normalized);
+  const effectivePolicy =
+    owner?.cdpPolicy ?? ssrfPolicy ?? (bringsCredentials ? {} : lastPolicyByCdpUrl.get(normalized)) ?? {};
+  const policyKey = blockedPolicyKey(effectivePolicy);
+  const observeCached = async (connected: CachedConnection): Promise<CachedConnection> => {
+    const dial = connected.dial;
+    if (dial && dial.policyKey !== policyKey) {
+      await resolveCdpEndpointPin(normalized, effectivePolicy, undefined, signal);
+      const allowed = await resolveCdpEndpointPin(
+        dial.endpoint.url,
+        scopeCdpPolicyToConfiguredEndpoint(normalized, effectivePolicy),
+        { source: 'discovered', configuredUrl: normalized },
+        signal,
+      );
+      if (dial.endpoint.addresses?.every((address) => allowed.addresses.includes(address)) !== true)
+        throw new BrowserCdpEndpointBlockedError('CDP endpoint blocked: cached socket addresses changed');
+      assertSameSession();
+      signal?.throwIfAborted();
+    }
+    if (wantsStealth) {
+      await observeBrowser(connected.browser, { stealth: true });
+      if (cachedByCdpUrl.get(normalized) === connected) stealthByCdpUrl.set(normalized, true);
+    }
+    return connected;
+  };
   const existing_cached = cachedByCdpUrl.get(normalized);
   if (
     existing_cached &&
@@ -917,10 +935,14 @@ export async function connectBrowser(
         if (discovered === null && !isWebSocketUrl(normalized)) {
           if (stripUrlCredentials(normalized) !== normalized)
             throw new Error('Authenticated CDP HTTP endpoint did not expose a usable WebSocket URL.');
-          if (effectivePolicy !== undefined && !isPrivateNetworkAllowedByPolicy(effectivePolicy))
-            throw new Error('CDP HTTP endpoint did not expose a usable WebSocket URL; refusing an unvalidated dial.');
+          throw new Error('CDP HTTP endpoint did not expose a usable WebSocket URL; refusing an unvalidated dial.');
         }
-        const endpoint = discovered ?? { url: normalized, lookup: configuredPin?.lookup };
+        const configuredEndpoint = {
+          url: normalized,
+          lookup: configuredPin.lookup,
+          addresses: configuredPin.addresses,
+        };
+        let endpoint: CdpEndpoint = discovered ?? configuredEndpoint;
         const connectAt = async (target: CdpEndpoint) => {
           const headers = dialHeaders(target.url);
           // Credentials travel in the Authorization header; never in the dialed URL.
@@ -942,12 +964,12 @@ export async function connectBrowser(
             endpoint.url === normalized
           )
             throw connectErr;
-          browser = await connectAt({
-            url: normalized,
-            lookup: configuredPin?.lookup,
+          endpoint = {
+            ...configuredEndpoint,
             advertisedUrl: endpoint.advertisedUrl,
             discoveryRedirected: endpoint.discoveryRedirected,
-          });
+          };
+          browser = await connectAt(endpoint);
         }
         if (isCancelled()) {
           connectionAttempt.retired = { browser, cdpUrl: normalized };
@@ -970,9 +992,11 @@ export async function connectBrowser(
         transferBrowserLeases(normalized, browser);
         browser.on('disconnected', onDisconnected);
         connected.endpointPolicy = effectivePolicy;
+        connected.dial = { endpoint, policyKey };
+        lastPolicyByCdpUrl.set(normalized, effectivePolicy);
         try {
           if (await isHeadlessChromium(browser)) markHeadlessBrowser(browser);
-          await observeBrowser(browser, effectiveObserveOptions);
+          await observeBrowser(browser, { stealth: wantsStealth || getStealthEnabledForCdpUrl(normalized) });
           if (isDisconnected()) throw new Error('Browser disconnected while connecting.');
           if (isCancelled()) throw new Error('Playwright connection attempt was superseded.');
         } catch (error) {
@@ -981,6 +1005,7 @@ export async function connectBrowser(
           void closeTrackedConnection(connected).catch(() => undefined);
           throw error;
         }
+        if (wantsStealth) stealthByCdpUrl.set(normalized, true);
         return connected;
       } catch (err) {
         if (isPolicyError(err) || err instanceof CdpRateLimitError) throw err;
@@ -1072,16 +1097,17 @@ async function tryTerminateExecutionViaCdp(
   ownsAdapter: () => boolean = () => true,
 ): Promise<void> {
   const endpoint = normalizeCdpUrl(cdpUrl);
-  const owner = connectionOwnerSignal(endpoint);
+  const owner = connectionOwner(endpoint);
   const session = sessionByCdpUrl.get(endpoint);
   const isCurrent = (): boolean =>
-    owner?.aborted !== true && sessionByCdpUrl.get(endpoint) === session && ownsAdapter();
+    owner?.signal.aborted !== true && sessionByCdpUrl.get(endpoint) === session && ownsAdapter();
   if (!isCurrent()) return;
-  await assertCdpEndpointAllowed(cdpUrl, ssrfPolicy);
+  const endpointPolicy = owner?.cdpPolicy ?? ssrfPolicy ?? lastPolicyByCdpUrl.get(endpoint);
+  await assertCdpEndpointAllowed(cdpUrl, endpointPolicy);
   if (!isCurrent()) return;
   const httpBase = isWebSocketUrl(cdpUrl) ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl) : cdpUrl;
   const listUrl = appendCdpPath(httpBase, '/json/list');
-  const controlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
+  const controlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, endpointPolicy);
   const targets = await fetchJsonForCdp(listUrl, 2000, controlPolicy, cdpUrl, session?.token);
 
   if (!Array.isArray(targets) || !isCurrent()) return;
@@ -1100,7 +1126,7 @@ async function tryTerminateExecutionViaCdp(
   if (!isCurrent()) return;
   const headers = bearerHeadersFor(cdpUrl, wsUrl, session?.token);
   const socket = await openPinnedCdpSocket(
-    { url: wsUrl, lookup: pin?.lookup },
+    { url: wsUrl, lookup: pin.lookup },
     { timeoutMs: 2000, ...(headers ? { headers } : {}) },
   ).catch(() => null);
   if (socket === null) return;
@@ -1156,8 +1182,8 @@ export async function forceDisconnectPlaywrightConnection(opts: {
   page?: Page;
 }): Promise<void> {
   const normalized = normalizeCdpUrl(opts.cdpUrl);
-  const owner = connectionOwnerSignal(normalized);
-  if (owner?.aborted === true) return;
+  const owner = connectionOwner(normalized);
+  if (owner?.signal.aborted === true) return;
   const cur = cachedByCdpUrl.get(normalized);
   if (!cur) {
     // Legacy callers can time out while their first connection is still queued.
@@ -1299,6 +1325,10 @@ interface PageSelectionOptions {
   signal?: AbortSignal;
 }
 
+interface PageLookupOptions extends PageSelectionOptions {
+  cdpPolicy?: SsrfPolicy;
+}
+
 const ATTACHING_PAGE_WAIT_MS = 10_000;
 const ATTACHING_PAGE_POLL_MS = 50;
 
@@ -1326,7 +1356,7 @@ async function waitForAttachingPage(
   return undefined;
 }
 
-async function getPageForTargetIdOnce(opts: PageSelectionOptions) {
+async function getPageForTargetIdOnce(opts: PageLookupOptions) {
   opts.signal?.throwIfAborted();
   if (
     opts.targetId !== undefined &&
@@ -1334,7 +1364,8 @@ async function getPageForTargetIdOnce(opts: PageSelectionOptions) {
     isBlockedTarget(opts.cdpUrl, opts.targetId, opts.ssrfPolicy)
   )
     throw new BlockedBrowserTargetError();
-  const { browser } = await connectBrowser(opts.cdpUrl, undefined, opts.ssrfPolicy, undefined, opts.signal);
+  const cdpPolicy = 'cdpPolicy' in opts ? opts.cdpPolicy : opts.ssrfPolicy;
+  const { browser } = await connectBrowser(opts.cdpUrl, undefined, cdpPolicy, undefined, opts.signal);
   const pages = getAllPages(browser);
   if (!pages.length) throw new Error('No pages available in the connected browser.');
   const { accessible, blockedCount } = await partitionAccessiblePages({
@@ -1388,7 +1419,7 @@ async function getPageForTargetIdOnce(opts: PageSelectionOptions) {
   return found;
 }
 
-export async function getPageForTargetId(opts: PageSelectionOptions) {
+export async function getPageForTargetId(opts: PageLookupOptions) {
   opts.signal?.throwIfAborted();
   const cachedBrowser = cachedByCdpUrl.get(normalizeCdpUrl(opts.cdpUrl))?.browser;
   const select = async () => {
@@ -1585,7 +1616,10 @@ async function recentlyShownPageIds(connection: CachedConnection): Promise<strin
   if (!headers.Authorization && authToken !== undefined) headers.Authorization = `Bearer ${authToken}`;
   const targets: unknown = await fetchCdpJson(url, {
     timeoutMs: 2000,
-    ssrfPolicy: scopeCdpPolicyToConfiguredEndpoint(cdpUrl, connection.endpointPolicy),
+    ssrfPolicy: scopeCdpPolicyToConfiguredEndpoint(
+      cdpUrl,
+      connectionOwner(cdpUrl)?.cdpPolicy ?? connection.endpointPolicy,
+    ),
     configuredUrl: cdpUrl,
     headers,
   }).catch(() => undefined);

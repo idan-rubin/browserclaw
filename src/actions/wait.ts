@@ -199,7 +199,7 @@ export async function waitForViaPlaywright(
     }
     const url = typeof opts.url === 'string' ? opts.url.trim() : opts.url;
     if (url !== undefined && url !== '') {
-      const matcher = typeof url === 'string' && url.includes('*') ? waitUrlMatcher(url) : url;
+      const matcher = typeof url === 'string' ? waitUrlMatcher(url) : url;
       await step(async () => {
         try {
           await page.waitForURL(matcher, waitOptions());

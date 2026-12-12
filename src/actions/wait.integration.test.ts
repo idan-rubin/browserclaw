@@ -141,14 +141,14 @@ describe.skipIf(executablePath === undefined)('document-bound waits (real Chromi
     );
     await page.goto('http://127.0.0.1:12345/');
     const ssrfPolicy = { dangerouslyAllowPrivateNetwork: true };
-    const pending = waitForViaPlaywright({ cdpUrl: 'test', url: 'http*/orders/*/done', timeoutMs: 1500, ssrfPolicy });
+    const pending = waitForViaPlaywright({ cdpUrl: 'test', url: '**/orders/**/done', timeoutMs: 1500, ssrfPolicy });
     await page.evaluate(() => {
       history.pushState({}, '', '/orders/2026/12/done');
     });
     await pending;
     await waitForViaPlaywright({ cdpUrl: 'test', url: '**/{orders,cart}/**/{done,paid}', timeoutMs: 1000, ssrfPolicy });
     await expect(
-      waitForViaPlaywright({ cdpUrl: 'test', url: 'http*/orders/*/cancelled', timeoutMs: 500, ssrfPolicy }),
+      waitForViaPlaywright({ cdpUrl: 'test', url: '**/orders/**/cancelled', timeoutMs: 500, ssrfPolicy }),
     ).rejects.toThrow('timed out after 500ms');
   });
 

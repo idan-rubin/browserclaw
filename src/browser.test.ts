@@ -106,10 +106,8 @@ it('shows only the CDP origin when an endpoint is unreachable', async () => {
   const chrome = await import('./chrome-launcher.js');
   const probe = vi.spyOn(chrome, 'checkChromeReachability').mockResolvedValue(false);
   try {
-    await expect(
-      BrowserClaw.connect('https://test:fixture@cdp.example.test/provider-key?q=fixture#fragment'),
-    ).rejects.toThrow(
-      /^Cannot connect to Chrome at https:\/\/cdp\.example\.test\. Is Chrome running with --remote-debugging-port\?$/,
+    await expect(BrowserClaw.connect('https://test:fixture@127.0.0.1/provider-key?q=fixture#fragment')).rejects.toThrow(
+      /^Cannot connect to Chrome at https:\/\/127\.0\.0\.1\. Is Chrome running with --remote-debugging-port\?$/,
     );
   } finally {
     probe.mockRestore();
