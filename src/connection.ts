@@ -433,7 +433,7 @@ export function acquireBrowserConnectionLease(
   endpoint: string;
   signal: AbortSignal;
   bind: (browser: Browser) => void;
-  release: () => Promise<boolean>;
+  release: (reason?: string) => Promise<boolean>;
 } {
   const normalized = normalizeCdpUrl(cdpUrl);
   const state: ConnectionLeaseState = connectionLeasesByCdpUrl.get(normalized) ?? {
@@ -458,9 +458,9 @@ export function acquireBrowserConnectionLease(
         throw new Error('Browser connection lease is already bound or released.');
       record.browser = connected;
     },
-    release: async () => {
+    release: async (reason = SESSION_ENDED_MESSAGE) => {
       if (controller.signal.aborted) return false;
-      controller.abort(new Error(SESSION_ENDED_MESSAGE));
+      controller.abort(new Error(reason));
       state.records.delete(record);
       const browser = record.browser;
       const shouldRetire =
@@ -1521,7 +1521,7 @@ function isVendorNewTabUrl(normalized: string): boolean {
   return false;
 }
 
-function isBlankUrl(url: string): boolean {
+export function isBlankUrl(url: string): boolean {
   if (url === '' || url === 'about:blank') return true;
   return isVendorNewTabUrl(url.trim().toLowerCase());
 }

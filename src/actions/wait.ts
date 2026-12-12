@@ -2,7 +2,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import type { Frame, JSHandle } from 'playwright-core';
 
-import { createUrlWaitMatcher } from '../capture/url-pattern.js';
 import { pendingRequestsForState } from '../cdp-network-log.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, resolveBoundedDelayMs } from '../connection.js';
 import { LoadStateTimeoutError } from '../errors.js';
@@ -10,6 +9,7 @@ import { describeUrlForError } from '../security.js';
 import type { PageState, SsrfPolicy, WaitOptions } from '../types.js';
 
 import { assertInteractionNavigationCompletedSafely } from './navigation.js';
+import { waitUrlMatcher } from './wait-url.js';
 
 const MAX_WAIT_TIME_MS = 30000;
 const MAX_REPORTED_PENDING_REQUESTS = 20;
@@ -199,9 +199,10 @@ export async function waitForViaPlaywright(
     }
     const url = typeof opts.url === 'string' ? opts.url.trim() : opts.url;
     if (url !== undefined && url !== '') {
+      const matcher = typeof url === 'string' ? waitUrlMatcher(url) : url;
       await step(async () => {
         try {
-          await page.waitForURL(typeof url === 'string' ? createUrlWaitMatcher(url) : url, waitOptions());
+          await page.waitForURL(matcher, waitOptions());
         } catch (error) {
           if (!isTimeoutError(error) || opts.signal?.aborted === true) throw error;
           throw urlWaitTimeoutError(url, page.url(), totalTimeout, error);

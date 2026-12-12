@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import type { Locator, Page } from 'playwright-core';
+import type { Frame, Locator, Page } from 'playwright-core';
 
 import {
   getPageForTargetId,
@@ -33,6 +33,7 @@ import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
 import { fillAndVerify } from './fill-verification.js';
+import { frameDocument, pageDocuments } from './frame-origin.js';
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
 import { clickStrictTarget, type StrictTargetSearch } from './strict-target.js';
@@ -134,13 +135,17 @@ export async function mouseClickViaPlaywright(opts: {
 }): Promise<ActionReceipt> {
   if (opts.clickCount !== undefined && opts.clickCount > MAX_MOUSE_CLICK_COUNT)
     throw new Error(`clickCount must be at most ${String(MAX_MOUSE_CLICK_COUNT)}`);
+  const delay =
+    opts.delayMs === undefined
+      ? undefined
+      : resolveBoundedDelayMs(opts.delayMs, 'mouseClick delayMs', MAX_CLICK_DELAY_MS);
   opts.signal?.throwIfAborted();
   const page = await getRestoredPageForTarget(opts);
   return await runGuardedInput(page, { ...opts, fileChooser: 'mouseClick' }, async () => {
     await page.mouse.click(opts.x, opts.y, {
       button: opts.button,
       clickCount: opts.clickCount,
-      delay: opts.delayMs,
+      delay,
     });
   });
 }
@@ -1035,6 +1040,8 @@ interface FileChooserUploadOptions extends UploadOptions {
   ssrfPolicy?: SsrfPolicy;
 }
 
+const ARMED_DOCUMENTS_READ_MS = 5000;
+
 // Invocation order must survive asynchronous page lookup and completed uploads.
 // The public arm counters remain Page-local; this sequence only orders admission.
 let nextUploadRequestSequence = 0;
@@ -1104,6 +1111,10 @@ async function armFileChooserUpload(
           // Dismissal is best-effort, but aborts must still terminate the upload.
         });
       };
+      const armedFrames = new Set<Frame>();
+      const forgetFrame = (frame: Frame) => {
+        armedFrames.delete(frame);
+      };
       try {
         assertCurrent();
         const fileChooserPromise = lifetime.run(
@@ -1113,6 +1124,12 @@ async function armFileChooserUpload(
           }),
         );
         void fileChooserPromise.catch(() => undefined);
+        for (const frame of page.frames()) armedFrames.add(frame);
+        page.on('framenavigated', forgetFrame);
+        const armed = await lifetime.run(
+          pageDocuments(page, Math.min(lifetime.remainingMs(), ARMED_DOCUMENTS_READ_MS)),
+        );
+        assertCurrent();
         markArmed();
         if (clickRef !== undefined) {
           await lifetime.run(
@@ -1131,6 +1148,30 @@ async function armFileChooserUpload(
         if (opts.paths === undefined || opts.paths.length === 0) {
           await dismiss();
           return;
+        }
+
+        const input = fileChooser.element();
+        const owner = await lifetime.run(input.ownerFrame());
+        assertCurrent();
+        // A frame that has not navigated since arming may answer. Any other is judged by what the browser says is in it.
+        const admits = async (frame: Frame): Promise<boolean> => {
+          if (armedFrames.has(frame)) return true;
+          const loaded = await lifetime.run(frameDocument(frame, lifetime.remainingMs())).catch((err: unknown) => {
+            lifetime.assertCurrent();
+            console.warn(
+              `[browserclaw] armFileUpload: could not read the chooser's document: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return undefined;
+          });
+          return loaded !== undefined && (armed.documents.has(loaded.id) || armed.origins.has(loaded.origin));
+        };
+        const answers = owner !== null && (await admits(owner));
+        assertCurrent();
+        if (!answers) {
+          await dismiss();
+          throw new Error(
+            'armFileUpload: the file chooser was opened by a document that was not in the page when the upload was armed. No file was sent.',
+          );
         }
 
         let resolvedFiles: Awaited<ReturnType<typeof resolveUploadFiles>>;
@@ -1162,15 +1203,10 @@ async function armFileChooserUpload(
               assertCurrent();
 
               try {
-                const input =
-                  typeof fileChooser.element === 'function' ? await Promise.resolve(fileChooser.element()) : null;
-                assertCurrent();
-                if (input !== null) {
-                  await input.evaluate((el: Element) => {
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                  });
-                }
+                await input.evaluate((el: Element) => {
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                });
               } catch (e: unknown) {
                 lifetime.assertCurrent();
                 console.warn(
@@ -1181,6 +1217,7 @@ async function armFileChooserUpload(
           }),
         );
       } finally {
+        page.off('framenavigated', forgetFrame);
         if (state.armIdUpload === armId) state.armIdUpload = 0;
       }
     },

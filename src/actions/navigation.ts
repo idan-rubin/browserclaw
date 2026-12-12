@@ -19,6 +19,7 @@ import {
   resolvePageByTargetIdForClose,
   withPageScopedCdpClient,
   isBlockedTarget,
+  isBlankUrl,
   isBlockedPageRef,
   isBrowserInternalTargetUrl,
   quarantineBlockedTarget,
@@ -841,15 +842,43 @@ export async function traverseHistoryViaPlaywright(opts: {
   }
 }
 
+async function isTabUrlAllowed(
+  cdpUrl: string,
+  url: string,
+  ssrfPolicy?: SsrfPolicy,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (isBlankUrl(url)) return true;
+  try {
+    await assertBrowserNavigationAllowed({
+      url,
+      ...withBrowserNavigationPolicy(ssrfPolicy, proxyModeOpts(cdpUrl)),
+      signal,
+    });
+    return true;
+  } catch (err) {
+    if (isPolicyDenyNavigationError(err)) return false;
+    throw err;
+  }
+}
+
+interface TabFilter {
+  urlContains: string;
+  titleContains: string;
+}
+
 async function listPagesViaPlaywrightOnce(
   cdpUrl: string,
   browser: Browser,
   ssrfPolicy?: SsrfPolicy,
+  signal?: AbortSignal,
+  filter?: TabFilter,
 ): Promise<BrowserTab[]> {
   const pages = getAllPages(browser);
   const results = await Promise.all(
     pages.map(async (page): Promise<BrowserTab | null> => {
       if (isBlockedPageRef(cdpUrl, page, ssrfPolicy)) return null;
+      if (filter && filter.urlContains !== '' && !page.url().includes(filter.urlContains)) return null;
       const info = await pageTargetInfo(page).catch((error: unknown) => {
         if (isRecoverablePlaywrightDisconnectError(error) && (!page.isClosed() || !browser.isConnected())) throw error;
         return null;
@@ -857,10 +886,14 @@ async function listPagesViaPlaywrightOnce(
       if (info === null || isBlockedTarget(cdpUrl, info.targetId, ssrfPolicy)) return null;
       const url = page.url();
       if (isBrowserInternalTargetUrl(url)) return null;
+      if (filter && (!url.includes(filter.urlContains) || !info.title.includes(filter.titleContains))) return null;
+      // A tab outside the policy stays listed so it can be closed, without what it shows.
+      const allowed = await isTabUrlAllowed(cdpUrl, url, ssrfPolicy, signal);
+      if (filter && (!allowed || page.url() !== url)) return null;
       return {
         targetId: info.targetId,
-        title: info.title,
-        url,
+        title: allowed ? info.title : '',
+        url: allowed ? url : '',
         type: 'page',
       };
     }),
@@ -878,6 +911,7 @@ async function listPagesWithRecovery(
   cdpUrl: string,
   ssrfPolicy?: SsrfPolicy,
   attempt: PageEnumerationAttempt = { cancelled: false },
+  filter?: TabFilter,
 ): Promise<BrowserTab[]> {
   const reusedCachedBrowser = hasCachedPlaywrightBrowserConnection(cdpUrl);
   const cancelled = (): boolean => attempt.cancelled;
@@ -888,7 +922,7 @@ async function listPagesWithRecovery(
       evictStaleConnection(cdpUrl, browser);
       throw new Error('Playwright page enumeration was cancelled.');
     }
-    return await listPagesViaPlaywrightOnce(cdpUrl, browser, ssrfPolicy);
+    return await listPagesViaPlaywrightOnce(cdpUrl, browser, ssrfPolicy, attempt.signal, filter);
   };
   try {
     return await read();
@@ -1098,14 +1132,36 @@ export async function waitForTabViaPlaywright(opts: {
   if (urlContains === '' && titleContains === '')
     throw new Error('A nonempty urlContains or titleContains is required');
   const timeout = Math.max(1000, Math.min(120000, opts.timeoutMs ?? 30000));
-  const start = Date.now();
   const POLL_INTERVAL_MS = 250;
+  const expiry = new AbortController();
+  const timer = setTimeout(() => {
+    expiry.abort();
+  }, timeout);
+  const expired = new Promise<undefined>((resolve) => {
+    expiry.signal.addEventListener(
+      'abort',
+      () => {
+        resolve(undefined);
+      },
+      { once: true },
+    );
+  });
 
-  while (Date.now() - start < timeout) {
-    const tabs = await listPagesViaPlaywright({ cdpUrl: opts.cdpUrl, ssrfPolicy: opts.ssrfPolicy });
-    const match = tabs.find((tab) => tab.url.includes(urlContains) && tab.title.includes(titleContains));
-    if (match) return match;
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  try {
+    while (!expiry.signal.aborted) {
+      const listing = listPagesWithRecovery(
+        opts.cdpUrl,
+        opts.ssrfPolicy,
+        { cancelled: false, signal: expiry.signal },
+        { urlContains, titleContains },
+      );
+      const tabs = await Promise.race([listing, expired]);
+      const match = tabs?.[0];
+      if (match) return match;
+      await Promise.race([new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS)), expired]);
+    }
+  } finally {
+    clearTimeout(timer);
   }
 
   const criteria: string[] = [];

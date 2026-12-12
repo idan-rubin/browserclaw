@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 
 import { describe, expect, it } from 'vitest';
 
-import { createUrlWaitMatcher, matchUrlPattern } from './url-pattern.js';
+import { matchUrlPattern } from './url-pattern.js';
 
 describe('capture URL patterns', () => {
   it.each([
@@ -21,6 +21,14 @@ describe('capture URL patterns', () => {
     ['*', '', false],
   ])('matches %s against %s', (pattern, url, expected) => {
     expect(matchUrlPattern(pattern, url)).toBe(expected);
+  });
+
+  it('checks a long run of wildcards in one pass over the address', () => {
+    const pattern = `*${'a*'.repeat(10_000)}b`;
+    const url = `https://example.com/${'a'.repeat(100_000)}b`;
+    const started = performance.now();
+    expect(matchUrlPattern(pattern, url)).toBe(true);
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   it('rejects an adversarial wildcard near-match without blocking the process', () => {
@@ -60,21 +68,5 @@ describe('capture URL patterns', () => {
       { timeout: 500, encoding: 'utf8' },
     );
     expect(previous.error).toMatchObject({ code: 'ETIMEDOUT' });
-  });
-});
-
-describe('URL wait patterns', () => {
-  it.each([
-    ['HTTPS://EXAMPLE.com:443', 'https://example.com/', true],
-    ['https://example.com/', 'https://example.com/login', false],
-    ['**/api/*', 'https://example.com/api/nested/value', false],
-    ['**/api/**/{done,ready}', 'https://example.com/api/ready', true],
-    ['**/api/**/{done,ready}', 'https://example.com/api/v2/items/done', true],
-    ['**/api/**/{done,ready}', 'https://example.com/api/v2/no', false],
-    ['**/api/*}', 'https://example.com/api/item?q=value}', true],
-    [String.raw`**/a\*b`, 'https://example.com/a*b', true],
-    [String.raw`**/a\*b`, 'https://example.com/ab', false],
-  ] as const)('matches %s against %s', (pattern, url, expected) => {
-    expect(createUrlWaitMatcher(pattern)(new URL(url))).toBe(expected);
   });
 });

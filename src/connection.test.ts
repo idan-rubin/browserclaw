@@ -915,12 +915,28 @@ describe('tryTerminateExecutionViaCdp SSRF validation', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('rejects a changed authority by default before opening the socket', async () => {
+  it('rejects a crafted webSocketDebuggerUrl on another private host when no policy is provided', async () => {
     vi.spyOn(cdpNetwork, 'fetchCdpJson').mockResolvedValue(craftedList);
-    const socket = vi.spyOn(cdpNetwork, 'openPinnedCdpSocket');
+    const webSocketMock = vi.spyOn(cdpNetwork, 'openPinnedCdpSocket');
+
     await expect(tryTerminateExecutionViaCdp('http://127.0.0.1:9222', 'T1')).rejects.toThrow(
       BrowserCdpEndpointBlockedError,
     );
-    expect(socket).not.toHaveBeenCalled();
+    expect(webSocketMock).not.toHaveBeenCalled();
+  });
+
+  it('dials a discovered webSocketDebuggerUrl on the configured authority when no policy is provided', async () => {
+    vi.spyOn(cdpNetwork, 'fetchCdpJson').mockResolvedValue([
+      { id: 'T1', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/T1' },
+    ]);
+    const webSocketMock = vi
+      .spyOn(cdpNetwork, 'openPinnedCdpSocket')
+      .mockRejectedValue(new Error('socket unavailable in test'));
+
+    await expect(tryTerminateExecutionViaCdp('http://127.0.0.1:9222', 'T1')).resolves.toBeUndefined();
+    expect(webSocketMock).toHaveBeenCalledWith(
+      { url: 'ws://127.0.0.1:9222/devtools/page/T1', lookup: expect.any(Function) as unknown },
+      { timeoutMs: 2000 },
+    );
   });
 });

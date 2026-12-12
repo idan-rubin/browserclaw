@@ -559,12 +559,15 @@ export function toAIFriendlyError(error: unknown, selector: string, timeoutMs?: 
       `Element "${label}" timed out after ${timeoutMs !== undefined ? String(timeoutMs) : timeoutMatch[1]}ms — element may be hidden or not interactable. Run a new snapshot to see current page elements.`,
     );
   }
+  // Playwright's call log echoes the arguments of the failed action, typed values included.
+  const callLogStart = message.search(/\r?\n\s*Call log:/);
   // Strip Playwright locator internals so AI agents don't see implementation details
-  const cleaned = message
+  const cleaned = (callLogStart === -1 ? message : message.slice(0, callLogStart))
     .replace(/locator\([^)]*\)\./g, '')
     .replace(/waiting for locator\([^)]*\)/g, '')
     .trim();
-  return error instanceof Error && cleaned === error.message ? error : new Error(cleaned || message);
+  if (callLogStart === -1 && error instanceof Error && cleaned === error.message) return error;
+  return new Error(cleaned || (callLogStart === -1 ? message : `Action on "${label}" failed.`));
 }
 
 export function normalizeTimeoutMs(timeoutMs: number | undefined, fallback: number, maxMs = 120000): number {

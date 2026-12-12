@@ -183,7 +183,7 @@ const browser = await BrowserClaw.launch({
   url: 'https://demo.playwright.dev/todomvc', // navigate initial tab (no extra tabs)
   headless: false, // default: false (visible window)
   executablePath: '...', // optional: specific browser path
-  cdpPort: 9222, // default: first free of 9222-9226, 9229; a busy explicit port throws
+  cdpPort: 9222, // default: a free port picked by the OS; a busy explicit port throws
   noSandbox: false, // default: false (set true for Docker/CI)
   ignoreHTTPSErrors: false, // default: false (set true for expired local dev certs)
   userDataDir: '...', // optional: custom user data directory
@@ -193,6 +193,7 @@ const browser = await BrowserClaw.launch({
   isolated: true, // fresh per-run profile, auto-cleaned on stop()
   stealth: false, // default: false — inject JS patches (navigator.webdriver, plugins, WebGL vendor, …)
   ciDefaults: false, // default: false — adds CI-deterministic Chrome flags (may fingerprint as automation)
+  allowedOutputRoots: ['./out'], // optional: directories download/waitForDownload/traceStop may write to
   recordVideo: { dir: './videos' }, // optional: record every page; videos flushed on page/context close
 });
 
@@ -252,6 +253,8 @@ Pass `isolated: true` (or `isolated: 'some-label'`) to launch in a dedicated per
 For a stable, shared profile across runs (persistent login state, preserved history), omit `isolated` and use `profileName` / `userDataDir` instead. Browserclaw disables network prediction in its managed profiles. An explicit `userDataDir` retains its existing prediction preference, so Chrome may perform speculative networking outside page-request guards.
 
 #### Stale-lock recovery (persistent profiles)
+
+`launch()` binds Chrome's debugging port to loopback on a port the operating system picks, unless you pass `cdpPort`, and connects only to the endpoint that the browser it started reports. `connect()` auto-discovery therefore finds a launched browser only if it was given one of the common ports. The debugging port has no authentication: while the browser runs, any process on the same machine that finds the port can control it. When that browser exits, its handle stops working instead of reconnecting to whatever holds the port next.
 
 When a launch fails because Chrome reports the profile is in use by another process, browserclaw removes the `Singleton*` lock files and retries once — unless the lock is held by a live process on the same machine, in which case the launch fails so the running browser is left alone. A lock recorded under a different hostname is treated as stale: that's the normal state after a container restart with a persisted profile volume, where each run gets a fresh hostname and the old lock would otherwise block launches forever. The trade-off is deliberate and worth knowing: sharing one **live** profile directory across machines or containers (e.g. over a network filesystem) is unsupported — cross-host liveness can't be verified, so recovery will usurp the other session's lock. A warning is logged whenever locks are removed.
 
@@ -642,7 +645,8 @@ const jpeg = await page.screenshot({ type: 'jpeg' }); // JPEG format
 const noTimeout = await page.screenshot({ timeoutMs: 0 }); // disable the default 20s screenshot timeout
 
 // PDF
-const pdf = await page.pdf(); // PDF export (headless only)
+const pdf = await page.pdf(); // PDF export (headless only); allows 30s and 64 MiB by default
+const large = await page.pdf({ timeoutMs: 60000, maxBytes: 256 * 1024 * 1024 });
 
 // Labeled screenshot — numbered badges on each ref for visual debugging
 const { buffer, labels, skipped } = await page.screenshotWithLabels(['e1', 'e2', 'e3']);
@@ -660,11 +664,16 @@ Screenshots and PDFs tolerate ads and other allowed child frames refreshing. If 
 Capture Playwright traces (screenshots, DOM snapshots, network) for debugging.
 
 ```typescript
+import { join } from 'node:path';
+import { DEFAULT_DOWNLOAD_DIR } from 'browserclaw';
+
 await page.traceStart({ screenshots: true, snapshots: true, sources: true }); // sources defaults to false
 // ... perform actions ...
-await page.traceStop('trace.zip');
-// Open with: npx playwright show-trace trace.zip
+await page.traceStop(join(DEFAULT_DOWNLOAD_DIR, 'trace.zip'));
+// Open with: npx playwright show-trace <path>
 ```
+
+The trace path follows the same rule as download paths: see [Output directories](#output-directories).
 
 #### Response Body
 
@@ -730,6 +739,7 @@ const values = await page.storageGet('local');
 const token = await page.storageGet('local', 'authToken');
 await page.storageSet('local', 'key', 'value');
 await page.storageClear('session');
+await page.storageGet('local', undefined, { timeoutMs: 15000 }); // storage calls allow the page 8s by default
 ```
 
 ### Downloads
@@ -737,16 +747,35 @@ await page.storageClear('session');
 When BrowserClaw runs in WSL2 and connects directly to Windows Chrome over loopback, it uses `wslpath` to translate Playwright’s temporary download directory for Chrome. This includes Chrome’s user-approved `/devtools/browser` socket. Pass your usual WSL paths to `download` and `waitForDownload`. BrowserClaw keeps the original path if discovery or the WebSocket connection redirects, if the advertised socket differs in port or TLS from the configured endpoint, or if Chromium’s native metadata cannot identify Windows.
 
 ```typescript
+import { join } from 'node:path';
+import { DEFAULT_DOWNLOAD_DIR } from 'browserclaw';
+
 // Click a download link and save the file
-const result = await page.download('e7', '/tmp/report.pdf');
+const result = await page.download('e7', join(DEFAULT_DOWNLOAD_DIR, 'report.pdf'));
 console.log(result.suggestedFilename); // 'report.pdf'
 // Returns: { url, suggestedFilename, path }
 
 // Arm pattern: wait for next download (call before triggering)
-const dlPromise = page.waitForDownload({ path: '/tmp/file.pdf' });
+const dlPromise = page.waitForDownload({ path: join(DEFAULT_DOWNLOAD_DIR, 'file.pdf') });
 await page.click('e8'); // triggers download
 const dl = await dlPromise;
+
+// No path: saved in the managed downloads directory under a unique name
+const { path } = await page.waitForDownload();
 ```
+
+#### Output directories
+
+`download()`, `waitForDownload()` and `traceStop()` only write a path you choose inside the output directories set once with `allowedOutputRoots` in `BrowserClaw.launch()` or `BrowserClaw.connect()`. Without that option the only output directory is the managed downloads directory, `DEFAULT_DOWNLOAD_DIR`. A path anywhere else, including a relative one that resolves outside them, is rejected before anything is written.
+
+```typescript
+const browser = await BrowserClaw.launch({ allowedOutputRoots: ['/srv/exports'] });
+const page = await browser.currentPage();
+await page.download('e7', '/srv/exports/report.pdf');
+await page.traceStop('/srv/exports/trace.zip');
+```
+
+Each directory must already exist and must not be a symbolic link. An empty list allows no caller-chosen path. The per-call `allowedOutputRoots` option of the three methods can only narrow the configured directories for that call, never add to them. Listing directories replaces the default, so include `DEFAULT_DOWNLOAD_DIR` to keep it.
 
 ### Emulation
 

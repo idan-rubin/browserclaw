@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+
 import type { BrowserContext, Page, Locator } from 'playwright-core';
 
 import { batchViaPlaywright } from './actions/batch.js';
@@ -135,6 +137,8 @@ import type {
   RunTelemetry,
 } from './types.js';
 
+const LAUNCHED_BROWSER_EXITED_MESSAGE = 'The browser this handle launched has exited.';
+
 // Adapted from ego lite (MIT): src/page-model.ts
 function validateSnapshotScope(opts: SnapshotOptions = {}): SnapshotScope {
   const { root, scope } = opts;
@@ -181,12 +185,14 @@ export class CrawlPage {
   private readonly cdpUrl: string;
   private _targetId: string;
   private readonly ssrfPolicy: SsrfPolicy | undefined;
+  private readonly outputRoots: string[] | undefined;
 
   /** @internal */
-  constructor(cdpUrl: string, targetId: string, ssrfPolicy?: SsrfPolicy) {
+  constructor(cdpUrl: string, targetId: string, ssrfPolicy?: SsrfPolicy, outputRoots?: string[]) {
     this.cdpUrl = cdpUrl;
     this._targetId = targetId;
     this.ssrfPolicy = ssrfPolicy;
+    this.outputRoots = outputRoots;
   }
 
   /** The CDP target ID for this page. Use this to identify the page in multi-tab scenarios. */
@@ -436,7 +442,7 @@ export class CrawlPage {
    *
    * @param x - X coordinate in pixels
    * @param y - Y coordinate in pixels
-   * @param opts - Click options (button, clickCount up to 100, delayMs)
+   * @param opts - Click options (button, clickCount up to 100, delayMs up to 5000)
    *
    * @example
    * ```ts
@@ -857,7 +863,10 @@ export class CrawlPage {
     });
   }
 
-  /** Click a ref and complete its file chooser as one operation. */
+  /**
+   * Click a ref and complete its file chooser as one operation.
+   * Throws without sending files when the chooser is opened by a document whose origin was not in the page before the click.
+   */
   async upload(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
     assertKnownOptions('page.upload', ref, paths, opts);
     return uploadViaPlaywright({
@@ -949,6 +958,9 @@ export class CrawlPage {
    *   2. The returned `done` promise resolves after the files have been set on
    *      the chooser (or rejects on timeout or invalid paths).
    *
+   * Files go only to a chooser opened by a document whose origin was in the page
+   * when the upload was armed; any other chooser is dismissed and `done` rejects.
+   *
    * The outer await closes a previously-present race where the listener was
    * registered after `armFileUpload` had already returned to the caller.
    *
@@ -1007,7 +1019,7 @@ export class CrawlPage {
    * Uses Playwright's key names. Supports combinations with `+`.
    *
    * @param key - Key to press (e.g. `'Enter'`, `'Tab'`, `'Control+a'`, `'Meta+c'`)
-   * @param opts - Options (delayMs: hold time between keydown and keyup)
+   * @param opts - Options (delayMs: hold time between keydown and keyup, up to 5000)
    *
    * @example
    * ```ts
@@ -1297,14 +1309,24 @@ export class CrawlPage {
   /**
    * Export the page as a PDF.
    *
-   * Only works in headless mode.
+   * Only works in headless mode. Throws when the export takes longer than
+   * `timeoutMs` or the document is larger than `maxBytes`.
    *
+   * @param opts - Options (timeoutMs, maxBytes)
    * @returns PDF document as a Buffer
    */
-  async pdf(): Promise<Buffer> {
+  async pdf(opts?: {
+    /** Time allowed for the export in milliseconds. Default: `30000` (500–120000) */
+    timeoutMs?: number;
+    /** Largest PDF to return, in bytes. Default: `67108864` (64 MiB) */
+    maxBytes?: number;
+  }): Promise<Buffer> {
+    assertKnownOptions('page.pdf', opts);
     const result = await pdfViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
+      timeoutMs: opts?.timeoutMs,
+      maxBytes: opts?.maxBytes,
       ssrfPolicy: this.ssrfPolicy,
     });
     return result.buffer;
@@ -1368,8 +1390,11 @@ export class CrawlPage {
   /**
    * Stop recording a trace and save it to a file.
    *
-   * @param path - File path to save the trace (e.g. `'trace.zip'`)
-   * @param opts - Options (allowedOutputRoots: constrain output to specific directories)
+   * The path must be inside the output directories set with `allowedOutputRoots` at
+   * `BrowserClaw.launch()` or `BrowserClaw.connect()` (default: `DEFAULT_DOWNLOAD_DIR`).
+   *
+   * @param path - File path to save the trace (e.g. `join(DEFAULT_DOWNLOAD_DIR, 'trace.zip')`)
+   * @param opts - Options (allowedOutputRoots: narrow the output directories further for this call)
    */
   async traceStop(path: string, opts?: { allowedOutputRoots?: string[] }): Promise<void> {
     assertKnownOptions('page.traceStop', path, opts);
@@ -1377,6 +1402,7 @@ export class CrawlPage {
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       path,
+      outputRoots: this.outputRoots,
       allowedOutputRoots: opts?.allowedOutputRoots,
       ssrfPolicy: this.ssrfPolicy,
     });
@@ -1384,6 +1410,9 @@ export class CrawlPage {
 
   /**
    * Wait for a network response matching a URL pattern and return its body.
+   *
+   * Throws when the response, a redirect hop before it, or the address that served it
+   * is outside the navigation policy.
    *
    * @param url - URL string or pattern to match
    * @param opts - Options (timeoutMs, maxChars)
@@ -1416,6 +1445,9 @@ export class CrawlPage {
    *
    * Unlike `networkRequests()` which only captures metadata, this method captures
    * the full request body (POST data) and response body.
+   *
+   * Throws when the response, a redirect hop before it, or the address that served it
+   * is outside the navigation policy.
    *
    * @param url - URL string or pattern to match (supports `*` wildcards and substring matching)
    * @param opts - Options (method filter, timeoutMs, maxChars for response body)
@@ -1588,14 +1620,24 @@ export class CrawlPage {
    *
    * @param kind - `'local'` for localStorage, `'session'` for sessionStorage
    * @param key - Optional specific key to retrieve (returns all if omitted)
+   * @param opts - Options (timeoutMs)
    * @returns Key-value map of storage entries
    */
-  async storageGet(kind: StorageKind, key?: string): Promise<Record<string, string>> {
+  async storageGet(
+    kind: StorageKind,
+    key?: string,
+    opts?: {
+      /** Time allowed for the page to answer in milliseconds. Default: `8000` (500–60000) */
+      timeoutMs?: number;
+    },
+  ): Promise<Record<string, string>> {
+    assertKnownOptions('page.storageGet', kind, key, opts);
     const result = await storageGetViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       kind,
       key,
+      timeoutMs: opts?.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
     });
     return result.values;
@@ -1607,14 +1649,25 @@ export class CrawlPage {
    * @param kind - `'local'` for localStorage, `'session'` for sessionStorage
    * @param key - Storage key
    * @param value - Storage value
+   * @param opts - Options (timeoutMs)
    */
-  async storageSet(kind: StorageKind, key: string, value: string): Promise<void> {
+  async storageSet(
+    kind: StorageKind,
+    key: string,
+    value: string,
+    opts?: {
+      /** Time allowed for the page to answer in milliseconds. Default: `8000` (500–60000) */
+      timeoutMs?: number;
+    },
+  ): Promise<void> {
+    assertKnownOptions('page.storageSet', kind, key, value, opts);
     return storageSetViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       kind,
       key,
       value,
+      timeoutMs: opts?.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
     });
   }
@@ -1623,12 +1676,21 @@ export class CrawlPage {
    * Clear all entries in localStorage or sessionStorage.
    *
    * @param kind - `'local'` for localStorage, `'session'` for sessionStorage
+   * @param opts - Options (timeoutMs)
    */
-  async storageClear(kind: StorageKind): Promise<void> {
+  async storageClear(
+    kind: StorageKind,
+    opts?: {
+      /** Time allowed for the page to answer in milliseconds. Default: `8000` (500–60000) */
+      timeoutMs?: number;
+    },
+  ): Promise<void> {
+    assertKnownOptions('page.storageClear', kind, opts);
     return storageClearViaPlaywright({
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       kind,
+      timeoutMs: opts?.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
     });
   }
@@ -1638,14 +1700,17 @@ export class CrawlPage {
   /**
    * Click a ref and save the resulting file download.
    *
+   * The path must be inside the output directories set with `allowedOutputRoots` at
+   * `BrowserClaw.launch()` or `BrowserClaw.connect()` (default: `DEFAULT_DOWNLOAD_DIR`).
+   *
    * @param ref - Ref ID of the element that triggers the download (or a `loc=…` locator hint)
    * @param path - Local file path to save the download to
-   * @param opts - Timeout options
+   * @param opts - Options (timeoutMs, allowedOutputRoots: narrow the output directories further for this call)
    * @returns Download result with URL, suggested filename, and saved path
    *
    * @example
    * ```ts
-   * const result = await page.download('e7', '/tmp/report.pdf');
+   * const result = await page.download('e7', join(DEFAULT_DOWNLOAD_DIR, 'report.pdf'));
    * console.log(result.suggestedFilename); // 'report.pdf'
    * ```
    */
@@ -1661,6 +1726,7 @@ export class CrawlPage {
       ref,
       path,
       timeoutMs: opts?.timeoutMs,
+      outputRoots: this.outputRoots,
       allowedOutputRoots: opts?.allowedOutputRoots,
       signal: opts?.signal,
       ssrfPolicy: this.ssrfPolicy,
@@ -1672,7 +1738,10 @@ export class CrawlPage {
    *
    * Returns a promise — store it (don't await), trigger the download, then await it.
    *
-   * @param opts - Options (path: save location, timeoutMs)
+   * Without `path` the file is saved under a unique name in `DEFAULT_DOWNLOAD_DIR`. A `path` must be inside the
+   * output directories set with `allowedOutputRoots` at `BrowserClaw.launch()` or `BrowserClaw.connect()`.
+   *
+   * @param opts - Options (path: save location, timeoutMs, allowedOutputRoots: narrow the output directories further)
    * @returns Download result with URL, suggested filename, and saved path
    */
   async waitForDownload(opts?: {
@@ -1687,6 +1756,7 @@ export class CrawlPage {
       targetId: this._targetId,
       path: opts?.path,
       timeoutMs: opts?.timeoutMs,
+      outputRoots: this.outputRoots,
       allowedOutputRoots: opts?.allowedOutputRoots,
       signal: opts?.signal,
       ssrfPolicy: this.ssrfPolicy,
@@ -2134,6 +2204,7 @@ export class BrowserClaw {
   private readonly ssrfPolicy: SsrfPolicy | undefined;
   private readonly recordVideo: { dir: string; size?: { width: number; height: number } } | undefined;
   private readonly stealth: boolean;
+  private readonly outputRoots: string[] | undefined;
   private chrome: RunningChrome | null;
   private readonly _telemetry: RunTelemetry;
   private readonly releaseConnection: () => Promise<boolean>;
@@ -2146,6 +2217,7 @@ export class BrowserClaw {
     ssrfPolicy?: SsrfPolicy,
     recordVideo?: { dir: string; size?: { width: number; height: number } },
     stealth = false,
+    outputRoots?: string[],
   ) {
     this.cdpUrl = cdpUrl;
     this.chrome = chrome;
@@ -2153,6 +2225,7 @@ export class BrowserClaw {
     this.ssrfPolicy = ssrfPolicy;
     this.recordVideo = recordVideo;
     this.stealth = stealth;
+    this.outputRoots = outputRoots;
     this.releaseConnection = lease.release;
     bindConnectionOwner(this, {
       endpoint: lease.endpoint,
@@ -2187,6 +2260,7 @@ export class BrowserClaw {
    */
   static async launch(opts: LaunchOptions = {}): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.launch', opts);
+    const outputRoots = opts.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts.stealth === true;
     const chrome = await launchChrome(opts);
@@ -2195,6 +2269,13 @@ export class BrowserClaw {
       const cdpUrl = `http://127.0.0.1:${String(chrome.cdpPort)}`;
       const lease = acquireBrowserConnectionLease(cdpUrl, {});
       releaseConnectionOnLaunchFailure = lease.release;
+      // Once the launched browser is gone, its port can belong to any other local process.
+      const releaseOnExit = (): void => {
+        void lease.release(LAUNCHED_BROWSER_EXITED_MESSAGE).catch(() => undefined);
+      };
+      chrome.proc.once('exit', releaseOnExit);
+      if (chrome.proc.exitCode !== null || chrome.proc.signalCode !== null)
+        throw new Error(LAUNCHED_BROWSER_EXITED_MESSAGE);
       /* eslint-disable @typescript-eslint/no-deprecated -- backward-compat bridge for allowInternal */
       const ssrfPolicy =
         opts.allowInternal === true ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true } : opts.ssrfPolicy;
@@ -2205,7 +2286,16 @@ export class BrowserClaw {
         launchMs: chrome.launchMs,
         timestamps: { startedAt, launchedAt: new Date().toISOString() },
       };
-      const browser = new BrowserClaw(cdpUrl, chrome, telemetry, lease, ssrfPolicy, opts.recordVideo, stealth);
+      const browser = new BrowserClaw(
+        cdpUrl,
+        chrome,
+        telemetry,
+        lease,
+        ssrfPolicy,
+        opts.recordVideo,
+        stealth,
+        outputRoots,
+      );
       if (opts.url !== undefined && opts.url !== '') {
         const navT0 = Date.now();
         if (opts.recordVideo !== undefined) {
@@ -2258,6 +2348,7 @@ export class BrowserClaw {
    */
   static async connect(cdpUrl?: string, opts?: ConnectOptions): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.connect', cdpUrl, opts);
+    const outputRoots = opts?.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts?.stealth === true;
     const connectT0 = Date.now();
@@ -2288,7 +2379,7 @@ export class BrowserClaw {
         connectMs: Date.now() - connectT0,
         timestamps: { startedAt, connectedAt: new Date().toISOString() },
       };
-      return new BrowserClaw(resolvedUrl, null, telemetry, lease, ssrfPolicy, opts?.recordVideo, stealth);
+      return new BrowserClaw(resolvedUrl, null, telemetry, lease, ssrfPolicy, opts?.recordVideo, stealth, outputRoots);
     } catch (error) {
       await lease.release().catch(() => undefined);
       throw error;
@@ -2347,6 +2438,8 @@ export class BrowserClaw {
   /**
    * List all open tabs.
    *
+   * A tab whose address the navigation policy blocks is listed with an empty title and URL.
+   *
    * @returns Array of tab information objects
    */
   async tabs(): Promise<BrowserTab[]> {
@@ -2357,6 +2450,7 @@ export class BrowserClaw {
    * Wait for a tab matching the given criteria and return a page handle.
    *
    * Polls open tabs until one matches, then focuses it and returns a CrawlPage.
+   * A tab whose address the navigation policy blocks never matches.
    *
    * @param opts - At least one nonempty URL or title substring (`urlContains`, `titleContains`), and an optional timeout
    * @returns A CrawlPage for the matched tab
@@ -2415,7 +2509,7 @@ export class BrowserClaw {
    * @returns CrawlPage for the specified tab
    */
   page(targetId: string): CrawlPage {
-    return inheritConnectionOwner(this, new CrawlPage(this.cdpUrl, targetId, this.ssrfPolicy));
+    return inheritConnectionOwner(this, new CrawlPage(this.cdpUrl, targetId, this.ssrfPolicy, this.outputRoots));
   }
 
   /** The CDP endpoint URL for this browser connection. */

@@ -1,6 +1,7 @@
 import type { BrowserContext } from 'playwright-core';
 
 import { getPageForTargetId, ensurePageState } from '../connection.js';
+import { interactionDeadline, raceDeadline } from '../ref-resolver.js';
 import type { CookieData, StorageKind, SsrfPolicy } from '../types.js';
 
 // ── Cookies ──
@@ -98,27 +99,31 @@ export async function storageGetViaPlaywright(opts: {
   targetId?: string;
   kind: StorageKind;
   key?: string;
+  timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
 }): Promise<{ values: Record<string, string> }> {
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  const entries = await page.evaluate(
-    ({ kind, key }: { kind: string; key?: string }): [string, string][] => {
-      const store = kind === 'session' ? window.sessionStorage : window.localStorage;
-      if (key !== undefined && key !== '') {
-        const value = store.getItem(key);
-        return value === null ? [] : [[key, value]];
-      }
-      const out: [string, string][] = [];
-      for (let i = 0; i < store.length; i++) {
-        const k = store.key(i);
-        if (k === null) continue;
-        const v = store.getItem(k);
-        if (v !== null) out.push([k, v]);
-      }
-      return out;
-    },
-    { kind: opts.kind, key: opts.key },
+  const entries = await raceDeadline(
+    page.evaluate(
+      ({ kind, key }: { kind: string; key?: string }): [string, string][] => {
+        const store = kind === 'session' ? window.sessionStorage : window.localStorage;
+        if (key !== undefined && key !== '') {
+          const value = store.getItem(key);
+          return value === null ? [] : [[key, value]];
+        }
+        const out: [string, string][] = [];
+        for (let i = 0; i < store.length; i++) {
+          const k = store.key(i);
+          if (k === null) continue;
+          const v = store.getItem(k);
+          if (v !== null) out.push([k, v]);
+        }
+        return out;
+      },
+      { kind: opts.kind, key: opts.key },
+    ),
+    interactionDeadline(opts.timeoutMs),
   );
   return { values: Object.fromEntries(entries) };
 }
@@ -129,17 +134,21 @@ export async function storageSetViaPlaywright(opts: {
   kind: StorageKind;
   key: string;
   value: string;
+  timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
 }): Promise<void> {
   const key = opts.key;
   if (key === '') throw new Error('key is required');
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  await page.evaluate(
-    ({ kind, key: k, value }: { kind: string; key: string; value: string }) => {
-      (kind === 'session' ? window.sessionStorage : window.localStorage).setItem(k, value);
-    },
-    { kind: opts.kind, key, value: opts.value },
+  await raceDeadline(
+    page.evaluate(
+      ({ kind, key: k, value }: { kind: string; key: string; value: string }) => {
+        (kind === 'session' ? window.sessionStorage : window.localStorage).setItem(k, value);
+      },
+      { kind: opts.kind, key, value: opts.value },
+    ),
+    interactionDeadline(opts.timeoutMs),
   );
 }
 
@@ -147,14 +156,18 @@ export async function storageClearViaPlaywright(opts: {
   cdpUrl: string;
   targetId?: string;
   kind: StorageKind;
+  timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
 }): Promise<void> {
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  await page.evaluate(
-    ({ kind }: { kind: string }) => {
-      (kind === 'session' ? window.sessionStorage : window.localStorage).clear();
-    },
-    { kind: opts.kind },
+  await raceDeadline(
+    page.evaluate(
+      ({ kind }: { kind: string }) => {
+        (kind === 'session' ? window.sessionStorage : window.localStorage).clear();
+      },
+      { kind: opts.kind },
+    ),
+    interactionDeadline(opts.timeoutMs),
   );
 }

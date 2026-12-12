@@ -1,7 +1,13 @@
 import type { Request, Response } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
+import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, truncateUtf16Safe } from '../connection.js';
+import {
+  assertBrowserNavigationAllowed,
+  assertBrowserServerAddressAllowed,
+  withBrowserNavigationPolicy,
+} from '../security.js';
 import type { RequestResult, ResponseBodyResult, SsrfPolicy } from '../types.js';
 
 import { matchUrlPattern } from './url-pattern.js';
@@ -24,6 +30,25 @@ function decodeBody(buffer: Buffer, count?: number): { body: string; truncated: 
     body: decoded.length > maxChars ? truncateUtf16Safe(decoded, maxChars) : decoded,
     truncated: decoded.length > maxChars || buffer.byteLength > maxBytes,
   };
+}
+
+function networkUrl(url: string): string | undefined {
+  const target = url.startsWith('blob:') ? url.slice('blob:'.length) : url;
+  return target.startsWith('http://') || target.startsWith('https://') ? target : undefined;
+}
+
+async function assertResponseAllowed(response: Response, opts: CaptureOptions, signal: AbortSignal): Promise<void> {
+  const policy = withBrowserNavigationPolicy(opts.ssrfPolicy, {
+    browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
+  });
+  for (let request: Request | null = response.request(); request; request = request.redirectedFrom()) {
+    const url = networkUrl(request.url());
+    if (url !== undefined) await assertBrowserNavigationAllowed({ url, ...policy, signal });
+  }
+  const url = networkUrl(response.url());
+  if (url === undefined) return;
+  const server = await raceWithAbort(response.serverAddr(), signal);
+  if (server) assertBrowserServerAddressAllowed({ url, address: server.ipAddress, ssrfPolicy: opts.ssrfPolicy });
 }
 
 async function captureResponse<T>(
@@ -79,6 +104,7 @@ async function captureResponse<T>(
       ),
       stop.signal,
     );
+    await assertResponseAllowed(response, opts, stop.signal);
     // A timed-out stream must not start a bulk read when it eventually finishes.
     await raceWithAbort(completed, stop.signal);
     stop.signal.throwIfAborted();

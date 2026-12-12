@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import type { Page, Download } from 'playwright-core';
 
@@ -17,7 +17,7 @@ import {
   DEFAULT_BROWSER_TMP_DIR,
   DEFAULT_DOWNLOAD_DIR,
   assertBrowserNavigationResultAllowed,
-  assertSafeOutputPath,
+  resolveConfinedOutputRoot,
   withBrowserNavigationPolicy,
   writeViaSiblingTempPath,
   sanitizeUntrustedFileName,
@@ -137,7 +137,6 @@ function createPageDownloadWaiter(
 }
 
 async function assertDownloadUrlAllowed(download: Download, cdpUrl: string, ssrfPolicy?: SsrfPolicy): Promise<void> {
-  if (!ssrfPolicy) return;
   await assertBrowserNavigationResultAllowed({
     url: download.url(),
     ...withBrowserNavigationPolicy(ssrfPolicy, {
@@ -166,11 +165,12 @@ async function assertNavigationDownloadUrlAllowed(
 async function saveDownloadPayload(
   download: Download,
   outPath: string,
+  rootDir: string,
   waiter: ReturnType<typeof createPageDownloadWaiter>,
 ): Promise<DownloadResult> {
   waiter.signal.throwIfAborted();
   await writeViaSiblingTempPath({
-    rootDir: dirname(outPath),
+    rootDir,
     targetPath: outPath,
     writeTemp: async (tempPath) => {
       await download.saveAs(tempPath);
@@ -255,6 +255,7 @@ export function armNavigationDownloadCapture(
       return await saveDownloadPayload(
         download,
         buildManagedDownloadPath(download.suggestedFilename() || 'download.bin'),
+        DEFAULT_DOWNLOAD_DIR,
         waiter,
       );
     });
@@ -274,6 +275,8 @@ async function awaitDownloadPayload(params: {
   state: PageState;
   armId: number;
   outPath: string;
+  outputRoots?: string[];
+  allowedOutputRoots?: string[];
   cdpUrl: string;
   ssrfPolicy?: SsrfPolicy;
 }): Promise<DownloadResult> {
@@ -281,7 +284,8 @@ async function awaitDownloadPayload(params: {
   if (params.state.armIdDownload !== params.armId) throw new Error('Download was superseded by another waiter');
   await assertDownloadUrlAllowed(download, params.cdpUrl, params.ssrfPolicy);
   if (params.state.armIdDownload !== params.armId) throw new Error('Download was superseded by another waiter');
-  return await saveDownloadPayload(download, params.outPath, params.waiter);
+  const rootDir = await resolveConfinedOutputRoot(params.outPath, params);
+  return await saveDownloadPayload(download, params.outPath, rootDir, params.waiter);
 }
 
 export async function downloadViaPlaywright(opts: {
@@ -290,20 +294,21 @@ export async function downloadViaPlaywright(opts: {
   ref: string;
   path: string;
   timeoutMs?: number;
+  outputRoots?: string[];
   allowedOutputRoots?: string[];
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
 }): Promise<DownloadResult> {
   opts.signal?.throwIfAborted();
-  await assertSafeOutputPath(opts.path, opts.allowedOutputRoots);
+  const outPath = opts.path;
+  if (!outPath.trim()) throw new Error('path is required');
+  await resolveConfinedOutputRoot(outPath, opts);
 
   const page = await getPageForTargetId(opts);
   const state = ensurePageState(page);
   opts.signal?.throwIfAborted();
 
   const timeout = normalizeTimeoutMs(opts.timeoutMs, 120000);
-  const outPath = opts.path;
-  if (!outPath.trim()) throw new Error('path is required');
 
   let admission: { armId: number; waiter: ReturnType<typeof createPageDownloadWaiter> } | undefined;
   try {
@@ -339,6 +344,8 @@ export async function downloadViaPlaywright(opts: {
       state,
       armId,
       outPath,
+      outputRoots: opts.outputRoots,
+      allowedOutputRoots: opts.allowedOutputRoots,
       cdpUrl: opts.cdpUrl,
       ssrfPolicy: opts.ssrfPolicy,
     }),
@@ -350,6 +357,7 @@ export async function waitForDownloadViaPlaywright(opts: {
   targetId?: string;
   path?: string;
   timeoutMs?: number;
+  outputRoots?: string[];
   allowedOutputRoots?: string[];
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
@@ -389,16 +397,21 @@ export async function waitForDownloadViaPlaywright(opts: {
         // With no explicit path, save into the managed downloads dir under a UUID —
         // never the process CWD with a page-controlled filename (overwrite risk).
         let savePath: string;
+        let outputRoots = opts.outputRoots;
         if (opts.path === undefined) {
           ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'downloads');
           savePath = buildManagedDownloadPath(download.suggestedFilename() || 'download.bin');
+          outputRoots = [DEFAULT_DOWNLOAD_DIR];
         } else {
           savePath = opts.path;
         }
-        await assertSafeOutputPath(savePath, opts.allowedOutputRoots);
+        const rootDir = await resolveConfinedOutputRoot(savePath, {
+          outputRoots,
+          allowedOutputRoots: opts.allowedOutputRoots,
+        });
         await assertDownloadUrlAllowed(download, opts.cdpUrl, opts.ssrfPolicy);
         if (state.armIdDownload !== armId) throw new Error('Download was superseded by another waiter');
-        return await saveDownloadPayload(download, savePath, waiter);
+        return await saveDownloadPayload(download, savePath, rootDir, waiter);
       });
     },
   });

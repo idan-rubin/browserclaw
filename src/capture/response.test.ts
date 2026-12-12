@@ -2,40 +2,70 @@ import { EventEmitter } from 'node:events';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { getPage } = vi.hoisted(() => ({ getPage: vi.fn() }));
+import type * as ChromeLauncherModule from '../chrome-launcher.js';
+
+const { getPage, proxyRouted } = vi.hoisted(() => ({ getPage: vi.fn(), proxyRouted: vi.fn(() => false) }));
 vi.mock('../connection.js', () => ({
   getPageForTargetId: getPage,
   ensurePageState: vi.fn(),
   normalizeTimeoutMs: (value: number | undefined, fallback: number) => value ?? fallback,
   truncateUtf16Safe: (value: string, max: number) => value.slice(0, max),
 }));
+vi.mock('../chrome-launcher.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof ChromeLauncherModule>()),
+  hasProxyEnvConfigured: () => false,
+  isCdpUrlProxyRouted: proxyRouted,
+}));
 
 import { responseBodyViaPlaywright, waitForRequestViaPlaywright } from './response.js';
+
+interface RequestFixture {
+  method: () => string;
+  postData: () => string | null;
+  url: () => string;
+  redirectedFrom: () => RequestFixture | null;
+}
+
+function captureFixture(
+  body: () => Promise<Buffer>,
+  opts: { url?: string; completion?: string; redirectedFrom?: string; serverAddr?: string } = {},
+) {
+  const url = opts.url ?? 'https://93.184.216.34/data';
+  const previous = opts.redirectedFrom;
+  const request: RequestFixture = {
+    method: () => 'GET',
+    postData: () => null,
+    url: () => url,
+    redirectedFrom: () =>
+      previous === undefined ? null : { ...request, url: () => previous, redirectedFrom: () => null },
+  };
+  const response = {
+    body: vi.fn(body),
+    ok: () => true,
+    request: () => request,
+    url: () => url,
+    status: () => 200,
+    headers: () => ({}),
+    serverAddr: () => Promise.resolve(opts.serverAddr === undefined ? null : { ipAddress: opts.serverAddr, port: 443 }),
+  };
+  const events = new EventEmitter();
+  const page = Object.assign(events, {
+    waitForResponse: vi.fn((predicate: (value: typeof response) => boolean) => {
+      if (!predicate(response)) return Promise.reject(new Error('Response did not match'));
+      events.emit(opts.completion ?? 'requestfinished', request);
+      return Promise.resolve(response);
+    }),
+  });
+  getPage.mockResolvedValue(page);
+  return { page, response };
+}
 
 describe('response body completion budget', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
   function fixture(body: () => Promise<Buffer>, completion = 'requestfinished') {
-    const request = { method: () => 'GET', postData: () => null };
-    const response = {
-      body: vi.fn(body),
-      ok: () => true,
-      request: () => request,
-      url: () => 'https://example.com/data',
-      status: () => 200,
-      headers: () => ({}),
-    };
-    const events = new EventEmitter();
-    const page = Object.assign(events, {
-      waitForResponse: vi.fn((predicate: (value: typeof response) => boolean) => {
-        if (!predicate(response)) return Promise.reject(new Error('Response did not match'));
-        events.emit(completion, request);
-        return Promise.resolve(response);
-      }),
-    });
-    getPage.mockResolvedValue(page);
-    return { page, response };
+    return captureFixture(body, { completion });
   }
 
   it.each([responseBodyViaPlaywright, waitForRequestViaPlaywright])(
@@ -110,7 +140,7 @@ describe('response body completion budget', () => {
     'uses the bounded matcher for capture subscriptions',
     async (capture) => {
       const { page, response } = fixture(() => Promise.resolve(Buffer.from('ready')));
-      const responseUrl = 'https://example.com/api/nested/items';
+      const responseUrl = 'https://93.184.216.34/api/nested/items';
       Object.assign(response, { url: () => responseUrl });
       page.waitForResponse.mockImplementation((predicate: (value: typeof response) => boolean) => {
         expect(predicate(response)).toBe(true);
@@ -161,5 +191,66 @@ describe('response body completion budget', () => {
     await rejected;
     expect(remove).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('response capture address policy', () => {
+  const captures = [responseBodyViaPlaywright, waitForRequestViaPlaywright];
+  const ready = () => Promise.resolve(Buffer.from('ready'));
+  const cdpUrl = 'http://localhost:9222';
+
+  afterEach(() => {
+    proxyRouted.mockReturnValue(false);
+  });
+
+  it.each(captures)('refuses a response from a private address without reading its body', async (capture) => {
+    const { page, response } = captureFixture(ready, { url: 'http://169.254.169.254/latest/meta-data' });
+    await expect(capture({ cdpUrl, url: '/latest/' })).rejects.toThrow('internal/loopback address blocked');
+    expect(response.body).not.toHaveBeenCalled();
+    expect(page.listenerCount('close')).toBe(0);
+    expect(page.listenerCount('requestfinished')).toBe(0);
+  });
+
+  it.each(captures)('refuses a response reached through a private redirect hop', async (capture) => {
+    const { response } = captureFixture(ready, { redirectedFrom: 'http://127.0.0.1:8080/start' });
+    await expect(capture({ cdpUrl, url: '/data' })).rejects.toThrow('internal/loopback address blocked');
+    expect(response.body).not.toHaveBeenCalled();
+  });
+
+  it.each(captures)('refuses a public URL served from a private address', async (capture) => {
+    const { response } = captureFixture(ready, { serverAddr: '[::1]' });
+    await expect(capture({ cdpUrl, url: '/data' })).rejects.toThrow('resolves to an internal address');
+    expect(response.body).not.toHaveBeenCalled();
+  });
+
+  it.each(captures)('refuses a response from a blocklisted address', async (capture) => {
+    const { response } = captureFixture(ready, { serverAddr: '1.1.1.1' });
+    await expect(capture({ cdpUrl, url: '/data', ssrfPolicy: { blockedHostnames: ['1.1.1.1'] } })).rejects.toThrow(
+      'resolves to an address in the configured blocklist',
+    );
+    expect(response.body).not.toHaveBeenCalled();
+  });
+
+  it.each(captures)('refuses a response under a strict policy when the browser is proxy-routed', async (capture) => {
+    proxyRouted.mockReturnValue(true);
+    const { response } = captureFixture(ready);
+    await expect(capture({ cdpUrl, url: '/data' })).rejects.toThrow('proxy-routed');
+    expect(response.body).not.toHaveBeenCalled();
+  });
+
+  it.each(captures)('returns a private response when the policy allows private networks', async (capture) => {
+    captureFixture(ready, {
+      url: 'http://127.0.0.1:3000/data',
+      redirectedFrom: 'http://127.0.0.1:3000/start',
+      serverAddr: '127.0.0.1',
+    });
+    await expect(
+      capture({ cdpUrl, url: '/data', ssrfPolicy: { dangerouslyAllowPrivateNetwork: true } }),
+    ).resolves.toMatchObject({ url: 'http://127.0.0.1:3000/data', status: 200 });
+  });
+
+  it.each(captures)('returns a public response served from a public address (control)', async (capture) => {
+    captureFixture(ready, { redirectedFrom: 'https://93.184.216.34/start', serverAddr: '93.184.216.34' });
+    await expect(capture({ cdpUrl, url: '/data' })).resolves.toMatchObject({ status: 200 });
   });
 });
