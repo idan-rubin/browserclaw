@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as Connection from '../connection.js';
 import type * as Security from '../security.js';
-import type * as FrameOrigin from './frame-origin.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn(), validate: vi.fn(), state: vi.fn() }));
 vi.mock('../connection.js', async (importOriginal) => ({
@@ -18,9 +17,8 @@ vi.mock('../security.js', async (importOriginal) => ({
   ...(await importOriginal<typeof Security>()),
   resolveStrictExistingPathsWithinRoot: mocks.validate,
 }));
-vi.mock('./frame-origin.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof FrameOrigin>()),
-  pageSecurityOrigins: () => Promise.resolve(new Set<string>()),
+vi.mock('./frame-origin.js', () => ({
+  pageDocuments: () => Promise.resolve({ documents: new Set<string>(), origins: new Set<string>() }),
 }));
 vi.mock('./navigation.js', () => ({
   assertInteractionNavigationCompletedSafely: (opts: { action: () => Promise<void> }) => opts.action(),

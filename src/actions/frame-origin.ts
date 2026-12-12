@@ -5,8 +5,15 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 import { withPlaywrightPageCdpSession } from '../connection.js';
 
 interface FrameTreeNode {
-  frame: { id: string };
+  frame: { id: string; loaderId: string };
   childFrames?: FrameTreeNode[];
+}
+
+export interface LoadedDocument {
+  /** The browser's id for this load of the document. A move within the document keeps it. */
+  id: string;
+  /** `'null'` when the origin is opaque or cannot be read. A frame's URL cannot tell. */
+  origin: string;
 }
 
 const STAMP_AND_READ_ORIGIN = `function(attribute, token) {
@@ -33,11 +40,15 @@ async function originWorld(session: CDPSession, node: FrameTreeNode): Promise<nu
   return executionContextId;
 }
 
-/** The origins the browser gives the documents now in the page, without the opaque ones. */
-export async function pageSecurityOrigins(page: Page, timeoutMs: number): Promise<Set<string>> {
-  const read = async (session: CDPSession): Promise<string[]> => {
+/** The documents now in the page, and the origins the browser gives them, without the opaque ones. */
+export async function pageDocuments(
+  page: Page,
+  timeoutMs: number,
+): Promise<{ documents: Set<string>; origins: Set<string> }> {
+  const read = async (session: CDPSession): Promise<{ documents: string[]; origins: string[] }> => {
+    const nodes = await frameTreeNodes(session);
     const origins = await Promise.allSettled(
-      (await frameTreeNodes(session)).map(async (node) => {
+      nodes.map(async (node) => {
         const { result } = await session.send('Runtime.callFunctionOn', {
           executionContextId: await originWorld(session, node),
           functionDeclaration: 'function() { return self.origin; }',
@@ -46,7 +57,10 @@ export async function pageSecurityOrigins(page: Page, timeoutMs: number): Promis
         return typeof result.value === 'string' ? result.value : 'null';
       }),
     );
-    return origins.flatMap((origin) => (origin.status === 'fulfilled' ? [origin.value] : []));
+    return {
+      documents: nodes.map((node) => node.frame.loaderId),
+      origins: origins.flatMap((origin) => (origin.status === 'fulfilled' ? [origin.value] : [])),
+    };
   };
   const main = page.mainFrame();
   const reads = await Promise.allSettled(
@@ -54,20 +68,18 @@ export async function pageSecurityOrigins(page: Page, timeoutMs: number): Promis
       .frames()
       .map((frame) =>
         withPlaywrightPageCdpSession(page, read, timeoutMs, frame === main ? undefined : frame, () =>
-          Promise.resolve([]),
+          Promise.resolve({ documents: [], origins: [] }),
         ),
       ),
   );
-  const origins = new Set(reads.flatMap((outcome) => (outcome.status === 'fulfilled' ? outcome.value : [])));
+  const targets = reads.flatMap((outcome) => (outcome.status === 'fulfilled' ? [outcome.value] : []));
+  const origins = new Set(targets.flatMap((target) => target.origins));
   origins.delete('null');
-  return origins;
+  return { documents: new Set(targets.flatMap((target) => target.documents)), origins };
 }
 
-/**
- * The origin the browser gives the frame's document, `'null'` when it is opaque or cannot be read.
- * A frame's URL cannot tell: a sandboxed or `data:` document has no origin of its own.
- */
-export async function frameSecurityOrigin(frame: Frame, timeoutMs: number): Promise<string> {
+/** The document now in the frame, as the browser knows it, or `undefined` when the frame cannot be found. */
+export async function frameDocument(frame: Frame, timeoutMs: number): Promise<LoadedDocument | undefined> {
   const attribute = `data-bc-origin-${randomUUID()}`;
   return await withPlaywrightPageCdpSession(
     frame.page(),
@@ -82,13 +94,19 @@ export async function frameSecurityOrigin(frame: Frame, timeoutMs: number): Prom
             arguments: [{ value: attribute }, { value: token }],
             returnByValue: true,
           });
-          return { executionContextId, token, origin: typeof result.value === 'string' ? result.value : 'null' };
+          return {
+            executionContextId,
+            token,
+            id: node.frame.loaderId,
+            origin: typeof result.value === 'string' ? result.value : 'null',
+          };
         }),
       );
       const stamps = stamped.flatMap((outcome) => (outcome.status === 'fulfilled' ? [outcome.value] : []));
       try {
         const token = await frame.locator(':root').getAttribute(attribute, { timeout: timeoutMs });
-        return stamps.find((stamp) => stamp.token === token)?.origin ?? 'null';
+        const stamp = stamps.find((candidate) => candidate.token === token);
+        return stamp === undefined ? undefined : { id: stamp.id, origin: stamp.origin };
       } finally {
         await Promise.allSettled(
           stamps.map(({ executionContextId }) =>

@@ -33,7 +33,7 @@ import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
 import { fillAndVerify } from './fill-verification.js';
-import { frameSecurityOrigin, pageSecurityOrigins } from './frame-origin.js';
+import { frameDocument, pageDocuments } from './frame-origin.js';
 import { runGuardedInput } from './guarded-input.js';
 import { assertInteractionNavigationCompletedSafely, didCrossDocumentUrlChange } from './navigation.js';
 import { clickStrictTarget, type StrictTargetSearch } from './strict-target.js';
@@ -1021,7 +1021,7 @@ interface FileChooserUploadOptions extends UploadOptions {
   ssrfPolicy?: SsrfPolicy;
 }
 
-const ARMED_ORIGINS_READ_MS = 5000;
+const ARMED_DOCUMENTS_READ_MS = 5000;
 
 // Invocation order must survive asynchronous page lookup and completed uploads.
 // The public arm counters remain Page-local; this sequence only orders admission.
@@ -1092,11 +1092,9 @@ async function armFileChooserUpload(
           // Dismissal is best-effort, but aborts must still terminate the upload.
         });
       };
-      const armedFrames = new Map<Frame, string>();
-      // A move within a document is reported as a navigation too, and only changes the part after the #.
-      const documentUrl = (frame: Frame) => frame.url().split('#', 1)[0];
+      const armedFrames = new Set<Frame>();
       const forgetFrame = (frame: Frame) => {
-        if (armedFrames.get(frame) !== documentUrl(frame)) armedFrames.delete(frame);
+        armedFrames.delete(frame);
       };
       try {
         assertCurrent();
@@ -1107,12 +1105,12 @@ async function armFileChooserUpload(
           }),
         );
         void fileChooserPromise.catch(() => undefined);
-        const armedOrigins = await lifetime.run(
-          pageSecurityOrigins(page, Math.min(lifetime.remainingMs(), ARMED_ORIGINS_READ_MS)),
+        for (const frame of page.frames()) armedFrames.add(frame);
+        page.on('framenavigated', forgetFrame);
+        const armed = await lifetime.run(
+          pageDocuments(page, Math.min(lifetime.remainingMs(), ARMED_DOCUMENTS_READ_MS)),
         );
         assertCurrent();
-        for (const frame of page.frames()) armedFrames.set(frame, documentUrl(frame));
-        page.on('framenavigated', forgetFrame);
         markArmed();
         if (clickRef !== undefined) {
           await lifetime.run(
@@ -1136,19 +1134,19 @@ async function armFileChooserUpload(
         const input = fileChooser.element();
         const owner = await lifetime.run(input.ownerFrame());
         assertCurrent();
-        // A document that was there when armed may answer; any other needs an armed origin the browser vouches for.
-        const answers =
-          owner !== null &&
-          (armedFrames.has(owner) ||
-            armedOrigins.has(
-              await lifetime.run(frameSecurityOrigin(owner, lifetime.remainingMs())).catch((err: unknown) => {
-                lifetime.assertCurrent();
-                console.warn(
-                  `[browserclaw] armFileUpload: could not read the chooser's origin: ${err instanceof Error ? err.message : String(err)}`,
-                );
-                return 'null';
-              }),
-            ));
+        // A frame that has not navigated since arming may answer. Any other is judged by what the browser says is in it.
+        const admits = async (frame: Frame): Promise<boolean> => {
+          if (armedFrames.has(frame)) return true;
+          const loaded = await lifetime.run(frameDocument(frame, lifetime.remainingMs())).catch((err: unknown) => {
+            lifetime.assertCurrent();
+            console.warn(
+              `[browserclaw] armFileUpload: could not read the chooser's document: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return undefined;
+          });
+          return loaded !== undefined && (armed.documents.has(loaded.id) || armed.origins.has(loaded.origin));
+        };
+        const answers = owner !== null && (await admits(owner));
         assertCurrent();
         if (!answers) {
           await dismiss();

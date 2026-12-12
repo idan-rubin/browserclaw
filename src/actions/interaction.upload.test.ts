@@ -14,19 +14,22 @@ const mocks = vi.hoisted(() => ({
   restored: vi.fn(),
   locator: vi.fn(),
   files: vi.fn(),
-  origin: vi.fn((frame: { origin: string }) => Promise.resolve(frame.origin)),
-  origins: vi.fn((page: { frames: () => { origin: string }[] }) =>
-    Promise.resolve(
-      new Set(
+  document: vi.fn((frame: { document: string; origin: string }) =>
+    Promise.resolve({ id: frame.document, origin: frame.origin }),
+  ),
+  documents: vi.fn((page: { frames: () => { document: string; origin: string }[] }) =>
+    Promise.resolve({
+      documents: new Set(page.frames().map((frame) => frame.document)),
+      origins: new Set(
         page
           .frames()
           .map((frame) => frame.origin)
           .filter((origin) => origin !== 'null'),
       ),
-    ),
+    }),
   ),
 }));
-vi.mock('./frame-origin.js', () => ({ frameSecurityOrigin: mocks.origin, pageSecurityOrigins: mocks.origins }));
+vi.mock('./frame-origin.js', () => ({ frameDocument: mocks.document, pageDocuments: mocks.documents }));
 vi.mock('../connection.js', async (importOriginal) => ({
   ...(await importOriginal<typeof Connection>()),
   getPageForTargetId: mocks.page,
@@ -234,7 +237,7 @@ describe('atomic upload', () => {
     const control = fixture([main, sandboxed], sandboxed);
     await uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] });
     expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
-    expect(mocks.origin).not.toHaveBeenCalled();
+    expect(mocks.document).not.toHaveBeenCalled();
   });
 
   it.each([
