@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 1050" width="440" height="1050" role="img" aria-labelledby="t d">
+  <title id="t">How browserclaw works</title>
+  <desc id="d">browserclaw snapshots a web page into text with numbered refs. Your model reads the text and picks refs. browserclaw acts on exactly those elements, and the loop repeats.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9" fill="none" stroke="#f27116" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9" fill="none" stroke="#8b98ab" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace; }
+    .step { font-size: 11px; font-weight: 700; letter-spacing: 1.4px; fill: #f27116; }
+    .cap { font-size: 12.5px; fill: #8b98ab; }
+    .code { font-size: 11.5px; fill: #d5deea; }
+    .ref { fill: #f9a15c; }
+    .dim { fill: #8b98ab; }
+    .lbl { font-size: 9.5px; fill: #7b8696; }
+    .val { font-size: 11px; fill: #18202d; }
+    .h { font-size: 13px; font-weight: 700; fill: #18202d; }
+  </style>
+
+  <rect width="440" height="1050" rx="16" fill="#18202d"/>
+
+  <!-- the page -->
+  <text x="24" y="42" class="sans step">THE PAGE</text>
+  <rect x="24" y="56" width="392" height="212" rx="10" fill="#ffffff"/>
+  <path d="M24 66 a10 10 0 0 1 10 -10 h372 a10 10 0 0 1 10 10 v14 h-392 z" fill="#e8ecf2"/>
+  <circle cx="38" cy="68" r="3.5" fill="#c3cad5"/><circle cx="50" cy="68" r="3.5" fill="#c3cad5"/><circle cx="62" cy="68" r="3.5" fill="#c3cad5"/>
+  <text x="40" y="102" class="sans h">Create your workspace</text>
+  <g class="sans lbl">
+    <rect x="40" y="114" width="360" height="22" rx="5" fill="#f6f8fb" stroke="#d5dbe5"/><text x="49" y="129">Full name</text>
+    <rect x="40" y="142" width="360" height="22" rx="5" fill="#f6f8fb" stroke="#d5dbe5"/><text x="49" y="157">Work email</text>
+    <rect x="40" y="170" width="360" height="22" rx="5" fill="#f6f8fb" stroke="#d5dbe5"/><text x="49" y="185">Password</text>
+    <rect x="40" y="198" width="360" height="22" rx="5" fill="#f6f8fb" stroke="#d5dbe5"/><text x="49" y="213">Plan</text>
+    <path d="M384 207 l4 4 l4 -4" fill="none" stroke="#7b8696" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <rect x="40" y="230" width="360" height="24" rx="6" fill="#f27116"/>
+  <text x="220" y="246" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#ffffff">Create workspace</text>
+
+  <!-- arrow 1 -->
+  <path d="M44 280 V318" stroke="#f27116" stroke-width="1.8" stroke-linecap="round" marker-end="url(#a)"/>
+  <text x="62" y="304" class="mono" font-size="12" fill="#f9a15c">snapshot()</text>
+
+  <!-- snapshot -->
+  <text x="24" y="352" class="sans step">1 · SNAPSHOT</text>
+  <text x="24" y="371" class="sans cap">the page as text, every control numbered</text>
+  <rect x="24" y="384" width="392" height="196" rx="10" fill="#111823" stroke="#2c3748"/>
+  <g class="mono code">
+    <text x="42" y="417">- heading "Create your workspace" [level=1] <tspan class="ref">[ref=e9]</tspan></text>
+    <text x="42" y="444">- textbox "Full name" <tspan class="ref">[ref=e12]</tspan></text>
+    <text x="42" y="471">- textbox "Work email" <tspan class="ref">[ref=e14]</tspan></text>
+    <text x="42" y="498">- textbox "Password" <tspan class="ref">[ref=e16]</tspan></text>
+    <text x="42" y="525">- combobox "Plan" <tspan class="ref">[ref=e18]</tspan></text>
+    <text x="42" y="552">- button "Create workspace" <tspan class="ref">[ref=e21]</tspan></text>
+  </g>
+
+  <!-- arrow 2 -->
+  <path d="M44 592 V630" stroke="#f27116" stroke-width="1.8" stroke-linecap="round" marker-end="url(#a)"/>
+  <text x="62" y="616" class="sans step">2 · DECIDE</text>
+  <text x="150" y="616" class="sans cap">your model reads it and picks refs</text>
+
+  <!-- act -->
+  <rect x="24" y="642" width="392" height="116" rx="10" fill="#111823" stroke="#2c3748"/>
+  <g class="mono code">
+    <text x="42" y="676"><tspan class="dim">await</tspan> page.type(<tspan class="ref">'e12'</tspan>, 'Jane Doe');</text>
+    <text x="42" y="703"><tspan class="dim">await</tspan> page.type(<tspan class="ref">'e14'</tspan>, 'jane@acme.test');</text>
+    <text x="42" y="730"><tspan class="dim">await</tspan> page.click(<tspan class="ref">'e21'</tspan>);</text>
+  </g>
+  <text x="24" y="786" class="sans step">3 · ACT</text>
+  <text x="24" y="805" class="sans cap">one ref, one exact element, through a Playwright locator</text>
+
+  <!-- arrow 3 -->
+  <path d="M44 822 V856" stroke="#f27116" stroke-width="1.8" stroke-linecap="round" marker-end="url(#a)"/>
+
+  <!-- the page, updated -->
+  <rect x="24" y="868" width="392" height="132" rx="10" fill="#ffffff"/>
+  <path d="M24 878 a10 10 0 0 1 10 -10 h372 a10 10 0 0 1 10 10 v14 h-392 z" fill="#e8ecf2"/>
+  <circle cx="38" cy="880" r="3.5" fill="#c3cad5"/><circle cx="50" cy="880" r="3.5" fill="#c3cad5"/><circle cx="62" cy="880" r="3.5" fill="#c3cad5"/>
+  <g class="sans val">
+    <rect x="40" y="904" width="360" height="22" rx="5" fill="#fff7f0" stroke="#f27116"/><text x="49" y="919">Jane Doe</text>
+    <rect x="40" y="932" width="360" height="22" rx="5" fill="#fff7f0" stroke="#f27116"/><text x="49" y="947">jane@acme.test</text>
+  </g>
+  <rect x="40" y="962" width="360" height="24" rx="6" fill="#f27116"/>
+  <rect x="37" y="959" width="366" height="30" rx="8" fill="none" stroke="#f9a15c" stroke-width="1.5"/>
+  <text x="220" y="978" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#ffffff">Create workspace</text>
+
+  <!-- repeat -->
+  <text x="24" y="1028" class="sans cap">the page, updated</text>
+  <text x="396" y="1028" text-anchor="end" class="sans cap">snapshot again, repeat</text>
+  <path d="M408 1032 V1016" stroke="#8b98ab" stroke-width="1.6" stroke-linecap="round" marker-end="url(#m)"/>
+</svg>
