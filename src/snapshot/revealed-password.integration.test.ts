@@ -301,7 +301,7 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
   const captured = (mode: keyof typeof captures) => captures[mode]().catch((error: unknown) => String(error));
   const expectNotShown = (outcome: string) => {
     expect(outcome).not.toContain(SECRET);
-    expect(outcome).toMatch(/\[redacted\]|Field sensitivity changed/);
+    expect(outcome).toMatch(/\[redacted\]|Take a fresh snapshot/);
   };
 
   it.each(['aria refs', 'role', 'aria tree'] as const)(
