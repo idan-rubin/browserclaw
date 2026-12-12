@@ -17,7 +17,7 @@ import {
   sanitizeUntrustedFileName,
 } from './file-safety.js';
 import { assertConfinedFilePath } from './path-confinement.js';
-import { resolveBrowserStagingRoot } from './staging-directory.js';
+import { ensureBrowserStagingDirectory, resolveBrowserStagingRoot } from './staging-directory.js';
 import type { SsrfPolicy, PinnedHostname } from './types.js';
 
 export { sanitizeUntrustedFileName } from './file-safety.js';
@@ -176,19 +176,29 @@ export function cdpEndpointAuthority(url: string): string {
   return `${usesTls ? 'tls' : 'plain'}://${parsed.hostname}:${port}`;
 }
 
+function keepsConfiguredCdpAuthority(discoveredUrl: string, configuredUrl: string): boolean {
+  try {
+    return cdpEndpointAuthority(discoveredUrl) === cdpEndpointAuthority(configuredUrl);
+  } catch {
+    return false;
+  }
+}
+
+function keepsConfiguredCdpHost(discoveredUrl: string, configuredUrl: string): boolean {
+  try {
+    return normalizeHostname(new URL(discoveredUrl).hostname) === normalizeHostname(new URL(configuredUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function assertDiscoveredCdpEndpointMatchesConfigured(
   discoveredUrl: string,
   configuredUrl: string,
   ssrfPolicy?: SsrfPolicy,
 ): void {
   if (allowsDiscoveredCdpAuthorityChange(ssrfPolicy)) return;
-  let matches: boolean;
-  try {
-    matches = cdpEndpointAuthority(discoveredUrl) === cdpEndpointAuthority(configuredUrl);
-  } catch {
-    matches = false;
-  }
-  if (matches) return;
+  if (keepsConfiguredCdpAuthority(discoveredUrl, configuredUrl)) return;
   throw new BrowserCdpEndpointBlockedError(
     'CDP endpoint blocked: discovered CDP endpoint changed configured authority',
   );
@@ -201,7 +211,8 @@ export interface CdpEndpointSourceOptions {
 }
 
 /**
- * Validate a CDP endpoint URL against an SSRF policy. No-op without a policy.
+ * Validate a CDP endpoint URL against an SSRF policy. No-op without a policy, except that a
+ * discovered endpoint on another host than the configured one is held to the default policy.
  * Loopback hostnames (`localhost`, `127.0.0.1`, `[::1]`) are allowed by default
  * when no explicit `allowedHostnames` or `hostnameAllowlist` is provided.
  * To reach a non-loopback private/internal endpoint, add its hostname to
@@ -226,7 +237,12 @@ export async function resolveCdpEndpointPin(
 ): Promise<PinnedHostname | undefined> {
   if (options?.source === 'discovered' && options.configuredUrl !== undefined)
     assertDiscoveredCdpEndpointMatchesConfigured(cdpUrl, options.configuredUrl, ssrfPolicy);
-  if (!ssrfPolicy) return;
+  const leavesConfiguredHost =
+    options?.source === 'discovered' &&
+    options.configuredUrl !== undefined &&
+    !keepsConfiguredCdpHost(cdpUrl, options.configuredUrl);
+  const policy = ssrfPolicy ?? (leavesConfiguredHost ? {} : undefined);
+  if (!policy) return;
   let parsed: URL;
   try {
     parsed = new URL(cdpUrl);
@@ -238,14 +254,14 @@ export async function resolveCdpEndpointPin(
     throw new BrowserCdpEndpointBlockedError('CDP endpoint blocked: unsupported protocol (use http/https/ws/wss)');
   }
   const isLoopback = isCdpLoopbackHostname(parsed.hostname.replace(/\.+$/, ''));
-  const hasExplicitAllowlist = hasExplicitCdpAllowlist(ssrfPolicy);
+  const hasExplicitAllowlist = hasExplicitCdpAllowlist(policy);
   const effectivePolicy =
     isLoopback && !hasExplicitAllowlist && options?.source !== 'discovered'
       ? {
-          ...ssrfPolicy,
-          allowedHostnames: Array.from(new Set([...(ssrfPolicy.allowedHostnames ?? []), parsed.hostname])),
+          ...policy,
+          allowedHostnames: Array.from(new Set([...(policy.allowedHostnames ?? []), parsed.hostname])),
         }
-      : ssrfPolicy;
+      : policy;
   try {
     return await resolvePinnedHostnameWithPolicy(parsed.hostname, { policy: effectivePolicy, signal });
   } catch (error) {
@@ -640,6 +656,22 @@ function matchesHostnameAllowlist(hostname: string, allowlist: string[]): boolea
   return allowlist.some((pattern) => isHostnameAllowedByPattern(hostname, pattern));
 }
 
+function ipAddressKey(raw: string): string | undefined {
+  const parsed = parseLooseIpAddress(raw);
+  if (!parsed) return;
+  const embedded = parsed.kind() === 'ipv6' ? extractEmbeddedIpv4FromIpv6(parsed as ipaddr.IPv6) : undefined;
+  return (embedded ?? parsed).toNormalizedString();
+}
+
+function matchesHostnameBlocklist(hostnameOrAddress: string, blocklist: string[]): boolean {
+  const addressKey = ipAddressKey(hostnameOrAddress);
+  return blocklist.some(
+    (pattern) =>
+      isHostnameAllowedByPattern(hostnameOrAddress, pattern) ||
+      (addressKey !== undefined && ipAddressKey(pattern) === addressKey),
+  );
+}
+
 function isIpLiteralHostname(hostname: string): boolean {
   return isIP(normalizeHostname(hostname)) !== 0;
 }
@@ -737,6 +769,7 @@ export function createPinnedLookup(params: {
 // ── DNS Resolution Cache (short-lived) ──
 
 const DNS_CACHE_TTL_MS = 30_000;
+const DNS_LOOKUP_TIMEOUT_MS = 10_000;
 const MAX_DNS_CACHE_SIZE = 100;
 const dnsCache = new Map<string, { result: PinnedHostname; expiresAt: number }>();
 
@@ -785,6 +818,72 @@ function cacheDnsResult(hostname: string, policy: SsrfPolicy | undefined, result
   }
 }
 
+function assertResolvedAddressesAllowed(hostname: string, addresses: string[], policy?: SsrfPolicy): void {
+  const normalized = normalizeHostname(hostname);
+  const allowPrivateNetwork = isPrivateNetworkAllowedByPolicy(policy);
+  const isExplicitlyAllowed = normalizeHostnameSet(policy?.allowedHostnames).has(normalized);
+  const blockedHostnames = normalizeHostnameAllowlist(policy?.blockedHostnames);
+
+  if (addresses.some((address) => matchesHostnameBlocklist(address, blockedHostnames))) {
+    throw new InvalidBrowserNavigationUrlError(
+      `Navigation blocked: hostname "${hostname}" resolves to an address in the configured blocklist.`,
+    );
+  }
+
+  if (!allowPrivateNetwork && !isExplicitlyAllowed) {
+    for (const address of addresses) {
+      if (isBlockedHostnameOrIp(address, policy)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation to internal/loopback address blocked: "${hostname}" resolves to an internal address. ssrfPolicy.dangerouslyAllowPrivateNetwork is false (strict mode).`,
+        );
+      }
+    }
+  } else if (isExplicitlyAllowed && !allowPrivateNetwork) {
+    // Private IPs may be allow-listed on purpose; unspecified/metadata/link-local/loopback never are (DNS rebinding).
+    const loopbackAllowed = isExplicitLoopbackHostname(normalized);
+    for (const address of addresses) {
+      if (isUnspecifiedIpAddressIncludingEmbeddedIpv4(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to an unspecified address.`,
+        );
+      }
+      if (!loopbackAllowed && isLoopbackIpAddressIncludingEmbeddedIpv4(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a loopback address.`,
+        );
+      }
+      if (isCloudMetadataOrLinkLocalAddress(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a cloud-metadata/link-local address.`,
+        );
+      }
+      if (isBlockedTrustedResolvedIpv6Address(address)) {
+        throw new InvalidBrowserNavigationUrlError(
+          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a special-use IPv6 address.`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Assert that the address a URL's host was actually reached at is allowed under the given SSRF policy.
+ * Holds a connected address to the same checks as a DNS answer for that host.
+ */
+export function assertBrowserServerAddressAllowed(opts: {
+  url: string;
+  address: string;
+  ssrfPolicy?: SsrfPolicy;
+}): void {
+  let hostname: string;
+  try {
+    hostname = new URL(opts.url).hostname;
+  } catch {
+    throw new InvalidBrowserNavigationUrlError('Navigation blocked: server address belongs to an invalid URL.');
+  }
+  assertResolvedAddressesAllowed(hostname, [normalizeHostname(opts.address)], opts.ssrfPolicy);
+}
+
 /**
  * Resolve DNS for a hostname and validate resolved addresses against SSRF policy.
  * Returns a PinnedHostname with pre-resolved addresses and a pinned lookup function.
@@ -807,11 +906,8 @@ export async function resolvePinnedHostnameWithPolicy(
   const isExplicitlyAllowed = allowedHostnames.has(normalized);
   const skipPrivateNetworkChecks = allowPrivateNetwork || isExplicitlyAllowed;
 
-  if (
-    normalizeHostnameAllowlist(params.policy?.blockedHostnames).some((pattern) =>
-      isHostnameAllowedByPattern(normalized, pattern),
-    )
-  ) {
+  const blockedHostnames = normalizeHostnameAllowlist(params.policy?.blockedHostnames);
+  if (matchesHostnameBlocklist(normalized, blockedHostnames)) {
     throw new InvalidBrowserNavigationUrlError(
       `Navigation blocked: hostname "${hostname}" is in the configured blocklist.`,
     );
@@ -838,12 +934,13 @@ export async function resolvePinnedHostnameWithPolicy(
   if (cached) return cached;
 
   const lookupFn = params.lookupFn ?? dnsLookup;
+  const lookupDeadline = AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS);
   let results: { address: string; family: number }[];
   try {
-    results = (await runAbortablePreflight(() => lookupFn(normalized, { all: true }), params.signal)) as unknown as {
-      address: string;
-      family: number;
-    }[];
+    results = (await runAbortablePreflight(
+      () => lookupFn(normalized, { all: true }),
+      params.signal ? AbortSignal.any([params.signal, lookupDeadline]) : lookupDeadline,
+    )) as unknown as { address: string; family: number }[];
   } catch {
     params.signal?.throwIfAborted();
     throw new InvalidBrowserNavigationUrlError(
@@ -858,40 +955,11 @@ export async function resolvePinnedHostnameWithPolicy(
     );
   }
 
-  if (!skipPrivateNetworkChecks) {
-    for (const r of results) {
-      if (isBlockedHostnameOrIp(r.address, params.policy)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation to internal/loopback address blocked: "${hostname}" resolves to "${r.address}". ssrfPolicy.dangerouslyAllowPrivateNetwork is false (strict mode).`,
-        );
-      }
-    }
-  } else if (isExplicitlyAllowed && !allowPrivateNetwork) {
-    // Private IPs may be allow-listed on purpose; unspecified/metadata/link-local/loopback never are (DNS rebinding).
-    const loopbackAllowed = isExplicitLoopbackHostname(normalized);
-    for (const r of results) {
-      if (isUnspecifiedIpAddressIncludingEmbeddedIpv4(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to an unspecified address "${r.address}".`,
-        );
-      }
-      if (!loopbackAllowed && isLoopbackIpAddressIncludingEmbeddedIpv4(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a loopback address "${r.address}".`,
-        );
-      }
-      if (isCloudMetadataOrLinkLocalAddress(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a cloud-metadata/link-local address "${r.address}".`,
-        );
-      }
-      if (isBlockedTrustedResolvedIpv6Address(r.address)) {
-        throw new InvalidBrowserNavigationUrlError(
-          `Navigation blocked: allow-listed hostname "${hostname}" resolves to a special-use IPv6 address "${r.address}".`,
-        );
-      }
-    }
-  }
+  assertResolvedAddressesAllowed(
+    hostname,
+    results.map((r) => r.address),
+    params.policy,
+  );
 
   const addresses = dedupeAndPreferIpv4(results);
   if (addresses.length === 0) {
@@ -999,10 +1067,14 @@ export async function assertBrowserNavigationAllowed(
   });
 }
 
-/**
- * Validate that an output file path is safe — no directory traversal or escape.
- */
-export async function assertSafeOutputPath(path: string, allowedRoots?: string[]): Promise<void> {
+/** The directories a caller-chosen output path may land in: the configured ones, or the managed downloads directory. */
+function resolveOutputRoots(outputRoots?: string[]): string[] {
+  if (outputRoots !== undefined) return outputRoots;
+  ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'downloads');
+  return [DEFAULT_DOWNLOAD_DIR];
+}
+
+async function findContainingOutputRoot(path: string, allowedRoots: string[]): Promise<string | undefined> {
   if (!path || typeof path !== 'string') {
     throw new Error('Output path is required.');
   }
@@ -1013,51 +1085,75 @@ export async function assertSafeOutputPath(path: string, allowedRoots?: string[]
     throw new Error(`Unsafe output path: directory traversal detected in "${path}".`);
   }
 
-  if (allowedRoots !== undefined && allowedRoots.length > 0) {
-    const resolved = resolve(normalized);
+  const resolved = resolve(normalized);
 
-    const rootReals = await Promise.all(
-      allowedRoots.map(async (root) => {
-        try {
-          const rootStat = await lstat(resolve(root));
-          if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return undefined;
-          return await realpath(resolve(root));
-        } catch {
-          return undefined;
-        }
-      }),
-    );
-    const trustedRoots = [
-      ...allowedRoots.map((root) => resolve(root)),
-      ...rootReals.filter((rootReal) => rootReal !== undefined),
-    ];
-    if (isForeignWindowsShareOrDevicePath(resolved, trustedRoots)) {
-      throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
-    }
-
-    let parentReal: string;
-    try {
-      parentReal = await realpath(dirname(resolved));
-    } catch {
-      throw new Error(`Unsafe output path: parent directory is inaccessible for "${path}".`);
-    }
-
-    try {
-      const targetStat = await lstat(resolved);
-      if (targetStat.isSymbolicLink()) {
-        throw new Error(`Unsafe output path: "${path}" is a symbolic link.`);
+  const rootReals = await Promise.all(
+    allowedRoots.map(async (root) => {
+      try {
+        const rootStat = await lstat(resolve(root));
+        if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return undefined;
+        return await realpath(resolve(root));
+      } catch {
+        return undefined;
       }
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
+    }),
+  );
+  const trustedRoots = [
+    ...allowedRoots.map((root) => resolve(root)),
+    ...rootReals.filter((rootReal) => rootReal !== undefined),
+  ];
+  if (isForeignWindowsShareOrDevicePath(resolved, trustedRoots)) return undefined;
 
-    const inside = rootReals.some(
-      (rootReal) => rootReal !== undefined && (parentReal === rootReal || parentReal.startsWith(rootReal + sep)),
-    );
-    if (!inside) {
-      throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
-    }
+  let parentReal: string;
+  try {
+    parentReal = await realpath(dirname(resolved));
+  } catch {
+    throw new Error(`Unsafe output path: parent directory is inaccessible for "${path}".`);
   }
+
+  try {
+    const targetStat = await lstat(resolved);
+    if (targetStat.isSymbolicLink()) {
+      throw new Error(`Unsafe output path: "${path}" is a symbolic link.`);
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+
+  return rootReals.find(
+    (rootReal) => rootReal !== undefined && (parentReal === rootReal || parentReal.startsWith(rootReal + sep)),
+  );
+}
+
+/**
+ * Validate that an output file path is safe — no directory traversal, and inside one of `allowedRoots`.
+ * An empty list allows nothing. Returns the canonical root that contains the path.
+ */
+export async function assertSafeOutputPath(path: string, allowedRoots: string[]): Promise<string> {
+  const containingRoot = await findContainingOutputRoot(path, allowedRoots);
+  if (containingRoot === undefined) {
+    throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
+  }
+  return containingRoot;
+}
+
+/**
+ * Confine a caller-chosen output path to the configured output roots and return the root to write under.
+ * A per-call list can only narrow the configured one.
+ */
+export async function resolveConfinedOutputRoot(
+  path: string,
+  opts: { outputRoots?: string[]; allowedOutputRoots?: string[] },
+): Promise<string> {
+  const rootDir = await findContainingOutputRoot(path, resolveOutputRoots(opts.outputRoots));
+  if (rootDir === undefined) {
+    throw new Error(
+      `Unsafe output path: "${path}" is outside allowed directories. ` +
+        'Allow a directory with `allowedOutputRoots` in BrowserClaw.launch() or BrowserClaw.connect().',
+    );
+  }
+  if (opts.allowedOutputRoots !== undefined) await assertSafeOutputPath(path, opts.allowedOutputRoots);
+  return rootDir;
 }
 
 /**

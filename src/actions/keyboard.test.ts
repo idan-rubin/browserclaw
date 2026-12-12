@@ -26,6 +26,23 @@ describe('insert focused text', () => {
   });
 });
 
+describe('key press delay', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.guard.mockImplementation((opts: { action: () => Promise<void> }) => opts.action());
+  });
+  it.each([5001, -1, Number.NaN])('rejects delayMs %s before acquiring the page', async (delayMs) => {
+    await expect(pressKeyViaPlaywright({ cdpUrl: 'local', key: 'Enter', delayMs })).rejects.toThrow('press delayMs');
+    expect(mocks.getPage).not.toHaveBeenCalled();
+  });
+  it('holds the key for a delay within the limit', async () => {
+    const press = vi.fn().mockResolvedValue(undefined);
+    mocks.getPage.mockResolvedValue({ url: () => 'about:blank', keyboard: { press } });
+    await pressKeyViaPlaywright({ cdpUrl: 'local', key: 'Enter', delayMs: 5000 });
+    expect(press).toHaveBeenCalledWith('Enter', { delay: 5000 });
+  });
+});
+
 describe.each(['press', 'insert'] as const)('keyboard %s cancellation', (kind) => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -32,12 +32,23 @@ afterEach(() => {
   rmSync(repo, { recursive: true, force: true });
 });
 
-it.each(['.githooks/', 'absolute'])('installs the pre-push hook when hooksPath is %s', (setting) => {
-  const configured = setting === 'absolute' ? join(repo, '.githooks') : setting;
-  git('config', 'core.hooksPath', configured);
+const installed = () => join(repo, '.git', 'hooks', 'pre-push');
+const hooksPath = () => git('config', '--default', '', '--get', 'core.hooksPath');
+
+it('installs the pre-push hook into .git/hooks and leaves hooksPath unset', () => {
   prepare();
-  expect(readFileSync(join(repo, '.githooks', 'pre-push'), 'utf8')).toBe(readFileSync(source, 'utf8'));
-  expect(git('config', '--get', 'core.hooksPath')).toBe(configured);
+  expect(readFileSync(installed(), 'utf8')).toBe(readFileSync(source, 'utf8'));
+  expect(hooksPath()).toBe('');
+  expect(existsSync(join(repo, '.githooks', 'pre-push'))).toBe(false);
+  prepare();
+  expect(readFileSync(installed(), 'utf8')).toBe(readFileSync(source, 'utf8'));
+});
+
+it.each(['.githooks/', 'absolute'])('moves off the tracked hook directory when hooksPath is %s', (setting) => {
+  git('config', 'core.hooksPath', setting === 'absolute' ? join(repo, '.githooks') : setting);
+  prepare();
+  expect(readFileSync(installed(), 'utf8')).toBe(readFileSync(source, 'utf8'));
+  expect(hooksPath()).toBe('');
 });
 
 it('preserves an existing custom hook directory', () => {
@@ -46,7 +57,14 @@ it('preserves an existing custom hook directory', () => {
   writeFileSync(join(custom, 'pre-push'), 'custom hook');
   git('config', 'core.hooksPath', custom);
   prepare();
-  expect(git('config', '--get', 'core.hooksPath')).toBe(custom);
+  expect(hooksPath()).toBe(custom);
   expect(readFileSync(join(custom, 'pre-push'), 'utf8')).toBe('custom hook');
-  expect(existsSync(join(repo, '.githooks', 'pre-push'))).toBe(false);
+  expect(existsSync(installed())).toBe(false);
+});
+
+it('preserves an existing pre-push hook in .git/hooks', () => {
+  mkdirSync(join(repo, '.git', 'hooks'), { recursive: true });
+  writeFileSync(installed(), 'custom hook');
+  prepare();
+  expect(readFileSync(installed(), 'utf8')).toBe('custom hook');
 });

@@ -1,4 +1,5 @@
 import { getPageForTargetId, ensurePageState } from '../connection.js';
+import { resolveBoundedDelayMs } from '../ref-resolver.js';
 import type { ActionReceipt, SsrfPolicy } from '../types.js';
 
 import { runGuardedInput } from './guarded-input.js';
@@ -9,6 +10,8 @@ interface KeyboardOptions {
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
 }
+
+const MAX_PRESS_DELAY_MS = 5000;
 
 function requireKey(key: string): string {
   const trimmed = key.trim();
@@ -36,10 +39,11 @@ export async function pressKeyViaPlaywright(
 ): Promise<ActionReceipt> {
   opts.signal?.throwIfAborted();
   const key = requireKey(opts.key);
+  const delay = resolveBoundedDelayMs(opts.delayMs, 'press delayMs', MAX_PRESS_DELAY_MS);
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
   return await runGuardedInput(page, { ...opts, fileChooser: 'press' }, async () => {
-    await page.keyboard.press(key, { delay: Math.max(0, Math.floor(opts.delayMs ?? 0)) });
+    await page.keyboard.press(key, { delay });
   });
 }
 

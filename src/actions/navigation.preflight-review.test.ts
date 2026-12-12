@@ -1,5 +1,6 @@
 import type * as Dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
+import { join } from 'node:path';
 
 import type { Browser, Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,7 @@ import * as transport from '../cdp-transport.js';
 import * as chrome from '../chrome-launcher.js';
 import { BlockedBrowserTargetError, disconnectBrowser, getPageForTargetId, isBlockedPageRef } from '../connection.js';
 import * as pageUtils from '../page-utils.js';
+import { DEFAULT_DOWNLOAD_DIR } from '../security.js';
 
 import { downloadViaPlaywright, waitForDownloadViaPlaywright } from './download.js';
 import { evaluateViaPlaywright } from './evaluate.js';
@@ -78,7 +80,13 @@ describe('review: real selected-page policy cancellation', () => {
     evaluate: (signal: AbortSignal) => evaluateViaPlaywright({ cdpUrl, targetId: 'T1', fn: '() => 42', signal }),
     key: (signal: AbortSignal) => pressKeyViaPlaywright({ cdpUrl, targetId: 'T1', key: 'Enter', signal }),
     download: (signal: AbortSignal) =>
-      downloadViaPlaywright({ cdpUrl, targetId: 'T1', ref: 'e1', path: '/tmp/review-never-written', signal }),
+      downloadViaPlaywright({
+        cdpUrl,
+        targetId: 'T1',
+        ref: 'e1',
+        path: join(DEFAULT_DOWNLOAD_DIR, 'review-never-written'),
+        signal,
+      }),
     waiter: (signal: AbortSignal) => waitForDownloadViaPlaywright({ cdpUrl, targetId: 'T1', signal }),
   };
   it.each(Object.keys(actions) as (keyof typeof actions)[])(

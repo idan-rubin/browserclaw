@@ -192,7 +192,12 @@ describe('PR157 download admission', () => {
     const directory = await mkdtemp(join(tmpdir(), 'bc-review-download-'));
     const f = fixture();
     const firstPath = join(directory, 'first.bin');
-    const first = waitForDownloadViaPlaywright({ cdpUrl: 'http://localhost:9222', path: firstPath, timeoutMs: 3000 });
+    const first = waitForDownloadViaPlaywright({
+      cdpUrl: 'http://localhost:9222',
+      path: firstPath,
+      outputRoots: [directory],
+      timeoutMs: 3000,
+    });
     const firstOutcome = first.then(
       (value) => ({ value, error: undefined }),
       (error: unknown) => ({ value: undefined, error }),
@@ -229,6 +234,7 @@ describe('PR157 download admission', () => {
           ? waitForDownloadViaPlaywright({
               cdpUrl: 'http://localhost:9222',
               path: join(directory, 'second.bin'),
+              outputRoots: [directory],
               signal: controller.signal,
               timeoutMs: 3000,
             })
@@ -236,6 +242,7 @@ describe('PR157 download admission', () => {
               cdpUrl: 'http://localhost:9222',
               ref: 'e1',
               path: join(directory, 'second.bin'),
+              outputRoots: [directory],
               signal: controller.signal,
               timeoutMs: 3000,
             });
@@ -287,6 +294,7 @@ describe('PR157 cancellation reason identity', () => {
     const common = {
       cdpUrl: 'http://localhost:9222',
       path: join(directory, 'payload.bin'),
+      outputRoots: [directory],
       signal: controller.signal,
       timeoutMs: 3000,
     };

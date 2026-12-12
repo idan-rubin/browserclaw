@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+
 import type { Page } from 'playwright-core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
@@ -139,8 +141,12 @@ it('preserves a permissive handle policy through storage, activity, and emulatio
   }
 });
 
+function launchedChrome(exitCode: number | null = null) {
+  return { cdpPort: 9222, launchMs: 1, proc: Object.assign(new EventEmitter(), { exitCode, signalCode: null }) };
+}
+
 it('stops owned Chrome even when closing its adapter fails', async () => {
-  const chrome = { cdpPort: 9222, launchMs: 1 };
+  const chrome = launchedChrome();
   const failure = new Error('adapter disconnect timed out');
   mockLaunchChrome.mockResolvedValue(chrome);
   mockStopChrome.mockResolvedValue(undefined);
@@ -149,6 +155,24 @@ it('stops owned Chrome even when closing its adapter fails', async () => {
   await expect(browser.stop()).rejects.toBe(failure);
   expect(mockStopChrome).toHaveBeenCalledWith(chrome);
   expect(browser.telemetry().cleanupOk).toBe(false);
+});
+
+it('releases its connection when the browser it launched exits', async () => {
+  const chrome = launchedChrome();
+  mockLaunchChrome.mockResolvedValue(chrome);
+  mockCloseAdapter.mockReset();
+  await BrowserClaw.launch();
+  expect(mockCloseAdapter).not.toHaveBeenCalled();
+  chrome.proc.emit('exit', 1, null);
+  expect(mockCloseAdapter).toHaveBeenCalledOnce();
+});
+
+it('does not connect to the port of a launched browser that has already exited', async () => {
+  const chrome = launchedChrome(1);
+  mockLaunchChrome.mockResolvedValue(chrome);
+  mockStopChrome.mockReset().mockResolvedValue(undefined);
+  await expect(BrowserClaw.launch()).rejects.toThrow('The browser this handle launched has exited.');
+  expect(mockStopChrome).toHaveBeenCalledWith(chrome);
 });
 
 describe('CrawlPage.reacquire', () => {

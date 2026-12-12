@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, readdirSync, realpathSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const HOOKS = '.githooks';
@@ -15,21 +15,25 @@ try {
   const topLevel = process.env.CI ? undefined : git();
   if (topLevel !== undefined && realpathSync(topLevel) === realpathSync(packageRoot)) {
     const configured = git(['config', '--type=path', '--get', 'core.hooksPath']);
-    const commonDir = resolve(packageRoot, git(['rev-parse', '--git-common-dir']) ?? '.git');
-    const effective = configured === undefined ? join(commonDir, 'hooks') : resolve(packageRoot, configured);
-    const usesRepoHooks = existsSync(effective) && realpathSync(effective) === realpathSync(join(packageRoot, HOOKS));
-    if (
-      !usesRepoHooks &&
-      existsSync(effective) &&
-      readdirSync(effective).some((name) => !name.endsWith('.sample') && !name.startsWith('.'))
-    ) {
-      console.warn(`[browserclaw] Keeping existing Git hooks in ${effective}.`);
+    const tracked = join(packageRoot, HOOKS);
+    const custom = configured === undefined ? undefined : resolve(packageRoot, configured);
+    const usesTracked = custom !== undefined && existsSync(custom) && realpathSync(custom) === realpathSync(tracked);
+    if (custom !== undefined && !usesTracked) {
+      console.warn(`[browserclaw] Keeping existing Git hooks in ${custom}.`);
     } else {
-      const hook = join(packageRoot, HOOKS, 'pre-push');
-      copyFileSync(hook + '.ts', hook);
-      chmodSync(hook, 0o755);
-      if (!usesRepoHooks && git(['config', '--local', 'core.hooksPath', HOOKS]) === undefined)
-        throw new Error(`git config core.hooksPath ${HOOKS} failed`);
+      const hooks = join(resolve(packageRoot, git(['rev-parse', '--git-common-dir']) ?? '.git'), 'hooks');
+      const source = join(tracked, 'pre-push.ts');
+      const hook = join(hooks, 'pre-push');
+      if (existsSync(hook) && !readFileSync(hook).equals(readFileSync(source))) {
+        console.warn(`[browserclaw] Keeping the existing pre-push hook in ${hooks}.`);
+      } else {
+        mkdirSync(hooks, { recursive: true });
+        copyFileSync(source, hook);
+        chmodSync(hook, 0o755);
+      }
+      // Git runs every file in core.hooksPath, so it must not stay on a tracked directory.
+      if (usesTracked && git(['config', '--local', '--unset', 'core.hooksPath']) === undefined)
+        throw new Error('git config --unset core.hooksPath failed');
     }
   }
 } catch (err) {

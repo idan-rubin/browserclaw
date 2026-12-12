@@ -43,9 +43,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npx tsx scripts/check-exports.ts
-      - run: npx tsx scripts/check-package-cli.ts
-      - run: npx tsx scripts/check-package-local-chromium.ts
+      - run: npm run check-exports
+      - run: npx --no jiti scripts/check-package-cli.ts
+      - run: npx --no jiti scripts/check-package-local-chromium.ts
 
   test:
     runs-on: ubuntu-latest
