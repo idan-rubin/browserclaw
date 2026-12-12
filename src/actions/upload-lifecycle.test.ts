@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as Connection from '../connection.js';
 import type * as Security from '../security.js';
-
 import type * as FrameOrigin from './frame-origin.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn(), validate: vi.fn(), state: vi.fn() }));
