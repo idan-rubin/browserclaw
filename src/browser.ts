@@ -355,6 +355,7 @@ export class CrawlPage {
    *
    * Unlike `snapshot()`, this returns structured node data rather than
    * an AI-readable text tree. Useful for programmatic accessibility analysis.
+   * Node `axN` IDs are capture-local labels and are not accepted by action methods.
    *
    * @param opts - Options (limit: max nodes to return, default 500)
    * @returns Array of accessibility tree nodes
@@ -865,7 +866,7 @@ export class CrawlPage {
 
   /**
    * Click a ref and complete its file chooser as one operation.
-   * Throws without sending files when the chooser is opened by a document whose origin was not in the page before the click.
+   * Throws without sending files when the chooser is not opened by the exact frame and document containing the clicked ref.
    */
   async upload(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
     assertKnownOptions('page.upload', ref, paths, opts);
@@ -900,6 +901,8 @@ export class CrawlPage {
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       accept: opts.accept,
+      expectedMessage: opts.expectedMessage,
+      expectedType: opts.expectedType,
       promptText: opts.promptText,
       timeoutMs: opts.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
@@ -1801,7 +1804,7 @@ export class CrawlPage {
   /**
    * Set HTTP authentication credentials for one HTTP(S) origin in this browser context.
    *
-   * @param opts - Username and password, optionally with an explicit origin. On a blank tab, supply the origin. Use `{ clear: true }` to remove the context credentials.
+   * @param opts - Username, password, and the explicit HTTP(S) origin allowed to receive them. Use `{ clear: true }` to remove the context credentials.
    */
   async setHttpCredentials(opts: HttpCredentials): Promise<void> {
     assertKnownOptions('page.setHttpCredentials', opts);
@@ -2188,7 +2191,10 @@ export class CrawlPage {
  * ```ts
  * import { BrowserClaw } from 'browserclaw';
  *
- * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+ * const browser = await BrowserClaw.launch({
+ *   url: 'https://demo.playwright.dev/todomvc',
+ *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+ * });
  * const page = await browser.currentPage();
  *
  * const { snapshot, refs } = await page.snapshot();
@@ -2246,15 +2252,23 @@ export class BrowserClaw {
    * @example
    * ```ts
    * // Launch and navigate to a URL
-   * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+   * const browser = await BrowserClaw.launch({
+   *   url: 'https://demo.playwright.dev/todomvc',
+   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+   * });
    *
    * // Headless mode
-   * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc', headless: true });
+   * const browser = await BrowserClaw.launch({
+   *   url: 'https://demo.playwright.dev/todomvc',
+   *   headless: true,
+   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+   * });
    *
    * // Specific browser
    * const browser = await BrowserClaw.launch({
    *   url: 'https://demo.playwright.dev/todomvc',
    *   executablePath: '/usr/bin/google-chrome',
+   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
    * });
    * ```
    */
@@ -2266,7 +2280,7 @@ export class BrowserClaw {
     const chrome = await launchChrome(opts);
     let releaseConnectionOnLaunchFailure: (() => Promise<boolean>) | undefined;
     try {
-      const cdpUrl = `http://127.0.0.1:${String(chrome.cdpPort)}`;
+      const cdpUrl = chrome.cdpUrl;
       const lease = acquireBrowserConnectionLease(cdpUrl, {});
       releaseConnectionOnLaunchFailure = lease.release;
       // Once the launched browser is gone, its port can belong to any other local process.
@@ -2341,7 +2355,9 @@ export class BrowserClaw {
    * @example
    * ```ts
    * // Chrome started with: chrome --remote-debugging-port=9222
-   * const browser = await BrowserClaw.connect('http://localhost:9222');
+   * const browser = await BrowserClaw.connect('http://localhost:9222', {
+   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+   * });
    * const page = await browser.currentPage(); // the tab in front
    * await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
    * ```
@@ -2558,7 +2574,10 @@ export class BrowserClaw {
    *
    * @example
    * ```ts
-   * const browser = await BrowserClaw.launch({ url: 'https://example.com' });
+   * const browser = await BrowserClaw.launch({
+   *   url: 'https://example.com',
+   *   ssrfPolicy: { hostnameAllowlist: ['example.com'] },
+   * });
    * const page = await browser.currentPage();
    *
    * // ... do work ...

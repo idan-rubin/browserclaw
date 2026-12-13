@@ -214,14 +214,15 @@ export async function setHttpCredentialsViaPlaywright(opts: {
   const password = opts.password ?? '';
   if (!username) throw new Error('username is required (or set clear=true)');
 
-  const candidate = opts.origin ?? page.url();
-  const url = URL.canParse(candidate) ? new URL(candidate) : undefined;
+  const candidate = opts.origin;
+  const url = candidate !== undefined && URL.canParse(candidate) ? new URL(candidate) : undefined;
   if (
+    candidate === undefined ||
     !url ||
     (url.protocol !== 'https:' && url.protocol !== 'http:') ||
-    (opts.origin !== undefined && !/^https?:\/\/[^\s/\\?#@]+\/?$/i.test(opts.origin))
+    !/^https?:\/\/[^\s/\\?#@]+\/?$/i.test(candidate)
   ) {
-    throw new Error('HTTP credentials require an HTTP(S) origin. Pass origin explicitly before navigating.');
+    throw new Error('HTTP credentials require an explicit HTTP(S) origin.');
   }
   await page.context().setHTTPCredentials({ origin: url.origin, username, password });
 }

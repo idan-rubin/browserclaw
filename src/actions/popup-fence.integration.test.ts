@@ -741,7 +741,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
         cdpPort: await freePort(),
         noSandbox: process.platform === 'linux',
       });
-      cdpUrl = `http://localhost:${String(chrome.cdpPort)}`;
+      cdpUrl = chrome.cdpUrl;
       handle = await BrowserClaw.connect(cdpUrl, { ssrfPolicy: strict });
     }, 60_000);
     afterAll(async () => {

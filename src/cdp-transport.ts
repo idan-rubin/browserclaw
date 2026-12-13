@@ -6,6 +6,7 @@ import { cdpNetworkLogs, createCdpNetworkLog, type ReadFrameTree } from './cdp-n
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
 import { dispatchObservation, type Observation } from './observation-source.js';
+import { RESPONSE_BODY_MAX_BYTES } from './response-body.js';
 import { isLocalWsl2Browser, windowsDownloadPath } from './wsl-downloads.js';
 
 const MAX_DIAGNOSTIC_TARGETS = 3;
@@ -37,6 +38,18 @@ function isConnectTimeout(error: unknown): boolean {
   if (error instanceof Error && error.name === 'TimeoutError') return true;
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return message.includes('timeout') || message.includes('timed out');
+}
+
+function withResponseBodyBufferLimit(message: object): object {
+  const command = record(message);
+  if (command?.method !== 'Network.enable') return message;
+  const params = record(command.params);
+  const configured = params?.maxResourceBufferSize;
+  const maxResourceBufferSize =
+    typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+      ? Math.min(configured, RESPONSE_BODY_MAX_BYTES)
+      : RESPONSE_BODY_MAX_BYTES;
+  return { ...command, params: { ...params, maxResourceBufferSize } };
 }
 
 /** Public Playwright transport API: our validated DNS pin owns the actual socket. */
@@ -182,13 +195,13 @@ export async function connectOverPinnedCdp(
           ? heldResumes.get(command.sessionId)
           : undefined;
       if (!hold) {
-        forward(message);
+        forward(withResponseBodyBufferLimit(message));
         return;
       }
       void hold.then(() => {
         if (closeReason !== undefined) return;
         try {
-          forward(message);
+          forward(withResponseBodyBufferLimit(message));
         } catch (error) {
           console.warn(
             `[browserclaw] could not release a tab the page opened: ${error instanceof Error ? error.message : String(error)}`,
@@ -257,7 +270,44 @@ export async function connectOverPinnedCdp(
     timer.unref();
     return cancel;
   };
-  const networkLog = createCdpNetworkLog(readTree);
+  const networkLog = createCdpNetworkLog(
+    readTree,
+    (method, params, sessionId, signal) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        if (closeReason !== undefined || signal?.aborted === true) {
+          reject(new Error('CDP response stream is unavailable'));
+          return;
+        }
+        let id: number | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = (): void => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', cancel);
+          if (id !== undefined) internalReplies.delete(id);
+        };
+        const cancel = (): void => {
+          cleanup();
+          reject(new Error('CDP response stream cancelled'));
+        };
+        try {
+          id = sendInternal(method, params, sessionId, (reply) => {
+            cleanup();
+            const error = record(reply.error);
+            if (error) reject(new Error(typeof error.message === 'string' ? error.message : `${method} failed`));
+            else resolve(record(reply.result) ?? {});
+          });
+          timer = setTimeout(() => {
+            cleanup();
+            reject(new Error(`${method} timed out`));
+          }, 5000);
+          timer.unref();
+          signal?.addEventListener('abort', cancel, { once: true });
+        } catch (error) {
+          cleanup();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      }),
+  );
   const restore = createHistoryRestore({
     emit: deliver,
     readTree,

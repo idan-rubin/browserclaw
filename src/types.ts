@@ -7,14 +7,14 @@ import type { RefRegistry } from './ref-registry.js';
 
 /**
  * Policy for controlling which URLs browser navigation is allowed to reach.
- * Secure by default: private/internal/loopback addresses are blocked.
+ * Secure by default: unlisted DNS hostnames and private/internal/loopback addresses are blocked.
  * Set `dangerouslyAllowPrivateNetwork: true` to allow them.
  */
 export interface SsrfPolicy {
   /**
    * Allow navigation to private/internal network addresses.
    * Default: `false` — private/internal/loopback addresses are blocked. Set to `true` to allow them.
-   * Hostname navigation stays exposed to browser-side DNS rebinding; see `requireAllowlistedHostnames`.
+   * Unlisted DNS hostnames are also blocked by default; see `requireAllowlistedHostnames`.
    */
   dangerouslyAllowPrivateNetwork?: boolean;
   /**
@@ -23,10 +23,10 @@ export interface SsrfPolicy {
    */
   allowPrivateNetwork?: boolean;
   /**
-   * Hostnames that bypass the private/internal-address check (permissive
-   * carve-out). Use this to connect to a named host that happens to resolve
-   * to a private IP (e.g. a corporate bastion) without fully disabling the
-   * private-network block.
+   * Exact trusted hostnames admitted by the default hostname gate. These also
+   * bypass the private/internal-address check, so use this to connect to a named
+   * host that intentionally resolves to a private IP (e.g. a corporate bastion)
+   * without fully disabling the private-network block.
    */
   allowedHostnames?: string[];
   /**
@@ -50,7 +50,9 @@ export interface SsrfPolicy {
    * listed names must still be trusted because Chrome resolves them independently.
    * The gate does not pin browser DNS or grant private-address access to a
    * `hostnameAllowlist` entry.
-   * Default: `false`. Has no effect when `dangerouslyAllowPrivateNetwork` is `true`.
+   * Default: `true`. Set to `false` only when external browser or network controls
+   * prevent private access despite DNS rebinding. Has no effect when
+   * `dangerouslyAllowPrivateNetwork` is `true`.
    */
   requireAllowlistedHostnames?: boolean;
   /**
@@ -88,8 +90,10 @@ export interface RunningChrome {
   exe: ChromeExecutable;
   /** Path to the Chrome user data directory */
   userDataDir: string;
-  /** CDP (Chrome DevTools Protocol) port number */
+  /** Port number of the authenticated CDP gateway */
   cdpPort: number;
+  /** Per-launch capability URL for the authenticated CDP gateway */
+  cdpUrl: string;
   /** Unix timestamp (ms) when the browser was started */
   startedAt: number;
   /** Milliseconds from spawn to CDP-ready */
@@ -111,7 +115,7 @@ export interface LaunchOptions {
   headless?: boolean;
   /** Path to a specific browser executable. Auto-detected if omitted. */
   executablePath?: string;
-  /** CDP port to use; launch throws if it is already in use. Default: a free port picked by the operating system */
+  /** Authenticated CDP gateway port; launch throws if it is busy. Default: a free port picked by the operating system */
   cdpPort?: number;
   /** Disable Chrome's sandbox (needed in some Docker/CI environments). Default: `false` */
   noSandbox?: boolean;
@@ -362,7 +366,7 @@ export type SnapshotScope = 'full_page' | 'viewport' | 'subtree';
 
 /** A node in the raw ARIA accessibility tree. */
 export interface AriaNode {
-  /** Ref ID for this node (e.g. `'ax1'`) */
+  /** Capture-local node ID (e.g. `'ax1'`); action methods do not accept it as a ref. */
   ref: string;
   /** ARIA role (e.g. `'button'`, `'heading'`, `'generic'`) */
   role: string;
@@ -665,6 +669,10 @@ export interface DownloadResult {
 export interface DialogOptions {
   /** Whether to accept or dismiss the dialog */
   accept: boolean;
+  /** Exact dialog message expected from the armed document */
+  expectedMessage?: string;
+  /** Expected dialog type. Defaults to `'prompt'` when `promptText` is provided. */
+  expectedType?: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
   /** Text to enter in a prompt dialog */
   promptText?: string;
   /** Timeout for waiting for the dialog. Default: `120000` */
@@ -753,17 +761,25 @@ export interface GeolocationOptions {
   clear?: boolean;
 }
 
-/** HTTP credentials for authentication. */
-export interface HttpCredentials {
-  /** Username for HTTP authentication */
-  username?: string;
-  /** Password for HTTP authentication */
-  password?: string;
-  /** HTTP(S) origin allowed to receive the credentials. Defaults to the current page's web origin. */
-  origin?: string;
-  /** Clear HTTP credentials */
-  clear?: boolean;
-}
+/** HTTP credentials for authentication, or a request to clear them. */
+export type HttpCredentials =
+  | {
+      /** Username for HTTP authentication */
+      username: string;
+      /** Password for HTTP authentication */
+      password?: string;
+      /** Explicit HTTP(S) origin allowed to receive the credentials */
+      origin: string;
+      /** Set credentials */
+      clear?: false;
+    }
+  | {
+      username?: never;
+      password?: never;
+      origin?: never;
+      /** Clear HTTP credentials */
+      clear: true;
+    };
 
 // ── Context State ──
 

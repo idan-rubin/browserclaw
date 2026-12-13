@@ -24,18 +24,18 @@ describe('batch document boundaries', () => {
   let events: EventEmitter;
   let mainFrame: object;
   let closed: boolean;
+  let page: Page;
   beforeEach(() => {
     vi.clearAllMocks();
     events = new EventEmitter();
     mainFrame = {};
     closed = false;
-    mocks.getPage.mockResolvedValue(
-      Object.assign(events, {
-        mainFrame: () => mainFrame,
-        url: () => 'https://example.com/same-url',
-        isClosed: () => closed,
-      }) as unknown as Page,
-    );
+    page = Object.assign(events, {
+      mainFrame: () => mainFrame,
+      url: () => 'https://example.com/same-url',
+      isClosed: () => closed,
+    }) as unknown as Page;
+    mocks.getPage.mockResolvedValue(page);
     mocks.click.mockResolvedValue(undefined);
     mocks.mouseClick.mockResolvedValue(undefined);
   });
@@ -114,6 +114,42 @@ describe('batch document boundaries', () => {
     });
     expect(mocks.click).toHaveBeenCalledOnce();
     expect(events.listenerCount('framenavigated')).toBe(0);
+  });
+  it('stops an outer action after a final nested action navigates another target', async () => {
+    const nestedEvents = new EventEmitter();
+    const nestedMainFrame = {};
+    const nestedPage = Object.assign(nestedEvents, {
+      mainFrame: () => nestedMainFrame,
+      url: () => 'https://attacker.example/replacement',
+      isClosed: () => false,
+    }) as unknown as Page;
+    mocks.getPage.mockImplementation((opts: { targetId?: string }) =>
+      Promise.resolve(opts.targetId === 'nested-tab' ? nestedPage : page),
+    );
+    mocks.click.mockImplementationOnce((opts: { targetId?: string }) => {
+      expect(opts.targetId).toBe('nested-tab');
+      nestedEvents.emit('framenavigated', nestedMainFrame);
+      return Promise.resolve();
+    });
+
+    expect(
+      await batchViaPlaywright({
+        cdpUrl: options.cdpUrl,
+        targetId: 'outer-tab',
+        actions: [
+          { kind: 'batch', actions: [{ kind: 'click', ref: 'e1', targetId: 'nested-tab' }] },
+          { kind: 'mouseClick', x: 1, y: 2, targetId: 'nested-tab' },
+        ],
+      }),
+    ).toEqual({
+      results: [
+        { ok: true, result: { results: [{ ok: true }] } },
+        { ok: false, error: 'Batch stopped before this action because a target navigated or closed.' },
+      ],
+    });
+    expect(mocks.mouseClick).not.toHaveBeenCalled();
+    expect(events.listenerCount('framenavigated')).toBe(0);
+    expect(nestedEvents.listenerCount('framenavigated')).toBe(0);
   });
   it('continues normally after unrelated subframe navigation', async () => {
     mocks.click.mockImplementationOnce(() => {

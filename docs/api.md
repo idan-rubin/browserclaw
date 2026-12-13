@@ -24,9 +24,10 @@ Everything `BrowserClaw` and its pages can do, with defaults and edge cases. New
 // Launch a new Chrome instance (auto-detects Chrome/Brave/Edge/Chromium)
 const browser = await BrowserClaw.launch({
   url: 'https://demo.playwright.dev/todomvc', // navigate initial tab (no extra tabs)
+  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
   headless: false, // default: false (visible window)
   executablePath: '...', // optional: specific browser path
-  cdpPort: 9222, // default: a free port picked by the OS; a busy explicit port throws
+  cdpPort: 9222, // authenticated CDP gateway; a busy explicit port throws
   noSandbox: false, // default: false (set true for Docker/CI)
   ignoreHTTPSErrors: false, // default: false (set true for expired local dev certs)
   userDataDir: '...', // optional: custom user data directory
@@ -41,7 +42,9 @@ const browser = await BrowserClaw.launch({
 });
 
 // Connect to an already-running Chrome instance and work in the tab that is in front
-const browser = await BrowserClaw.connect('http://localhost:9222');
+const browser = await BrowserClaw.connect('http://localhost:9222', {
+  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+});
 const page = await browser.currentPage();
 await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
 
@@ -97,17 +100,17 @@ For a stable, shared profile across runs (persistent login state, preserved hist
 
 ### Stale-lock recovery (persistent profiles)
 
-`launch()` binds Chrome's debugging port to loopback on a port the operating system picks, unless you pass `cdpPort`, and connects only to the endpoint that the browser it started reports. `connect()` auto-discovery therefore finds a launched browser only if it was given one of the common ports. The debugging port has no authentication: while the browser runs, any process on the same machine that finds the port can control it. When that browser exits, its handle stops working instead of reconnecting to whatever holds the port next.
+`launch()` connects to Chrome over inherited OS pipes instead of exposing Chrome's debugging socket. A loopback gateway on a port the operating system picks, unless you pass `cdpPort`, requires the unguessable capability path in the launched handle's `url`; requests that only discover the port are rejected. Pass that complete URL to `connect()` when intentionally sharing the launched session, and treat it as a secret while the browser runs. `connect()` auto-discovery does not find these protected gateways. When the browser exits, its gateway closes and its handle stops working instead of reconnecting to whatever holds the port next.
 
 When a launch fails because Chrome reports the profile is in use by another process, browserclaw removes the `Singleton*` lock files and retries once — unless the lock is held by a live process on the same machine, in which case the launch fails so the running browser is left alone. A lock recorded under a different hostname is treated as stale: that's the normal state after a container restart with a persisted profile volume, where each run gets a fresh hostname and the old lock would otherwise block launches forever. The trade-off is deliberate and worth knowing: sharing one **live** profile directory across machines or containers (e.g. over a network filesystem) is unsupported — cross-host liveness can't be verified, so recovery will usurp the other session's lock. A warning is logged whenever locks are removed.
 
 ### SSRF policy (navigating agent-supplied URLs)
 
-**Secure by default.** browserclaw validates navigation URLs and DNS answers, blocking private and loopback addresses — `127.0.0.1`, RFC 1918 ranges, link-local, the RFC 2544 range, IPv6 ULA, and cloud metadata endpoints like `169.254.169.254` unless an applicable policy exemption permits them. Explicit hostname denials take precedence over exemptions.
+**Secure by default.** browserclaw validates navigation URLs and DNS answers, blocking unlisted DNS hostnames and private or loopback addresses — `127.0.0.1`, RFC 1918 ranges, link-local, the RFC 2544 range, IPv6 ULA, and cloud metadata endpoints like `169.254.169.254` unless an applicable policy exemption permits them. Explicit hostname denials take precedence over exemptions.
 
 CDP discovery forwards the configured bearer token, URL credentials and query parameters only to the same authority. A gateway advertising a different WebSocket authority can supply that endpoint’s own credentials in its URL.
 
-CDP HTTP and WebSocket connections use direct sockets with the validated DNS lookup for the actual dial. They do not use `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`; remote CDP endpoints must be directly reachable. Chrome page-navigation proxy settings are separate. Chrome resolves page-navigation hostnames independently, so those navigation checks alone cannot eliminate DNS rebinding. Set `ssrfPolicy.requireAllowlistedHostnames: true` to reject unlisted DNS hostnames; names admitted through `allowedHostnames` or `hostnameAllowlist` must still be trusted. This gate does not apply when private-network access is enabled, and `hostnameAllowlist` alone never grants a private-network exemption.
+CDP HTTP and WebSocket connections use direct sockets with the validated DNS lookup for the actual dial. They do not use `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`; remote CDP endpoints must be directly reachable. Chrome page-navigation proxy settings are separate. Chrome resolves page-navigation hostnames independently, so browserclaw rejects unlisted DNS hostnames by default: admit trusted names through `allowedHostnames` or `hostnameAllowlist`, or navigate by IP literal. Set `ssrfPolicy.requireAllowlistedHostnames: false` only when external browser or network controls prevent private access despite DNS rebinding. The hostname gate does not apply when private-network access is enabled, and `hostnameAllowlist` alone never grants a private-network exemption.
 
 The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. Tabs the page opens — `window.open`, `target="_blank"` links and forms, Ctrl/Cmd-, middle- and Shift-clicks — follow the same policy from their first request, redirects and iframes included: a tab that would open onto a blocked address is closed, and the action that opened it fails with `InvalidBrowserNavigationUrlError` (between actions, the tab is closed with a warning). If several pages request new tabs at the same time and Chromium omits their opener IDs, browserclaw closes tabs whose opener it cannot identify. To catch tabs opened by modifier clicks, browserclaw briefly holds every page load in the browser while it has a tab under the policy; in a browser you also use yourself through `connect()`, page loads wait while your Node process is paused (for example at a breakpoint) and continue when browserclaw disconnects. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then, and neither are the tabs it opens; tabs opened by another CDP client or by a person using a headed browser are not intercepted either, and neither is a page that reaches through `window.opener` into a tab browserclaw is not intercepting. Each read validates the tab’s current URL. Frame-scoped role snapshots also validate the selected frame and its ancestors. Whole-page AI snapshots, screenshots and PDFs check the network addresses of embedded documents. Captures support inline frames, document blobs, Chromium’s failed-load frames, and extension frames such as the built-in PDF viewer. Subresources and CORS preflights are left to the browser.
 
@@ -133,7 +136,7 @@ const browser2 = await BrowserClaw.launch({
 
 ## Pages & Tabs
 
-For a single-tab session, start with `BrowserClaw.launch({ url })`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
+For a single-tab session, pass `url` and its trusted hostname policy to `BrowserClaw.launch()`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
 
 ```typescript
 const page = await browser.currentPage(); // the tab in front
@@ -268,6 +271,8 @@ const result = await page.snapshot({
 // Raw ARIA accessibility tree (structured data, not text)
 const { nodes } = await page.ariaSnapshot({ limit: 500 });
 ```
+
+Raw ARIA node IDs (`axN`) are capture-local labels for analysis, not action refs. Use an `eN` ref from `snapshot()` or a `loc=` locator for actions.
 
 > **Refs stay put while the element lives.** An element keeps its ref across snapshots, so a list that grows above it does not shift its number, and ids are never reused: an old ref can't land on a different element. When the element is gone, acting on its ref fails right away with a `StaleRefError` that says why (`removed`, `document-replaced`, `frame-detached`, `expired`), instead of waiting out a timeout. Refs inside iframes are plain `eN` too, and survive other frames navigating. The exception is a control Playwright cannot bind to an element (zero-size or `pointer-events: none`): its ref lasts only until the next snapshot.
 
@@ -430,6 +435,8 @@ await done;
 
 Upload methods accept `timeoutMs` and `signal`. Remote payloads must total less than 50 MiB; source modification times are not preserved by Playwright's browser transport. The default remains local-file paths, including when an SSRF policy is configured.
 
+Atomic `upload()` accepts a chooser only from the exact frame and document containing the clicked ref. A chooser from another frame, including an existing same-origin frame, is rejected before any file is sent. Use `uploadFile()` with the actual file-input ref when the trigger and file input belong to different frames.
+
 Cancelling atomic `upload()` waits for already-started browser work to settle. Two-phase `armFileUpload()` waiters reject promptly, but subsequent uploads still wait for the prior browser mutation to finish.
 
 ### Dialog Handling
@@ -441,7 +448,7 @@ await page.armDialog({ accept: true }); // arm BEFORE the trigger; resolves once
 await page.click('e5'); // triggers confirm() — handled in the background
 
 // With prompt text
-await page.armDialog({ accept: true, promptText: 'my answer' }); // arm before the trigger
+await page.armDialog({ accept: true, expectedMessage: 'Your name?', promptText: 'my answer' });
 await page.click('e6'); // triggers prompt()
 
 // Persistent handler: called for every dialog until cleared
@@ -453,6 +460,7 @@ await page.onDialog(undefined); // clear the handler
 ```
 
 By default, unexpected dialogs are auto-dismissed to prevent `ProtocolError` crashes.
+An armed dialog is bound to the top-level document present when `armDialog()` resolves. Dialogs from iframes or replacement documents are dismissed without receiving `promptText`; use `expectedType` and `expectedMessage` when the trigger is known.
 
 ## Navigation & Waiting
 
@@ -656,7 +664,7 @@ await page.setHttpCredentials({ origin: 'https://example.com', username: 'admin'
 await page.setHttpCredentials({ clear: true }); // remove
 ```
 
-HTTP credentials apply to one origin (scheme, host and port). You can omit `origin` on an HTTP(S) page to use its current origin. Pass `origin` explicitly when setting credentials on a blank tab before navigation.
+HTTP credentials apply to one origin (scheme, host and port). Always pass the trusted `origin` explicitly so navigation cannot change which site receives the credentials.
 
 ## Evaluate
 

@@ -32,17 +32,29 @@ interface FakeLocator {
   nthIndex?: number;
   count: () => Promise<number>;
   evaluateAll: (fn: unknown, doc: { doc: FakeDocument }) => Promise<number>;
+  elementHandle: () => Promise<FakeElement>;
   nth: (index: number) => FakeLocator;
+}
+
+interface FakeElement {
+  evaluate: (fn: unknown, doc: { doc: FakeDocument }) => Promise<'current' | 'document-replaced'>;
+  dispose: ReturnType<typeof vi.fn>;
 }
 
 /** A frame whose queries answer from `counts` (by selector or `role:name`) in its current document. */
 function fakeFrame(counts: Record<string, number>) {
-  const state = { doc: { current: true } as FakeDocument, detached: false, evaluations: 0 };
+  const doc = { current: true } as FakeDocument;
+  const element: FakeElement = {
+    evaluate: (_fn, handle) => Promise.resolve(handle.doc.current ? 'current' : 'document-replaced'),
+    dispose: vi.fn().mockResolvedValue(undefined),
+  };
+  const state = { doc, detached: false, evaluations: 0, element };
   const locatorFor = (selector: string): FakeLocator => ({
     selector,
     matches: counts[selector] ?? 0,
     count: () => Promise.resolve(counts[selector] ?? 0),
     evaluateAll: (_fn, handle) => Promise.resolve(handle.doc.current ? (counts[selector] ?? 0) : -1),
+    elementHandle: () => Promise.resolve(element),
     nth(index) {
       return { ...this, nthIndex: index };
     },
@@ -297,6 +309,25 @@ describe('resolveBoundedDelayMs', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('resolveRefLocator', () => {
+  it.each(['ax1', '@ax1', 'ref=ax1'])('rejects capture-local raw ARIA ref %s', async (raw) => {
+    const { frame } = fakeFrame({});
+    const { page } = fakePage(frame);
+    await publish(page, frame, {
+      kind: 'ax',
+      id: 'ax1',
+      identity: '7|button|Native',
+      backendNodeId: 7,
+      info: { role: 'button', name: 'Native', domMarker: true },
+    });
+    await expect(resolveRefLocator(page, raw, { deadline: deadline() })).rejects.toMatchObject({
+      name: 'StaleRefError',
+      ref: 'ax1',
+      reason: 'unknown',
+      message:
+        'Raw ARIA ref ax1 is capture-local and cannot be used for actions. Take a standard snapshot and use an eN ref or loc= locator.',
+    });
+  });
+
   it('throws unknown for an id that was never issued', async () => {
     const { frame } = fakeFrame({});
     const { page } = fakePage(frame);
@@ -421,7 +452,7 @@ describe('resolveRefLocator', () => {
 
   it('resolves a role ref to its occurrence only while the page agrees on the total', async () => {
     const counts: Record<string, number> = { 'button:Save': 2 };
-    const { frame } = fakeFrame(counts);
+    const { frame, state } = fakeFrame(counts);
     const { page } = fakePage(frame);
     const id = await publish(page, frame, {
       kind: 'role',
@@ -431,8 +462,32 @@ describe('resolveRefLocator', () => {
     });
     const resolved = await resolveRefLocator(page, id, { deadline: deadline() });
     expect((resolved.locator as unknown as FakeLocator).nthIndex).toBe(1);
+    expect(resolved.pin).toBeTypeOf('function');
+    if (resolved.pin === undefined) throw new Error('Expected a pinnable fallback ref');
+    const pinned = await resolved.pin();
+    expect(pinned.element).toBe(state.element);
+    await pinned.dispose();
+    expect(state.element.dispose).toHaveBeenCalledOnce();
     counts['button:Save'] = 3;
     await expect(resolveRefLocator(page, id, { deadline: deadline() })).rejects.toMatchObject({ reason: 'removed' });
+  });
+
+  it('rejects a pinned role ref when its element belongs to a replacement document', async () => {
+    const { frame, state } = fakeFrame({ 'button:Save': 1 });
+    const { page } = fakePage(frame);
+    const id = await publish(page, frame, {
+      kind: 'role',
+      identity: 'button|Save|0',
+      roleMatch: { role: 'button', name: 'Save', occurrence: 0, total: 1 },
+      info: { role: 'button', name: 'Save' },
+    });
+    const resolved = await resolveRefLocator(page, id, { deadline: deadline() });
+    if (resolved.pin === undefined) throw new Error('Expected a pinnable fallback ref');
+    const pinned = await resolved.pin();
+    state.doc.current = false;
+    await expect(pinned.assertCurrent()).rejects.toMatchObject({ reason: 'document-replaced' });
+    await pinned.dispose();
+    expect(state.element.dispose).toHaveBeenCalledOnce();
   });
 
   it('rejects an invalid locator hint with the expected forms', async () => {

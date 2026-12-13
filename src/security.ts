@@ -1030,15 +1030,16 @@ export async function assertBrowserNavigationAllowed(
   }
 
   if (
-    opts.ssrfPolicy?.requireAllowlistedHostnames === true &&
+    opts.ssrfPolicy?.requireAllowlistedHostnames !== false &&
     !isPrivateNetworkAllowedByPolicy(opts.ssrfPolicy) &&
     !isIpLiteralHostname(parsed.hostname) &&
     !isExplicitlyAllowedBrowserHostname(parsed.hostname, opts.ssrfPolicy)
   ) {
     throw new InvalidBrowserNavigationUrlError(
-      'Navigation blocked: ssrfPolicy.requireAllowlistedHostnames requires an IP-literal URL or an allow-listed ' +
-        'hostname, because the browser resolves DNS itself and a hostname cannot be protected against rebinding. ' +
-        'Add the hostname to ssrfPolicy.allowedHostnames or navigate by IP.',
+      'Navigation blocked: the browser SSRF policy requires an IP-literal URL or an allow-listed hostname, ' +
+        'because the browser resolves DNS itself and an untrusted hostname cannot be protected against rebinding. ' +
+        'Add the hostname to ssrfPolicy.allowedHostnames, restrict it with hostnameAllowlist, or navigate by IP. ' +
+        'Set requireAllowlistedHostnames to false only when external network controls prevent private access.',
     );
   }
 
@@ -1056,7 +1057,13 @@ function resolveOutputRoots(outputRoots?: string[]): string[] {
   return [DEFAULT_DOWNLOAD_DIR];
 }
 
-async function findContainingOutputRoot(path: string, allowedRoots: string[]): Promise<string | undefined> {
+interface OutputRootMatch {
+  path: string;
+  real: string;
+  targetPath: string;
+}
+
+async function findContainingOutputRoot(path: string, allowedRoots: string[]): Promise<OutputRootMatch | undefined> {
   if (!path || typeof path !== 'string') {
     throw new Error('Output path is required.');
   }
@@ -1069,22 +1076,24 @@ async function findContainingOutputRoot(path: string, allowedRoots: string[]): P
 
   const resolved = resolve(normalized);
 
+  const roots = allowedRoots.map((root) => resolve(root));
   const rootReals = await Promise.all(
-    allowedRoots.map(async (root) => {
+    roots.map(async (root) => {
       try {
-        const rootStat = await lstat(resolve(root));
+        const rootStat = await lstat(root);
         if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return undefined;
-        return await realpath(resolve(root));
+        return await realpath(root);
       } catch {
         return undefined;
       }
     }),
   );
-  const trustedRoots = [
-    ...allowedRoots.map((root) => resolve(root)),
-    ...rootReals.filter((rootReal) => rootReal !== undefined),
-  ];
-  if (isForeignWindowsShareOrDevicePath(resolved, trustedRoots)) return undefined;
+  const trustedRoots = [...roots, ...rootReals.filter((rootReal) => rootReal !== undefined)];
+  if (
+    isForeignWindowsShareOrDevicePath(resolved, trustedRoots) ||
+    !trustedRoots.some((root) => isPathWithinOrEqual(resolved, root))
+  )
+    return undefined;
 
   let parentReal: string;
   try {
@@ -1102,9 +1111,38 @@ async function findContainingOutputRoot(path: string, allowedRoots: string[]): P
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
 
-  return rootReals.find(
+  const index = rootReals.findIndex(
     (rootReal) => rootReal !== undefined && (parentReal === rootReal || parentReal.startsWith(rootReal + sep)),
   );
+  const real = rootReals[index];
+  return index === -1 || real === undefined
+    ? undefined
+    : { path: roots[index], real, targetPath: join(parentReal, basename(resolved)) };
+}
+
+function isPathWithinOrEqual(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !pathIsAbsolute(rel));
+}
+
+function findNarrowingOutputRoots(path: string, allowedRoots: string[], configuredRoot: OutputRootMatch): string[] {
+  const configuredPaths = [configuredRoot.path, configuredRoot.real];
+  const canonicalSpelling = (value: string): string | undefined => {
+    const root = [configuredRoot.real, configuredRoot.path].find((root) => isPathWithinOrEqual(value, root));
+    return root === undefined ? undefined : resolve(configuredRoot.real, relative(root, value));
+  };
+  const targetPaths = [configuredRoot.targetPath, canonicalSpelling(resolve(normalize(path)))];
+  return allowedRoots.filter((root) => {
+    if (hasWindowsPathAlias(root) || isForeignWindowsShareOrDevicePath(root, configuredPaths)) return false;
+    const resolvedRoot = resolve(root);
+    const canonicalRoot = canonicalSpelling(resolvedRoot);
+    return (
+      !hasWindowsPathAlias(resolvedRoot) &&
+      !isForeignWindowsShareOrDevicePath(resolvedRoot, configuredPaths) &&
+      canonicalRoot !== undefined &&
+      targetPaths.some((target) => target !== undefined && isPathWithinOrEqual(target, canonicalRoot))
+    );
+  });
 }
 
 /**
@@ -1116,7 +1154,7 @@ export async function assertSafeOutputPath(path: string, allowedRoots: string[])
   if (containingRoot === undefined) {
     throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
   }
-  return containingRoot;
+  return containingRoot.real;
 }
 
 /**
@@ -1127,15 +1165,23 @@ export async function resolveConfinedOutputRoot(
   path: string,
   opts: { outputRoots?: string[]; allowedOutputRoots?: string[] },
 ): Promise<string> {
-  const rootDir = await findContainingOutputRoot(path, resolveOutputRoots(opts.outputRoots));
-  if (rootDir === undefined) {
+  const configuredRoot = await findContainingOutputRoot(path, resolveOutputRoots(opts.outputRoots));
+  if (configuredRoot === undefined) {
     throw new Error(
       `Unsafe output path: "${path}" is outside allowed directories. ` +
         'Allow a directory with `allowedOutputRoots` in BrowserClaw.launch() or BrowserClaw.connect().',
     );
   }
-  if (opts.allowedOutputRoots !== undefined) await assertSafeOutputPath(path, opts.allowedOutputRoots);
-  return rootDir;
+  if (opts.allowedOutputRoots !== undefined) {
+    const narrowingRoots = findNarrowingOutputRoots(path, opts.allowedOutputRoots, configuredRoot);
+    for (const root of narrowingRoots) {
+      if ((await findContainingOutputRoot(configuredRoot.targetPath, [root])) !== undefined) {
+        return configuredRoot.real;
+      }
+    }
+    throw new Error(`Unsafe output path: "${path}" is outside allowed directories.`);
+  }
+  return configuredRoot.real;
 }
 
 /**

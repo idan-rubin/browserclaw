@@ -8,7 +8,6 @@ import {
   toAIFriendlyError,
   normalizeTimeoutMs,
   bumpUploadArmId,
-  bumpDialogArmId,
   requireRef,
   requireRefOrSelector,
   resolveBoundedDelayMs,
@@ -17,6 +16,7 @@ import {
   resolveRefLocator,
   createActionDeadline,
   interactionDeadline,
+  raceDeadline,
 } from '../connection.js';
 import {
   AmbiguousTargetError,
@@ -27,11 +27,11 @@ import {
   renderTarget,
   type ActionTarget,
 } from '../errors.js';
-import { markDialogHandled } from '../page-utils.js';
-import type { ActionDeadline, ResolvedRef } from '../ref-resolver.js';
-import type { ActionReceipt, FormField, SsrfPolicy } from '../types.js';
+import { isDeadlineExceededError, type ActionDeadline, type PinnedRef, type ResolvedRef } from '../ref-resolver.js';
+import type { ActionReceipt, DialogOptions, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
+import { armPageDialog } from './dialog-arm.js';
 import { fillAndVerify, readFieldBeforeEntry } from './fill-verification.js';
 import { frameDocument, pageDocuments } from './frame-origin.js';
 import { runGuardedInput } from './guarded-input.js';
@@ -120,6 +120,25 @@ async function resolveLocator(
 ): Promise<ResolvedRef> {
   if (resolved.ref !== undefined && resolved.ref !== '') return await resolveRefLocator(page, resolved.ref, opts);
   return { locator: page.locator(resolved.selector ?? '') };
+}
+
+async function runClickTargetAction(
+  locator: Locator,
+  pinned: PinnedRef | undefined,
+  locatorAction: (target: Locator) => Promise<void>,
+  pinnedAction: (target: PinnedRef) => Promise<void>,
+): Promise<void> {
+  if (!pinned) {
+    await locatorAction(locator);
+    return;
+  }
+  await pinned.assertCurrent();
+  try {
+    await pinnedAction(pinned);
+  } catch (error) {
+    await pinned.assertCurrent();
+    throw error;
+  }
 }
 
 export async function mouseClickViaPlaywright(opts: {
@@ -429,6 +448,8 @@ export async function clickViaPlaywright(opts: {
   signal?: AbortSignal;
   /** @internal Keeps atomic chooser clicks on the page that owns their listener. */
   resolvedPage?: Page;
+  /** @internal Reuses the ref resolved before an atomic chooser listener is armed. */
+  resolvedRef?: ResolvedRef;
 }): Promise<ActionReceipt> {
   const resolved = requireRefOrSelector(opts.ref, opts.selector);
   const page = opts.resolvedPage ?? (await getRestoredPageForTarget(opts));
@@ -464,89 +485,142 @@ export async function clickViaPlaywright(opts: {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
         signal?.throwIfAborted();
-        const { locator, info } = await resolveLocator(page, resolved, { deadline, signal });
-        // Determine if this is a checkable role element so we can verify the click worked.
-        const checkableRole = info !== undefined && CHECKABLE_ROLES.has(info.role);
-        const delayMs = resolveBoundedDelayMs(opts.delayMs, 'click delayMs', MAX_CLICK_DELAY_MS);
-        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, signal);
-        if (delayMs > 0) {
-          await locator.hover({ timeout: deadline.remaining(), force: opts.force, signal });
-          await awaitActionWithAbort(new Promise<void>((resolve) => setTimeout(resolve, delayMs)), abortPromise);
-        }
-        signal?.throwIfAborted();
+        const target = opts.resolvedRef ?? (await resolveLocator(page, resolved, { deadline, signal }));
+        const { locator, info } = target;
+        const pinned = await target.pin?.();
+        try {
+          // Determine if this is a checkable role element so we can verify the click worked.
+          const checkableRole = info !== undefined && CHECKABLE_ROLES.has(info.role);
+          const delayMs = resolveBoundedDelayMs(opts.delayMs, 'click delayMs', MAX_CLICK_DELAY_MS);
+          await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, signal);
+          if (delayMs > 0) {
+            await runClickTargetAction(
+              locator,
+              pinned,
+              (candidate) => candidate.hover({ timeout: deadline.remaining(), force: opts.force, signal }),
+              (candidate) => candidate.element.hover({ timeout: deadline.remaining(), force: opts.force, signal }),
+            );
+            await awaitActionWithAbort(new Promise<void>((resolve) => setTimeout(resolve, delayMs)), abortPromise);
+          }
+          signal?.throwIfAborted();
 
-        // Native <input> checkbox/radio expose no aria-checked attr — read .checked.
-        const readCheckedState = (readTimeout: number): Promise<string | null | undefined> =>
-          awaitActionWithAbort(
-            locator
-              .evaluate(
-                (el: Element) => {
-                  const input = el as HTMLInputElement;
-                  if (input.tagName === 'INPUT' && (input.type === 'checkbox' || input.type === 'radio')) {
-                    return input.checked ? 'true' : 'false';
-                  }
-                  return el.getAttribute('aria-checked');
-                },
-                undefined,
-                { timeout: readTimeout },
-              )
-              .catch(() => undefined),
-            abortPromise,
-          );
-        let checkedBefore: string | null | undefined;
-        if (checkableRole && opts.doubleClick !== true) {
-          checkedBefore = await readCheckedState(deadline.remaining());
-        }
-        signal?.throwIfAborted();
-
-        if (opts.doubleClick === true) {
-          await locator.dblclick({
-            timeout: deadline.remaining(),
-            button: opts.button,
-            modifiers: opts.modifiers,
-            force: opts.force,
-            signal,
-          });
-        } else {
-          await locator.click({
-            timeout: deadline.remaining(),
-            button: opts.button,
-            modifiers: opts.modifiers,
-            force: opts.force,
-            signal,
-          });
-        }
-
-        // If this is a checkable role and the checked state didn't change, fall back to JS click.
-        // Poll briefly to give async frameworks time to update the DOM before concluding
-        // the click didn't work — otherwise we'd fire a second click that un-toggles it.
-        if (checkableRole && opts.doubleClick !== true && checkedBefore !== undefined) {
-          const POLL_INTERVAL_MS = 50;
-          const POLL_TIMEOUT_MS = 500;
-          const ATTR_TIMEOUT_MS = Math.min(deadline.timeoutMs, POLL_TIMEOUT_MS);
-          let changed = false;
-          for (let elapsed = 0; elapsed < POLL_TIMEOUT_MS; elapsed += POLL_INTERVAL_MS) {
-            signal?.throwIfAborted();
-            const current = await readCheckedState(ATTR_TIMEOUT_MS);
-            if (current === undefined || current !== checkedBefore) {
-              changed = true;
-              break;
-            }
-            await awaitActionWithAbort(
-              new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS)),
+          const checkedState = (el: Element): string | null => {
+            const input = el as HTMLInputElement;
+            if (input.tagName === 'INPUT' && (input.type === 'checkbox' || input.type === 'radio'))
+              return input.checked ? 'true' : 'false';
+            return el.getAttribute('aria-checked');
+          };
+          const readCheckedState = (readTimeout: number): Promise<string | null | undefined> =>
+            awaitActionWithAbort(
+              (pinned
+                ? raceDeadline(
+                    pinned.element.evaluate(checkedState),
+                    createActionDeadline(Math.min(readTimeout, deadline.remaining())),
+                    { signal },
+                  )
+                : locator.evaluate(checkedState, undefined, { timeout: readTimeout })
+              ).catch(() => undefined),
               abortPromise,
             );
+          let checkedBefore: string | null | undefined;
+          if (checkableRole && opts.doubleClick !== true) {
+            checkedBefore = await readCheckedState(deadline.remaining());
           }
-          if (!changed) {
-            signal?.throwIfAborted();
-            await locator
-              .evaluate((el: Element) => {
-                (el as HTMLElement).click();
-              })
-              .catch(() => {
-                /* intentional no-op */
+          signal?.throwIfAborted();
+
+          if (opts.doubleClick === true) {
+            await runClickTargetAction(
+              locator,
+              pinned,
+              (candidate) =>
+                candidate.dblclick({
+                  timeout: deadline.remaining(),
+                  button: opts.button,
+                  modifiers: opts.modifiers,
+                  force: opts.force,
+                  signal,
+                }),
+              (candidate) =>
+                candidate.element.dblclick({
+                  timeout: deadline.remaining(),
+                  button: opts.button,
+                  modifiers: opts.modifiers,
+                  force: opts.force,
+                  signal,
+                }),
+            );
+          } else {
+            await runClickTargetAction(
+              locator,
+              pinned,
+              (candidate) =>
+                candidate.click({
+                  timeout: deadline.remaining(),
+                  button: opts.button,
+                  modifiers: opts.modifiers,
+                  force: opts.force,
+                  signal,
+                }),
+              (candidate) =>
+                candidate.element.click({
+                  timeout: deadline.remaining(),
+                  button: opts.button,
+                  modifiers: opts.modifiers,
+                  force: opts.force,
+                  signal,
+                }),
+            );
+          }
+
+          // If this is a checkable role and the checked state didn't change, fall back to JS click.
+          // Poll briefly to give async frameworks time to update the DOM before concluding
+          // the click didn't work — otherwise we'd fire a second click that un-toggles it.
+          if (checkableRole && opts.doubleClick !== true && checkedBefore !== undefined) {
+            const POLL_INTERVAL_MS = 50;
+            const POLL_TIMEOUT_MS = 500;
+            const ATTR_TIMEOUT_MS = Math.min(deadline.timeoutMs, POLL_TIMEOUT_MS);
+            let changed = false;
+            for (let elapsed = 0; elapsed < POLL_TIMEOUT_MS; elapsed += POLL_INTERVAL_MS) {
+              signal?.throwIfAborted();
+              const current = await readCheckedState(ATTR_TIMEOUT_MS);
+              if (current === undefined || current !== checkedBefore) {
+                changed = true;
+                break;
+              }
+              await awaitActionWithAbort(
+                new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS)),
+                abortPromise,
+              );
+            }
+            if (!changed) {
+              signal?.throwIfAborted();
+              await pinned?.assertCurrent();
+              await (
+                pinned
+                  ? raceDeadline(
+                      pinned.element.evaluate((el: Element) => {
+                        (el as HTMLElement).click();
+                      }),
+                      deadline,
+                      { signal },
+                    )
+                  : locator.evaluate((el: Element) => {
+                      (el as HTMLElement).click();
+                    })
+              ).catch(async (error: unknown) => {
+                signal?.throwIfAborted();
+                if (pinned) {
+                  if (error instanceof StaleRefError || isDeadlineExceededError(error)) throw error;
+                  await pinned.assertCurrent();
+                }
+                console.warn(
+                  `[browserclaw] could not complete a checkable-control fallback (${error instanceof Error ? error.name : 'error'})`,
+                );
               });
+            }
           }
+        } finally {
+          await pinned?.dispose();
         }
       },
       cdpUrl: opts.cdpUrl,
@@ -997,6 +1071,8 @@ export async function armDialogViaPlaywright(opts: {
   cdpUrl: string;
   targetId?: string;
   accept: boolean;
+  expectedMessage?: string;
+  expectedType?: DialogOptions['expectedType'];
   promptText?: string;
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
@@ -1006,35 +1082,13 @@ export async function armDialogViaPlaywright(opts: {
     targetId: opts.targetId,
     ssrfPolicy: opts.ssrfPolicy,
   });
-  const state = ensurePageState(page);
-
-  const timeout = normalizeTimeoutMs(opts.timeoutMs, 120000);
-  state.armIdDialog = bumpDialogArmId(state);
-  const armId = state.armIdDialog;
-
-  // Fire-and-forget: returns immediately once the arm is registered.
-  // The waitForEvent chain runs in the background and handles the dialog when it fires.
-  const resetArm = () => {
-    if (state.armIdDialog === armId) state.armIdDialog = 0;
-  };
-  page.once('close', resetArm);
-  page
-    .waitForEvent('dialog', { timeout })
-    .then(async (dialog) => {
-      if (state.armIdDialog !== armId) return;
-      try {
-        markDialogHandled(dialog, opts.accept ? 'accepted' : 'dismissed');
-        if (opts.accept) await dialog.accept(opts.promptText);
-        else await dialog.dismiss();
-      } finally {
-        resetArm();
-        page.off('close', resetArm);
-      }
-    })
-    .catch(() => {
-      resetArm();
-      page.off('close', resetArm);
-    });
+  await armPageDialog(page, {
+    accept: opts.accept,
+    expectedMessage: opts.expectedMessage,
+    expectedType: opts.expectedType,
+    promptText: opts.promptText,
+    timeoutMs: normalizeTimeoutMs(opts.timeoutMs, 120000),
+  });
 }
 
 interface FileChooserUploadOptions extends UploadOptions {
@@ -1045,6 +1099,50 @@ interface FileChooserUploadOptions extends UploadOptions {
 }
 
 const ARMED_DOCUMENTS_READ_MS = 5000;
+
+interface AtomicUploadTarget {
+  ref: string;
+  resolved: ResolvedRef;
+  frame: Frame;
+  documentId: string;
+}
+
+async function resolveAtomicUploadTarget(
+  page: Page,
+  ref: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<AtomicUploadTarget> {
+  const deadline = interactionDeadline(timeoutMs);
+  try {
+    const resolved = await resolveRefLocator(page, ref, { deadline, signal });
+    const handle = await awaitUploadWithAbort(
+      resolved.locator.elementHandle({ timeout: deadline.remaining() }),
+      signal,
+    );
+    try {
+      const frame = await awaitUploadWithAbort(handle.ownerFrame(), signal);
+      if (frame === null) throw new Error('upload: could not identify the frame containing the clicked ref');
+      const document = await awaitUploadWithAbort(frameDocument(frame, deadline.remaining()), signal);
+      if (document === undefined) throw new Error('upload: could not identify the document containing the clicked ref');
+      const current = await raceDeadline(
+        handle.evaluate((element) => element.isConnected && element.ownerDocument === globalThis.document),
+        deadline,
+        { signal },
+      );
+      if (!current) throw new StaleRefError(ref, undefined, 'document-replaced');
+      return { ref, resolved, frame, documentId: document.id };
+    } finally {
+      await handle.dispose().catch((err: unknown) => {
+        console.warn(
+          `[browserclaw] upload: could not release the clicked ref handle: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
+  } catch (err) {
+    throw interactionError(err, ref, signal, deadline.timeoutMs);
+  }
+}
 
 // Invocation order must survive asynchronous page lookup and completed uploads.
 // The public arm counters remain Page-local; this sequence only orders admission.
@@ -1094,9 +1192,9 @@ async function armFileChooserUpload(
   if ((lastUploadRequestByPage.get(page) ?? 0) > requestSequence)
     throw new Error('File upload was superseded by another waiter');
   lastUploadRequestByPage.set(page, requestSequence);
+  const timeout = normalizeTimeoutMs(opts.timeoutMs, 120000);
   const state = ensurePageState(page);
 
-  const timeout = normalizeTimeoutMs(opts.timeoutMs, 120000);
   state.armIdUpload = bumpUploadArmId(state);
   const armId = state.armIdUpload;
 
@@ -1115,11 +1213,15 @@ async function armFileChooserUpload(
           // Dismissal is best-effort, but aborts must still terminate the upload.
         });
       };
+      let atomicTarget: AtomicUploadTarget | undefined;
       const armedFrames = new Set<Frame>();
+      let armed: Awaited<ReturnType<typeof pageDocuments>> | undefined;
       const forgetFrame = (frame: Frame) => {
         armedFrames.delete(frame);
       };
       try {
+        if (clickRef !== undefined)
+          atomicTarget = await resolveAtomicUploadTarget(page, clickRef, lifetime.remainingMs(), lifetime.signal);
         assertCurrent();
         const fileChooserPromise = lifetime.run(
           page.waitForEvent('filechooser', {
@@ -1128,19 +1230,20 @@ async function armFileChooserUpload(
           }),
         );
         void fileChooserPromise.catch(() => undefined);
-        for (const frame of page.frames()) armedFrames.add(frame);
-        page.on('framenavigated', forgetFrame);
-        const armed = await lifetime.run(
-          pageDocuments(page, Math.min(lifetime.remainingMs(), ARMED_DOCUMENTS_READ_MS)),
-        );
+        if (atomicTarget === undefined) {
+          for (const frame of page.frames()) armedFrames.add(frame);
+          page.on('framenavigated', forgetFrame);
+          armed = await lifetime.run(pageDocuments(page, Math.min(lifetime.remainingMs(), ARMED_DOCUMENTS_READ_MS)));
+        }
         assertCurrent();
         markArmed();
-        if (clickRef !== undefined) {
+        if (atomicTarget !== undefined) {
           await lifetime.run(
             clickViaPlaywright({
               ...opts,
-              ref: clickRef,
+              ref: atomicTarget.ref,
               resolvedPage: page,
+              resolvedRef: atomicTarget.resolved,
               timeoutMs: lifetime.remainingMs(),
               signal: lifetime.signal,
             }),
@@ -1157,24 +1260,42 @@ async function armFileChooserUpload(
         const input = fileChooser.element();
         const owner = await lifetime.run(input.ownerFrame());
         assertCurrent();
-        // A frame that has not navigated since arming may answer. Any other is judged by what the browser says is in it.
-        const admits = async (frame: Frame): Promise<boolean> => {
-          if (armedFrames.has(frame)) return true;
-          const loaded = await lifetime.run(frameDocument(frame, lifetime.remainingMs())).catch((err: unknown) => {
-            lifetime.assertCurrent();
-            console.warn(
-              `[browserclaw] armFileUpload: could not read the chooser's document: ${err instanceof Error ? err.message : String(err)}`,
-            );
-            return undefined;
-          });
-          return loaded !== undefined && (armed.documents.has(loaded.id) || armed.origins.has(loaded.origin));
-        };
-        const answers = owner !== null && (await admits(owner));
+        let answers = false;
+        if (atomicTarget !== undefined) {
+          const loaded =
+            owner === atomicTarget.frame
+              ? await lifetime.run(frameDocument(owner, lifetime.remainingMs())).catch((err: unknown) => {
+                  lifetime.assertCurrent();
+                  console.warn(
+                    `[browserclaw] upload: could not read the chooser's document: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                  return undefined;
+                })
+              : undefined;
+          answers = loaded?.id === atomicTarget.documentId;
+        } else if (owner !== null && armed !== undefined) {
+          const admitted = armed;
+          // A frame that has not navigated since arming may answer. Any other is judged by what the browser says is in it.
+          const admits = async (frame: Frame): Promise<boolean> => {
+            if (armedFrames.has(frame)) return true;
+            const loaded = await lifetime.run(frameDocument(frame, lifetime.remainingMs())).catch((err: unknown) => {
+              lifetime.assertCurrent();
+              console.warn(
+                `[browserclaw] armFileUpload: could not read the chooser's document: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              return undefined;
+            });
+            return loaded !== undefined && (admitted.documents.has(loaded.id) || admitted.origins.has(loaded.origin));
+          };
+          answers = await admits(owner);
+        }
         assertCurrent();
         if (!answers) {
           await dismiss();
           throw new Error(
-            'armFileUpload: the file chooser was opened by a document that was not in the page when the upload was armed. No file was sent.',
+            atomicTarget === undefined
+              ? 'armFileUpload: the file chooser was opened by a document that was not in the page when the upload was armed. No file was sent.'
+              : 'upload: the file chooser was opened by a different document than the clicked ref. No file was sent.',
           );
         }
 

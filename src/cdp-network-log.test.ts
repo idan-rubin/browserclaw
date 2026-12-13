@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   clearNetworkRequests,
@@ -12,12 +12,20 @@ import {
   pendingRequestsForState,
   popupMarkForState,
   popupsForState,
+  streamResponseBodyForState,
   watchFrameHistory,
 } from './cdp-network-log.js';
 import { ensurePageState } from './page-utils.js';
 
-function fixture() {
-  const log = createCdpNetworkLog();
+function fixture(
+  send?: (
+    method: string,
+    params: Record<string, unknown>,
+    sessionId: string,
+    signal?: AbortSignal,
+  ) => Promise<Record<string, unknown>>,
+) {
+  const log = createCdpNetworkLog(undefined, send);
   const state = ensurePageState(new EventEmitter() as unknown as Page);
   const attach = (sessionId: string, type: string, targetId: string, parent?: string) => {
     log.receive({
@@ -27,20 +35,189 @@ function fixture() {
     });
   };
   const request = (sessionId: string, requestId: string, url: string, redirectResponse?: { status: number }) => {
-    log.receive({
+    return log.receive({
       method: 'Network.requestWillBeSent',
       sessionId,
       params: { requestId, request: { method: 'GET', url }, type: 'XHR', redirectResponse },
     });
   };
   const event = (method: string, sessionId: string, requestId: string, detail: Record<string, unknown>) => {
-    log.receive({ method, sessionId, params: { requestId, ...detail } });
+    return log.receive({ method, sessionId, params: { requestId, ...detail } });
   };
   attach('main', 'page', 'tab');
   return { log, state, attach, request, event };
 }
 
 describe('network metadata from the existing CDP transport', () => {
+  it('binds a streamed body to its exact response when requests share a URL', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('first').toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/same') });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'first', 'https://example.test/same');
+    request('main', 'second', 'https://example.test/same');
+    const first = event('Network.responseReceived', 'main', 'first', { response: { status: 200 } });
+    const second = event('Network.responseReceived', 'main', 'second', { response: { status: 200 } });
+    expect(capture.matchesResponse(first?.responseIdentity)).toBe(true);
+    expect(capture.matchesResponse(second?.responseIdentity)).toBe(false);
+    expect(capture.matchesResponse(undefined)).toBe(false);
+    event('Network.loadingFinished', 'main', 'first', {});
+    await expect(capture.result).resolves.toEqual({ body: 'first', truncated: false });
+  });
+
+  it('does not reuse redirect-hop identity for the final response', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: '' }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/redirect') });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'hop', 'https://example.test/redirect');
+    const redirect = request('main', 'hop', 'https://example.test/final', { status: 302 });
+    const final = event('Network.responseReceived', 'main', 'hop', { response: { status: 200 } });
+    expect(capture.matchesResponse(redirect?.responseIdentity)).toBe(true);
+    expect(capture.matchesResponse(final?.responseIdentity)).toBe(false);
+    await expect(capture.result).resolves.toEqual({ body: '', truncated: false });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('streams buffered and future response bytes without a bulk body command', async () => {
+    const bytes = Buffer.from('A🙂B');
+    const send = vi.fn(() => Promise.resolve({ bufferedData: bytes.subarray(0, 2).toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, {
+      maxChars: 10,
+      matches: ({ url }) => url === 'https://example.test/data',
+    });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'body', 'https://example.test/data');
+    event('Network.responseReceived', 'main', 'body', { response: { status: 200 } });
+    await vi.waitFor(() => {
+      expect(send).toHaveBeenCalledWith(
+        'Network.streamResourceContent',
+        { requestId: 'body' },
+        'main',
+        expect.any(AbortSignal),
+      );
+    });
+    event('Network.dataReceived', 'main', 'body', { data: bytes.subarray(2).toString('base64') });
+    event('Network.loadingFinished', 'main', 'body', {});
+    await expect(capture.result).resolves.toEqual({ body: 'A🙂B', truncated: false });
+    expect(send).not.toHaveBeenCalledWith('Network.getResponseBody', expect.anything(), expect.anything());
+  });
+
+  it.each([
+    ['main', 'child', 'main'],
+    ['child', 'main', 'child'],
+    ['main', 'main', 'child'],
+  ])(
+    'streams a request from %s with its response on %s and completion on %s',
+    async (requestSession, responseSession, completionSession) => {
+      const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('prefix-').toString('base64') }));
+      const { log, state, attach, request, event } = fixture(send);
+      attach('child', 'iframe', 'inner', 'main');
+      attach('other', 'page', 'other-tab');
+      log.bind('tab', state);
+      const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/moved') });
+      if (!capture) throw new Error('Response body capture was not registered.');
+      request(requestSession, 'moved', 'https://example.test/moved');
+      const response = event('Network.responseReceived', responseSession, 'moved', { response: { status: 200 } });
+      expect(capture.matchesResponse(response?.responseIdentity)).toBe(true);
+      expect(send).toHaveBeenCalledWith(
+        'Network.streamResourceContent',
+        { requestId: 'moved' },
+        responseSession,
+        expect.any(AbortSignal),
+      );
+      request('other', 'moved', 'https://example.test/moved');
+      event('Network.responseReceived', 'other', 'moved', { response: { status: 200 } });
+      event('Network.dataReceived', 'other', 'moved', { data: Buffer.from('unrelated').toString('base64') });
+      event('Network.loadingFinished', 'other', 'moved', {});
+      event('Network.dataReceived', completionSession, 'moved', { data: Buffer.from('tail').toString('base64') });
+      event('Network.loadingFinished', completionSession, 'moved', {});
+      await expect(capture.result).resolves.toEqual({ body: 'prefix-tail', truncated: false });
+    },
+  );
+
+  it('rejects a cross-session loading failure instead of returning a partial body', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('partial').toString('base64') }));
+    const { log, state, attach, request, event } = fixture(send);
+    attach('child', 'iframe', 'inner', 'main');
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: () => true });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'failed', 'https://example.test/failed');
+    event('Network.responseReceived', 'main', 'failed', { response: { status: 200 } });
+    event('Network.loadingFailed', 'child', 'failed', { errorText: 'net::ERR_FAILED' });
+    await expect(capture.result).rejects.toThrow('Response body stream failed: net::ERR_FAILED');
+  });
+
+  it('rejects a replaced request identity before later bytes can enter its body', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('partial').toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: () => true });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'reused', 'https://example.test/first');
+    event('Network.responseReceived', 'main', 'reused', { response: { status: 200 } });
+    request('main', 'reused', 'https://example.test/second');
+    const replacement = event('Network.responseReceived', 'main', 'reused', { response: { status: 200 } });
+    expect(capture.matchesResponse(replacement?.responseIdentity)).toBe(false);
+    event('Network.dataReceived', 'main', 'reused', { data: Buffer.from('unrelated').toString('base64') });
+    event('Network.loadingFinished', 'main', 'reused', {});
+    await expect(capture.result).rejects.toThrow('Request changed before its response body completed.');
+  });
+
+  it('aborts a stalled streaming command when its capture is cancelled', async () => {
+    let commandSignal: AbortSignal | undefined;
+    const { log, state, request, event } = fixture((_method, _params, _sessionId, signal) => {
+      commandSignal = signal;
+      return Promise.race([]);
+    });
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: () => true });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'stalled', 'https://example.test/stalled');
+    event('Network.responseReceived', 'main', 'stalled', { response: { status: 200 } });
+    event('Network.dataReceived', 'main', 'stalled', { data: Buffer.from('queued').toString('base64') });
+    expect(commandSignal?.aborted).toBe(false);
+    capture.cancel();
+    await expect(capture.result).rejects.toThrow('Response body capture cancelled.');
+    expect(commandSignal?.aborted).toBe(true);
+  });
+
+  it('discards streamed bytes beyond the character-derived input budget', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('prefix').toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, {
+      maxChars: 3,
+      matches: ({ method, url }) => method === 'GET' && url.endsWith('/large'),
+    });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'large', 'https://example.test/large');
+    event('Network.responseReceived', 'main', 'large', { response: { status: 200 } });
+    await vi.waitFor(() => {
+      expect(send).toHaveBeenCalledOnce();
+    });
+    event('Network.dataReceived', 'main', 'large', { data: Buffer.from('ignored-tail').toString('base64') });
+    event('Network.loadingFinished', 'main', 'large', {});
+    await expect(capture.result).resolves.toEqual({ body: 'pre', truncated: true });
+  });
+
+  it('preserves empty successful responses without opening a body stream', async () => {
+    const send = vi.fn(() => Promise.resolve({}));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/empty') });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'empty', 'https://example.test/empty');
+    event('Network.responseReceived', 'main', 'empty', { response: { status: 204 } });
+    await expect(capture.result).resolves.toEqual({ body: '', truncated: false });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('only finishes frame history for the matching history load', () => {
     const { log, state, event } = fixture();
     log.bind('tab', state);

@@ -657,7 +657,6 @@ describe('CHROME_SINGLETON_IN_USE_PATTERN', () => {
 
 describe('buildChromeLaunchArgs', () => {
   const baseOpts = {
-    cdpPort: 9222,
     userDataDir: '/tmp/test',
     headless: false,
     noSandbox: false,
@@ -668,13 +667,24 @@ describe('buildChromeLaunchArgs', () => {
 
   it('emits the minimum CDP-required args by default', () => {
     const args = buildChromeLaunchArgs(baseOpts);
-    expect(args).toContain('--remote-debugging-port=9222');
+    expect(args).toContain('--remote-debugging-pipe');
+    expect(args).not.toContain('--remote-debugging-port=9222');
+    expect(args).not.toContain('--remote-debugging-address=127.0.0.1');
     expect(args).toContain('--user-data-dir=/tmp/test');
     expect(args).toContain('--no-first-run');
     expect(args).toContain('--no-default-browser-check');
     expect(args).toContain('--disable-blink-features=AutomationControlled');
     expect(args).toContain('about:blank');
   });
+
+  it.each(['--remote-debugging-port=9333', '--remote-debugging-address=0.0.0.0', '--remote-debugging-pipe'])(
+    'rejects a chromeArgs override of the protected CDP transport: %s',
+    (remoteDebuggingArg) => {
+      expect(() => buildChromeLaunchArgs({ ...baseOpts, chromeArgs: [remoteDebuggingArg] })).toThrow(
+        'cannot override BrowserClaw managed remote debugging transport',
+      );
+    },
+  );
 
   it('does NOT include CI-deterministic flags by default (anti-fingerprint)', () => {
     const args = buildChromeLaunchArgs(baseOpts);

@@ -1,4 +1,4 @@
-import type { Frame, JSHandle, Locator, Page } from 'playwright-core';
+import type { ElementHandle, Frame, JSHandle, Locator, Page } from 'playwright-core';
 
 import { waitForTargetPresence } from './actions/target-presence.js';
 import { AmbiguousTargetError, StaleRefError, formatAmbiguousCandidates } from './errors.js';
@@ -195,6 +195,13 @@ type RoleName = Parameters<Page['getByRole']>[0];
 export interface ResolvedRef {
   locator: Locator;
   info?: RoleRefInfo;
+  pin?: () => Promise<PinnedRef>;
+}
+
+export interface PinnedRef {
+  readonly element: ElementHandle;
+  assertCurrent: () => Promise<void>;
+  dispose: () => Promise<void>;
 }
 
 export interface ResolveRefOptions {
@@ -292,6 +299,69 @@ async function countInDocument(
   return count;
 }
 
+async function disposePinnedElement(element: ElementHandle): Promise<void> {
+  await element.dispose().catch((error: unknown) => {
+    console.warn(`[browserclaw] could not release a pinned ref (${error instanceof Error ? error.name : 'error'})`);
+  });
+}
+
+async function pinRoleRef(
+  registry: RefRegistry,
+  entry: RefEntry,
+  locator: Locator,
+  opts: ResolveRefOptions,
+): Promise<PinnedRef> {
+  const element = await raceDeadline(locator.elementHandle({ timeout: opts.deadline.remaining() }), opts.deadline, {
+    signal: opts.signal,
+    onLate: (late) => {
+      void disposePinnedElement(late);
+    },
+  });
+  const assertCurrent = async (): Promise<void> => {
+    if (registry.entry(entry.id)?.active !== true) throw registry.staleError(entry.id);
+    const doc = registry.document(entry.frame, entry.epoch);
+    if (!doc) throw staleRef(entry.id, 'document-replaced');
+    let state: 'current' | 'removed' | 'document-replaced';
+    try {
+      state = await raceDeadline(
+        element.evaluate((node, captured) => {
+          if (node.ownerDocument !== captured || captured !== document) return 'document-replaced';
+          return node.isConnected ? 'current' : 'removed';
+        }, doc),
+        opts.deadline,
+        opts,
+      );
+    } catch (error) {
+      if (isDeadlineExceededError(error) || isAbort(error, opts.signal)) throw error;
+      if (entry.frame.isDetached()) {
+        registry.frameDetached(entry.frame);
+        throw staleRef(entry.id, 'frame-detached');
+      }
+      registry.documentReplaced(entry.frame, entry.epoch);
+      throw staleRef(entry.id, 'document-replaced');
+    }
+    if (state === 'current') return;
+    if (state === 'removed') {
+      registry.markRemoved(entry.id);
+      throw staleRef(entry.id, 'removed');
+    }
+    registry.documentReplaced(entry.frame, entry.epoch);
+    throw staleRef(entry.id, 'document-replaced');
+  };
+  const pinned: PinnedRef = {
+    element,
+    assertCurrent,
+    dispose: () => disposePinnedElement(element),
+  };
+  try {
+    await assertCurrent();
+    return pinned;
+  } catch (error) {
+    await pinned.dispose();
+    throw error;
+  }
+}
+
 async function ambiguousRef(entry: RefEntry, locator: Locator, count: number, opts: ResolveRefOptions) {
   const candidates = await describeTargetCandidates(entry.frame, locator, opts);
   return new AmbiguousTargetError({
@@ -303,7 +373,7 @@ async function ambiguousRef(entry: RefEntry, locator: Locator, count: number, op
 }
 
 /**
- * Resolve a ref from a snapshot (`e12`, `ax3`) or a locator hint (`loc=…`) to a locator that
+ * Resolve an actionable snapshot ref (`e12`) or locator hint (`loc=…`) to a locator that
  * matches exactly that element, failing at once with `StaleRefError` when it is gone.
  */
 export async function resolveRefLocator(page: Page, ref: string, opts: ResolveRefOptions): Promise<ResolvedRef> {
@@ -311,7 +381,13 @@ export async function resolveRefLocator(page: Page, ref: string, opts: ResolveRe
   if (id === '') throw new Error('ref is required');
   opts.signal?.throwIfAborted();
   if (id.startsWith('loc=')) return { locator: await resolveLocatorHint(page, id, opts) };
-  if (!/^(?:e|ax)\d+$/.test(id)) {
+  if (/^ax\d+$/.test(id))
+    throw new StaleRefError(
+      id,
+      `Raw ARIA ref ${id} is capture-local and cannot be used for actions. Take a standard snapshot and use an eN ref or loc= locator.`,
+      'unknown',
+    );
+  if (!/^e\d+$/.test(id)) {
     throw new StaleRefError(
       id,
       /^f\d+e\d+$/.test(id)
@@ -343,7 +419,12 @@ export async function resolveRefLocator(page: Page, ref: string, opts: ResolveRe
       registry.markRemoved(id);
       throw staleRef(id, 'removed');
     }
-    return { locator: locator.nth(match?.occurrence ?? 0), info: entry.info };
+    const selected = locator.nth(match?.occurrence ?? 0);
+    return {
+      locator: selected,
+      info: entry.info,
+      pin: () => pinRoleRef(registry, entry, selected, opts),
+    };
   }
   const count = await countInDocument(registry, entry, locator, opts);
   if (entry.kind === 'ax' && entry.info.domMarker !== true) {

@@ -13,6 +13,7 @@ import { getChromeWebSocketEndpoint, getChromeWebSocketUrl, isChromeReachable } 
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import { connectBrowser, disconnectBrowser } from './connection.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
+import { RESPONSE_BODY_MAX_BYTES } from './response-body.js';
 import { BrowserCdpEndpointBlockedError, createPinnedLookup } from './security.js';
 
 const { dnsMock } = vi.hoisted(() => ({ dnsMock: vi.fn() }));
@@ -202,6 +203,33 @@ describe('pinned CDP network', () => {
       );
       expect(browser.isConnected()).toBe(true);
       expect(cdp.authSeen).toContain(`Basic ${Buffer.from('user:pass').toString('base64')}`);
+      await browser.close();
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('clamps Playwright response buffering before Chromium can return a bulk body', async () => {
+    const cdp = await startConnectionCdpServer();
+    try {
+      const browser = await connectOverPinnedCdp(
+        { url: `${cdp.httpUrl.replace('http:', 'ws:')}/devtools/browser/x` },
+        { timeoutMs: 1000 },
+      );
+      const session = await browser.newBrowserCDPSession();
+      await session.send('Network.enable', {
+        maxResourceBufferSize: RESPONSE_BODY_MAX_BYTES * 2,
+        maxPostDataSize: 123,
+      });
+      const command = cdp.frames
+        .slice()
+        .reverse()
+        .find((frame) => frame.method === 'Network.enable');
+      expect(command?.params).toEqual({
+        maxResourceBufferSize: RESPONSE_BODY_MAX_BYTES,
+        maxPostDataSize: 123,
+      });
+      await session.detach();
       await browser.close();
     } finally {
       await cdp.close();

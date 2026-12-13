@@ -30,7 +30,10 @@
 ```typescript
 import { BrowserClaw } from 'browserclaw';
 
-const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+const browser = await BrowserClaw.launch({
+  url: 'https://demo.playwright.dev/todomvc',
+  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+});
 const page = await browser.currentPage();
 
 const { snapshot } = await page.snapshot({ interactive: true }); // the page, as text
@@ -73,7 +76,7 @@ browserclaw is the browser tool, not the agent. Your model reads text, the thing
     </td>
     <td width="50%" valign="top">
       <b>Secure by default</b><br />
-      Private-network addresses are blocked, including through redirects and in tabs a page opens. Password, one-time-code and card values reach your model as <code>[redacted]</code>.
+      Untrusted DNS names and private-network addresses are blocked, including through redirects and in tabs a page opens. Password, one-time-code and card values reach your model as <code>[redacted]</code>.
     </td>
   </tr>
   <tr>
@@ -101,7 +104,10 @@ No model needed for a first run. This opens a to-do app, prints what your model 
 ```typescript
 import { BrowserClaw } from 'browserclaw';
 
-const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+const browser = await BrowserClaw.launch({
+  url: 'https://demo.playwright.dev/todomvc',
+  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+});
 try {
   const page = await browser.currentPage();
   await page.waitFor({ text: 'todos' });
@@ -178,7 +184,10 @@ import Anthropic from '@anthropic-ai/sdk';
 const llm = new Anthropic();
 const model = process.env.ANTHROPIC_MODEL;
 if (!model) throw new Error('Set ANTHROPIC_MODEL to a model available to your account');
-const browser = await BrowserClaw.launch({ url: 'https://news.ycombinator.com' });
+const browser = await BrowserClaw.launch({
+  url: 'https://news.ycombinator.com',
+  ssrfPolicy: { hostnameAllowlist: ['news.ycombinator.com'] },
+});
 try {
   const page = await browser.currentPage();
 

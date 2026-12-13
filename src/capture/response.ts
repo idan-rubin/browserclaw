@@ -1,9 +1,10 @@
 import type { Request, Response } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
+import { streamResponseBodyForState } from '../cdp-network-log.js';
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
-import { getPageForTargetId, ensurePageState, normalizeTimeoutMs, truncateUtf16Safe } from '../connection.js';
-import { currentSource } from '../observation-source.js';
+import { getPageForTargetId, ensurePageState, normalizeTimeoutMs } from '../connection.js';
+import { currentResponseIdentity, currentSource } from '../observation-source.js';
 import {
   assertBrowserNavigationAllowed,
   assertBrowserServerAddressAllowed,
@@ -20,17 +21,6 @@ interface CaptureOptions {
   timeoutMs?: number;
   maxChars?: number;
   ssrfPolicy?: SsrfPolicy;
-}
-
-function decodeBody(buffer: Buffer, count?: number): { body: string; truncated: boolean } {
-  const maxChars =
-    typeof count === 'number' && Number.isFinite(count) ? Math.max(1, Math.min(5_000_000, Math.floor(count))) : 200000;
-  const maxBytes = maxChars * 4;
-  const decoded = new TextDecoder().decode(buffer.subarray(0, maxBytes));
-  return {
-    body: decoded.length > maxChars ? truncateUtf16Safe(decoded, maxChars) : decoded,
-    truncated: decoded.length > maxChars || buffer.byteLength > maxBytes,
-  };
 }
 
 function networkUrl(url: string): string | undefined {
@@ -59,12 +49,17 @@ async function captureResponse<T>(
   opts.signal?.throwIfAborted();
   const page = await getPageForTargetId(opts);
   opts.signal?.throwIfAborted();
-  ensurePageState(page);
+  const state = ensurePageState(page);
 
   const timeout = normalizeTimeoutMs(opts.timeoutMs, 30000, 120000);
   const pattern = opts.url.trim();
   if (!pattern) throw new Error('url is required');
   const method = opts.method?.toUpperCase();
+  const bodyCapture = streamResponseBodyForState(state, {
+    maxChars: opts.maxChars,
+    matches: (request) => matchUrlPattern(pattern, request.url) && (method === undefined || request.method === method),
+  });
+  if (!bodyCapture) throw new Error('Response body streaming is unavailable for this browser connection.');
   const stop = new AbortController();
   let source: readonly string[] | undefined;
   let matched: Request | undefined;
@@ -99,6 +94,7 @@ async function captureResponse<T>(
         (item) => {
           if (!matchUrlPattern(pattern, item.url()) || (method !== undefined && item.request().method() !== method))
             return false;
+          if (!bodyCapture.matchesResponse(currentResponseIdentity())) return false;
           if (!matched) {
             matched = item.request();
             source = currentSource('response');
@@ -116,12 +112,12 @@ async function captureResponse<T>(
       browserProxyMode: isCdpUrlProxyRouted(opts.cdpUrl) ? 'explicit-browser-proxy' : undefined,
     });
     await Promise.all(source.map((url) => assertBrowserNavigationAllowed({ url, ...policy, signal: stop.signal })));
-    // A timed-out stream must not start a bulk read when it eventually finishes.
     await raceWithAbort(completed, stop.signal);
     stop.signal.throwIfAborted();
-    const readBody = async () => decodeBody(await response.body(), opts.maxChars);
+    const readBody = async () => await bodyCapture.result;
     return await raceWithAbort(consume(response, readBody), stop.signal);
   } finally {
+    bodyCapture.cancel();
     clearTimeout(timer);
     page.off('close', onClose);
     page.off('requestfinished', onCompleted);
