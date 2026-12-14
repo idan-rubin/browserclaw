@@ -10,7 +10,8 @@ import {
 } from './index.js';
 
 vi.mock('../capture/document-read.js', () => ({
-  withPageDocumentRead: ({ run }: { run: () => Promise<unknown> }) => run(),
+  withPageDocumentRead: ({ run }: { run: (check: () => void, signal: AbortSignal) => Promise<unknown> }) =>
+    run(vi.fn(), new AbortController().signal),
 }));
 const { getPage } = vi.hoisted(() => ({ getPage: vi.fn() }));
 vi.mock('../connection.js', () => ({ getPageForTargetId: getPage, ensurePageState: vi.fn() }));
@@ -60,7 +61,10 @@ describe('storage deadlines', () => {
 
   it.each(calls)('stops waiting for a %s the page never answers', async (_name, call) => {
     vi.useFakeTimers();
-    getPage.mockResolvedValue({ evaluate: () => new Promise(() => undefined) });
+    getPage.mockResolvedValue({
+      evaluateHandle: () => new Promise(() => undefined),
+      evaluate: () => new Promise(() => undefined),
+    });
     const byDefault = expect(call()).rejects.toMatchObject({
       name: 'TimeoutError',
       message: 'Timeout 8000ms exceeded.',
@@ -78,7 +82,10 @@ describe('storage deadlines', () => {
 
   it.each(calls)('returns a %s the page answers in time', async (_name, call) => {
     vi.useFakeTimers();
-    getPage.mockResolvedValue({ evaluate: () => Promise.resolve([]) });
+    getPage.mockResolvedValue({
+      evaluateHandle: () => Promise.resolve({ evaluate: vi.fn(), dispose: vi.fn() }),
+      evaluate: () => Promise.resolve([]),
+    });
     await call();
     expect(vi.getTimerCount()).toBe(0);
   });

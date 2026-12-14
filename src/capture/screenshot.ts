@@ -1,6 +1,7 @@
 import type { ElementHandle } from 'playwright-core';
 
 import { getPageForTargetId, ensurePageState, resolveRefLocator, interactionDeadline } from '../connection.js';
+import { withRefTarget, type RefTarget } from '../ref-target.js';
 import type { SsrfPolicy } from '../types.js';
 
 import { captureScreenshotWithEmulation, withScreenshotRendering } from './screenshot-capture.js';
@@ -35,25 +36,27 @@ export async function takeScreenshotViaPlaywright(opts: {
     signal: opts.signal,
     run: async (assertCurrent, signal) => {
       const type = opts.type ?? 'png';
-      const locator =
-        opts.ref !== undefined && opts.ref !== ''
-          ? (
-              await resolveRefLocator(page, opts.ref, {
-                deadline: interactionDeadline(opts.timeoutMs),
-                signal,
-              })
-            ).locator
-          : opts.element !== undefined && opts.element !== ''
-            ? page.locator(opts.element).first()
-            : undefined;
-      assertCurrent();
-      return {
-        buffer: await captureScreenshotWithEmulation(
-          page,
-          { type, fullPage: opts.fullPage, timeoutMs: opts.timeoutMs, signal },
-          locator,
-        ),
+      const capture = async (target?: RefTarget) => {
+        assertCurrent();
+        return {
+          buffer: await captureScreenshotWithEmulation(
+            page,
+            { type, fullPage: opts.fullPage, timeoutMs: opts.timeoutMs, signal },
+            target,
+          ),
+        };
       };
+      if (opts.ref !== undefined && opts.ref !== '')
+        return withRefTarget(
+          await resolveRefLocator(page, opts.ref, {
+            deadline: interactionDeadline(opts.timeoutMs),
+            signal,
+          }),
+          capture,
+        );
+      return capture(
+        opts.element !== undefined && opts.element !== '' ? page.locator(opts.element).first() : undefined,
+      );
     },
   });
 }
@@ -105,8 +108,8 @@ export async function screenshotWithLabelsViaPlaywright(opts: {
         const ref = refs[i];
         try {
           const deadline = interactionDeadline(2000);
-          const { locator } = await resolveRefLocator(page, ref, { deadline, signal: captureSignal });
-          const box = await locator.boundingBox({ timeout: deadline.remaining() });
+          const target = await resolveRefLocator(page, ref, { deadline, signal: captureSignal });
+          const box = await withRefTarget(target, (locator) => locator.boundingBox({ timeout: deadline.remaining() }));
           if (!box) {
             skipped.push(ref);
             continue;

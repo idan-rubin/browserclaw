@@ -94,6 +94,7 @@ export interface DomEnrichedElement {
 
 /** Scope options for the enrichment scan. */
 export interface EnrichmentScope {
+  redact?: (text: string) => string;
   /** CSS selector scoping the scan to a subtree of the document. Empty = whole document. */
   rootSelector?: string;
   /** Element whose subtree the scan covers (a snapshot `root`). */
@@ -557,6 +558,10 @@ export async function enrichSnapshotFromDom(
   const listed: DomEnrichedElement[] = [];
   for (const el of elements) {
     const placeholder = el.ref.startsWith(`${nonce}:`);
+    if (scope.redact) {
+      el.id = scope.redact(el.id);
+      for (const attr of el.dataAttrs) attr.value = scope.redact(attr.value);
+    }
     if (scope.pair?.(el) === true) {
       if (!placeholder) {
         remove.push(el.ref);

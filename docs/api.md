@@ -24,6 +24,7 @@ Everything `BrowserClaw` and its pages can do, with defaults and edge cases. New
 // Launch a new Chrome instance (auto-detects Chrome/Brave/Edge/Chromium)
 const browser = await BrowserClaw.launch({
   url: 'https://demo.playwright.dev/todomvc', // navigate initial tab (no extra tabs)
+  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
   headless: false, // default: false (visible window)
   executablePath: '...', // optional: specific browser path
   cdpPort: 9222, // authenticated CDP gateway; a busy explicit port throws
@@ -41,7 +42,9 @@ const browser = await BrowserClaw.launch({
 });
 
 // Connect to an already-running Chrome instance and work in the tab that is in front
-const browser = await BrowserClaw.connect('http://localhost:9222');
+const browser = await BrowserClaw.connect('http://localhost:9222', {
+  ssrfPolicy: { allowedHostnames: ['localhost'], hostnameAllowlist: ['localhost', 'demo.playwright.dev'] },
+});
 const page = await browser.currentPage();
 await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
 
@@ -54,7 +57,7 @@ const browser = await BrowserClaw.connect();
 
 `connect()` checks that Chrome is reachable, then the internal CDP connection retries 3 times with increasing timeouts (5 s, 7 s, 9 s) — safe for Docker/CI where Chrome starts slowly. If an attempt times out because a tab never answered during initialization, the retries stop and `connect()` throws `UnresponsiveCdpTargetError` naming that tab (`err.targetIds`): close the tab or restart the browser.
 
-Loopback CDP endpoints work by default. For a Chrome endpoint on a private network, pass its exact hostname in `ssrfPolicy.allowedHostnames`. After BrowserClaw normalizes Chrome’s advertised WebSocket URL for the gateway, the resolved endpoint must match the configured host, port and TLS setting by default.
+Loopback CDP endpoints work by default. Explicit host lists also apply to the CDP connection. Include the exact local CDP hostname in both lists when using a public-site filter with a local endpoint. An authenticated connection can only reuse its bearer through the owning handle. URL-only helpers cannot borrow it. For a Chrome endpoint on a private network, pass its exact hostname in `ssrfPolicy.allowedHostnames`. After BrowserClaw normalizes Chrome’s advertised WebSocket URL for the gateway, the resolved endpoint must match the configured host, port and TLS setting by default.
 
 Always call `stop()` when finished. A handle created by `launch()` owns the Chrome process and terminates it on stop. A handle created by `connect()` releases its connection lease without terminating externally launched Chrome; the shared Playwright adapter closes when the last handle stops. Stopping one connected handle leaves other handles to the same endpoint usable. Stopping the launching handle still terminates its Chrome process, even if connected handles remain.
 
@@ -103,15 +106,15 @@ When a launch fails because Chrome reports the profile is in use by another proc
 
 ### SSRF policy (navigating agent-supplied URLs)
 
-**Secure by default.** browserclaw validates navigation URLs and DNS answers, blocking private and loopback addresses — `127.0.0.1`, RFC 1918 ranges, link-local, the RFC 2544 range, IPv6 ULA, and cloud metadata endpoints like `169.254.169.254` unless an applicable policy exemption permits them. Explicit hostname denials take precedence over exemptions.
+**Secure by default.** browserclaw validates navigation URLs and DNS answers, blocking unlisted DNS hostnames and private or loopback addresses — `127.0.0.1`, RFC 1918 ranges, link-local, the RFC 2544 range, IPv6 ULA, and cloud metadata endpoints like `169.254.169.254` unless an applicable policy exemption permits them. Explicit hostname denials take precedence over exemptions.
 
 CDP discovery forwards the configured bearer token, URL credentials and query parameters only to the same authority. A gateway advertising a different WebSocket authority can supply that endpoint’s own credentials in its URL.
 
-CDP HTTP and WebSocket connections use direct sockets with the validated DNS lookup for the actual dial. They do not use `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`. Remote CDP endpoints must be directly reachable. Chrome page-navigation proxy settings are separate.
+CDP HTTP and WebSocket connections use direct sockets with the validated DNS lookup for the actual dial. They do not use `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`; remote CDP endpoints must be directly reachable. Chrome page-navigation proxy settings are separate. Chrome resolves page-navigation hostnames independently, so browserclaw rejects unlisted DNS hostnames by default: admit trusted names through `allowedHostnames` or `hostnameAllowlist`, or navigate by IP literal. Set `ssrfPolicy.requireAllowlistedHostnames: false` only when external browser or network controls prevent private access despite DNS rebinding. The hostname gate does not apply when private-network access is enabled, and `hostnameAllowlist` alone never grants a private-network exemption.
 
-Chrome resolves hostnames independently after BrowserClaw checks them. This leaves a DNS rebinding risk when browsing arbitrary sites. For deployments restricted to trusted destinations, set `ssrfPolicy.requireAllowlistedHostnames: true` and list trusted public names in `hostnameAllowlist`. The gate defaults to `false` and has no effect when private-network access is enabled. `hostnameAllowlist` still filters destinations and grants no private-network access. When connecting to an existing browser, the same filter also applies to the CDP endpoint.
+The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. Tabs the page opens — `window.open`, `target="_blank"` links and forms, Ctrl/Cmd-, middle- and Shift-clicks — follow the same policy from their first request, redirects and iframes included: a tab that would open onto a blocked address is closed, and the action that opened it fails with `InvalidBrowserNavigationUrlError` (between actions, the tab is closed with a warning). If several pages request new tabs at the same time and Chromium omits their opener IDs, browserclaw closes tabs whose opener it cannot identify. To catch tabs opened by modifier clicks, browserclaw briefly holds every page load in the browser while it has a tab under the policy; in a browser you also use yourself through `connect()`, page loads wait while your Node process is paused (for example at a breakpoint) and continue when browserclaw disconnects. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then, and neither are the tabs it opens; tabs opened by another CDP client or by a person using a headed browser are not intercepted either, and neither is a page that reaches through `window.opener` into a tab browserclaw is not intercepting. Each read validates the tab’s current URL. Frame-scoped role snapshots also validate the selected frame and its ancestors. Whole-page AI snapshots, screenshots and PDFs check the network addresses of embedded documents. Captures support inline frames, document blobs, Chromium’s failed-load frames, and extension frames such as the built-in PDF viewer.
 
-The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. Tabs the page opens — `window.open`, `target="_blank"` links and forms, Ctrl/Cmd-, middle- and Shift-clicks — follow the same policy from their first request, redirects and iframes included: a tab that would open onto a blocked address is closed, and the action that opened it fails with `InvalidBrowserNavigationUrlError` (between actions, the tab is closed with a warning). If several pages request new tabs at the same time and Chromium omits their opener IDs, browserclaw closes tabs whose opener it cannot identify. To catch tabs opened by modifier clicks, browserclaw briefly holds every page load in the browser while it has a tab under the policy; in a browser you also use yourself through `connect()`, page loads wait while your Node process is paused (for example at a breakpoint) and continue when browserclaw disconnects. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then, and neither are the tabs it opens; tabs opened by another CDP client or by a person using a headed browser are not intercepted either, and neither is a page that reaches through `window.opener` into a tab browserclaw is not intercepting. Each read validates the tab’s current URL. Frame-scoped role snapshots also validate the selected frame and its ancestors. Whole-page AI snapshots, screenshots and PDFs check the network addresses of embedded documents. Captures support inline frames, document blobs, Chromium’s failed-load frames, and extension frames such as the built-in PDF viewer. Subresources and CORS preflights are left to the browser.
+**Migrating from 0.22.0** requires listing the trusted DNS names your page needs, including third-party assets and APIs. Managed tabs check HTTP(S) subresources and CORS preflights as well as document requests. Playwright routes new page WebSockets through the same destination checks. Use network-level egress controls for browser-wide isolation. These checks cannot pin Chromium DNS answers or cover existing sockets, workers and every request from a newly opened tab before attachment.
 
 To reach private or loopback hosts on purpose (local development, a dev tunnel, an internal dashboard), opt out explicitly:
 
@@ -135,7 +138,7 @@ const browser2 = await BrowserClaw.launch({
 
 ## Pages & Tabs
 
-For a single-tab session, pass `url` to `BrowserClaw.launch()`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
+For a single-tab session, pass `url` and its trusted hostname policy to `BrowserClaw.launch()`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
 
 When the selected tab is blank or several windows qualify, a launched browser's fallback order uses native tab selections and activation commands observed by its gateway. Physical focus changes made between those observations may not be reflected in fallback order.
 
@@ -607,6 +610,8 @@ await page.storageGet('local', undefined, { timeoutMs: 15000 }); // storage call
 ```
 
 ## Downloads
+
+Downloads default to 100 MiB per file and 512 MiB across all tabs on one browser handle. Set `maxDownloadBytes` and `maxTotalDownloadBytes` on `launch()` or `connect()` in bytes. BrowserClaw checks Chromium progress events and counts streamed bytes before writing. Bytes already charged to an interrupted download count toward the total. Chromium can stage additional bytes between progress events, so use a filesystem quota when temporary storage needs a hard limit. Oversized files are never published to the requested destination.
 
 When BrowserClaw runs in WSL2 and connects directly to Windows Chrome over loopback, it uses `wslpath` to translate Playwright’s temporary download directory for Chrome. This includes Chrome’s user-approved `/devtools/browser` socket. Pass your usual WSL paths to `download` and `waitForDownload`. BrowserClaw keeps the original path if discovery or the WebSocket connection redirects, if the advertised socket differs in port or TLS from the configured endpoint, or if Chromium’s native metadata cannot identify Windows.
 

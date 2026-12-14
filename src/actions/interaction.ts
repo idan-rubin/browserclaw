@@ -28,6 +28,7 @@ import {
   type ActionTarget,
 } from '../errors.js';
 import { isDeadlineExceededError, type ActionDeadline, type PinnedRef, type ResolvedRef } from '../ref-resolver.js';
+import { withRefTarget, evaluateTarget, type RefTarget } from '../ref-target.js';
 import type { ActionReceipt, DialogOptions, FormField, SsrfPolicy } from '../types.js';
 
 import { recordActionReceipt } from './action-receipt.js';
@@ -102,15 +103,20 @@ export async function awaitActionWithAbort<T>(actionPromise: Promise<T>, abortPr
  * Fallback for setChecked on hidden styled inputs (opacity:0, position:absolute).
  * Sets the checked property directly via the native setter and dispatches events.
  */
-async function setCheckedViaEvaluate(locator: Locator, checked: boolean): Promise<void> {
-  await locator.evaluate((el: Element, desired: boolean) => {
-    const input = el as HTMLInputElement;
-    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
-    if (desc?.set) desc.set.call(input, desired);
-    else input.checked = desired;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  }, checked);
+async function setCheckedViaEvaluate(locator: RefTarget, checked: boolean): Promise<void> {
+  await evaluateTarget(
+    locator,
+    (el: Element, value: unknown) => {
+      const desired = value === true;
+      const input = el as HTMLInputElement;
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+      if (desc?.set) desc.set.call(input, desired);
+      else input.checked = desired;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    },
+    checked,
+  );
 }
 
 async function resolveLocator(
@@ -669,9 +675,11 @@ export async function hoverViaPlaywright(opts: {
       page,
       previousUrl: page.url(),
       action: async () => {
-        const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
-        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
-        await locator.hover({ timeout: deadline.remaining(), signal: opts.signal });
+        const target = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
+        await awaitTargetPresence(page, target.locator, presenceTarget(resolved), deadline, opts.signal);
+        await withRefTarget(target, async (locator) => {
+          await locator.hover({ timeout: deadline.remaining(), signal: opts.signal });
+        });
       },
     });
     opts.signal?.throwIfAborted();
@@ -710,18 +718,25 @@ export async function typeViaPlaywright(opts: {
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
         opts.signal?.throwIfAborted();
-        const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
-        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
-        if (opts.slowly === true) {
-          await readFieldBeforeEntry(page, locator, deadline, label, opts.signal);
-          await locator.click({ timeout: deadline.remaining(), signal: opts.signal });
+        const target = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
+        await awaitTargetPresence(page, target.locator, presenceTarget(resolved), deadline, opts.signal);
+        await withRefTarget(target, async (locator, pinned) => {
+          if (opts.slowly === true) {
+            await readFieldBeforeEntry(page, locator, deadline, label, opts.signal);
+            await locator.click({ timeout: deadline.remaining(), signal: opts.signal });
+            opts.signal?.throwIfAborted();
+            const options = { timeout: deadline.remaining(), delay: 75, signal: opts.signal };
+            if (pinned) {
+              // eslint-disable-next-line @typescript-eslint/no-deprecated -- ElementHandle has no pressSequentially.
+              await pinned.element.type(text, options);
+            } else await target.locator.pressSequentially(text, options);
+          } else {
+            await fillAndVerify({ page, locator, text, label, deadline, signal: opts.signal });
+          }
           opts.signal?.throwIfAborted();
-          await locator.pressSequentially(text, { timeout: deadline.remaining(), delay: 75, signal: opts.signal });
-        } else {
-          await fillAndVerify({ page, locator, text, label, deadline, signal: opts.signal });
-        }
-        opts.signal?.throwIfAborted();
-        if (opts.submit === true) await locator.press('Enter', { timeout: deadline.remaining(), signal: opts.signal });
+          if (opts.submit === true)
+            await locator.press('Enter', { timeout: deadline.remaining(), signal: opts.signal });
+        });
       },
       cdpUrl: opts.cdpUrl,
       page,
@@ -761,9 +776,11 @@ export async function selectOptionViaPlaywright(opts: {
     opts.signal?.throwIfAborted();
     await assertInteractionNavigationCompletedSafely({
       action: async () => {
-        const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
-        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
-        await locator.selectOption(opts.values, { timeout: deadline.remaining(), signal: opts.signal });
+        const target = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
+        await awaitTargetPresence(page, target.locator, presenceTarget(resolved), deadline, opts.signal);
+        await withRefTarget(target, async (locator) => {
+          await locator.selectOption(opts.values, { timeout: deadline.remaining(), signal: opts.signal });
+        });
       },
       cdpUrl: opts.cdpUrl,
       page,
@@ -815,7 +832,21 @@ export async function dragViaPlaywright(opts: {
         await awaitTargetPresence(page, start.locator, presenceTarget(resolvedStart), deadline, opts.signal);
         await awaitTargetPresence(page, end.locator, presenceTarget(resolvedEnd), deadline, opts.signal);
         try {
-          await start.locator.dragTo(end.locator, { timeout: deadline.remaining(), signal: opts.signal });
+          if (!start.pin && !end.pin)
+            await start.locator.dragTo(end.locator, { timeout: deadline.remaining(), signal: opts.signal });
+          else
+            await withRefTarget(start, (source, from) =>
+              withRefTarget(end, async (destination, to) => {
+                await source.hover({ timeout: deadline.remaining(), signal: opts.signal });
+                await from?.assertCurrent();
+                await to?.assertCurrent();
+                await page.mouse.down();
+                await destination.hover({ timeout: deadline.remaining(), signal: opts.signal });
+                await from?.assertCurrent();
+                await to?.assertCurrent();
+                await page.mouse.up();
+              }),
+            );
         } catch (error) {
           // Keep late mouse-up navigation guarded even when the caller's cleanup budget expires.
           const timer = setTimeout(rejectCleanupWait, Math.min(deadline.remaining(), DRAG_RELEASE_TIMEOUT_MS), error);
@@ -902,34 +933,33 @@ export async function fillFormViaPlaywright(opts: {
           if (!ref) continue;
           const deadline = interactionDeadline(opts.timeoutMs);
           const prefix = `Failed at field "${ref}" (${String(filledCount)}/${String(opts.fields.length)} filled): `;
-          let locator: Locator;
           try {
-            ({ locator } = await resolveRefLocator(page, ref, { deadline, signal: opts.signal }));
-          } catch (err) {
-            throw prefixFieldError(interactionError(err, ref, opts.signal, deadline.timeoutMs), prefix);
-          }
-
-          if (type === 'checkbox' || type === 'radio') {
-            const checked = rawValue === true || rawValue === 1 || rawValue === '1' || rawValue === 'true';
-            try {
-              await locator.setChecked(checked, { timeout: deadline.remaining(), force: true, signal: opts.signal });
-            } catch (setCheckedErr) {
-              opts.signal?.throwIfAborted();
-              console.warn(
-                `[browserclaw] setChecked fallback for ref "${ref}": ${setCheckedErr instanceof Error ? setCheckedErr.message : String(setCheckedErr)}`,
-              );
-              try {
-                await setCheckedViaEvaluate(locator, checked);
-              } catch (err) {
-                throw prefixFieldError(toAIFriendlyError(err, ref), prefix);
+            const target = await resolveRefLocator(page, ref, { deadline, signal: opts.signal });
+            await withRefTarget(target, async (locator, pinned) => {
+              if (type === 'checkbox' || type === 'radio') {
+                const checked = rawValue === true || rawValue === 1 || rawValue === '1' || rawValue === 'true';
+                try {
+                  await locator.setChecked(checked, {
+                    timeout: deadline.remaining(),
+                    force: true,
+                    signal: opts.signal,
+                  });
+                } catch (setCheckedErr) {
+                  opts.signal?.throwIfAborted();
+                  console.warn(
+                    `[browserclaw] setChecked fallback for ref "${ref}": ${setCheckedErr instanceof Error ? setCheckedErr.message : String(setCheckedErr)}`,
+                  );
+                  try {
+                    await pinned?.assertCurrent();
+                    await setCheckedViaEvaluate(locator, checked);
+                  } catch (err) {
+                    throw toAIFriendlyError(err, ref);
+                  }
+                }
+                return;
               }
-            }
-            filledCount += 1;
-            continue;
-          }
-
-          try {
-            await fillAndVerify({ page, locator, text: value, label: ref, deadline, signal: opts.signal });
+              await fillAndVerify({ page, locator, text: value, label: ref, deadline, signal: opts.signal });
+            });
           } catch (err) {
             throw prefixFieldError(interactionError(err, ref, opts.signal, deadline.timeoutMs), prefix);
           }
@@ -972,16 +1002,19 @@ export async function scrollIntoViewViaPlaywright(opts: {
       page,
       previousUrl: page.url(),
       action: async () => {
-        const { locator } = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
-        await awaitTargetPresence(page, locator, presenceTarget(resolved), deadline, opts.signal);
-        await locator.waitFor({
-          state: 'attached',
-          timeout: deadline.remaining(),
-          signal: opts.signal,
-        });
-        opts.signal?.throwIfAborted();
-        await locator.evaluate((el: Element) => {
-          el.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const target = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
+        await awaitTargetPresence(page, target.locator, presenceTarget(resolved), deadline, opts.signal);
+        await withRefTarget(target, async (locator, pinned) => {
+          if (!pinned)
+            await target.locator.waitFor({
+              state: 'attached',
+              timeout: deadline.remaining(),
+              signal: opts.signal,
+            });
+          opts.signal?.throwIfAborted();
+          await evaluateTarget(locator, (el: Element) => {
+            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+          });
         });
       },
     });
@@ -1001,8 +1034,16 @@ export async function highlightViaPlaywright(opts: {
   const ref = requireRef(opts.ref);
 
   try {
-    const { locator } = await resolveRefLocator(page, ref, { deadline: interactionDeadline() });
-    await locator.highlight();
+    const target = await resolveRefLocator(page, ref, { deadline: interactionDeadline() });
+    await withRefTarget(target, async (_element, pinned) => {
+      const highlight = await target.locator.highlight();
+      try {
+        await pinned?.assertCurrent();
+      } catch (error) {
+        await highlight.dispose();
+        throw error;
+      }
+    });
   } catch (err) {
     throw toAIFriendlyError(err, ref);
   }
@@ -1036,37 +1077,37 @@ export async function setInputFilesViaPlaywright(
     page,
     previousUrl: page.url(),
     action: async () => {
-      let locator: Locator;
       try {
-        locator = inputRef
-          ? (await resolveRefLocator(page, inputRef, { deadline, signal: opts.signal })).locator
-          : page.locator(element).first();
+        const target: ResolvedRef = inputRef
+          ? await resolveRefLocator(page, inputRef, { deadline, signal: opts.signal })
+          : { locator: page.locator(element).first() };
         await awaitTargetPresence(
           page,
-          locator,
+          target.locator,
           inputRef ? undefined : presenceTarget({ selector: element }),
           deadline,
           opts.signal,
         );
-        await locator.setInputFiles(resolvedFiles, {
-          timeout: deadline.remaining(),
-          signal: opts.signal,
+        await withRefTarget(target, async (locator, pinned) => {
+          await locator.setInputFiles(resolvedFiles, {
+            timeout: deadline.remaining(),
+            signal: opts.signal,
+          });
+          try {
+            opts.signal?.throwIfAborted();
+            const handle = pinned?.element ?? (await target.locator.elementHandle());
+            opts.signal?.throwIfAborted();
+            await handle.evaluate((el: Element) => {
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+          } catch {
+            opts.signal?.throwIfAborted();
+            console.warn('[browserclaw] upload change events could not be dispatched');
+          }
         });
       } catch (err) {
         throw interactionError(err, inputRef || element, opts.signal, deadline.timeoutMs);
-      }
-
-      try {
-        opts.signal?.throwIfAborted();
-        const handle = await locator.elementHandle();
-        opts.signal?.throwIfAborted();
-        await handle.evaluate((el: Element) => {
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        });
-      } catch {
-        opts.signal?.throwIfAborted();
-        /* intentional no-op */
       }
     },
   });

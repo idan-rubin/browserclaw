@@ -427,6 +427,35 @@ export function createTabFence(
   let actionFocus: Promise<unknown> | undefined;
   let change = createDeferred<undefined>();
   const standing = birth ? createOpenedTabStanding(birth.opener) : createStandingNavigationPolicy();
+  const admitResource = async (url: string): Promise<void> => {
+    if (/^(?:data|blob):/i.test(url)) return;
+    const checked = new Set<BrowserNavigationPolicyOptions>();
+    for (;;) {
+      const current = standing.current();
+      const policies = [...invocations].filter((item) => item.isOpen()).map((item) => item.policy);
+      if (
+        current &&
+        !policies.some(
+          (item) =>
+            item.ssrfPolicy === current.standingSsrfPolicy && item.browserProxyMode === current.browserProxyMode,
+        )
+      )
+        policies.push({ ssrfPolicy: current.standingSsrfPolicy, browserProxyMode: current.browserProxyMode });
+      if (!policies.length) policies.push({});
+      for (const policy of policies) {
+        if (checked.has(policy)) continue;
+        await assertBrowserNavigationAllowed({ url, ...policy });
+        checked.add(policy);
+      }
+      const latest = standing.current();
+      if (
+        current?.standingSsrfPolicy === latest?.standingSsrfPolicy &&
+        current?.browserProxyMode === latest?.browserProxyMode &&
+        [...invocations].every((item) => !item.isOpen() || checked.has(item.policy))
+      )
+        return;
+    }
+  };
   const notify = (): void => {
     change.resolve(undefined);
     change = createDeferred<undefined>();
@@ -480,7 +509,7 @@ export function createTabFence(
   };
   const enableFetch = (target: FenceTarget): Promise<unknown> =>
     target.send('Fetch.enable', {
-      patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }],
+      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
     });
   let networkEnabled = new Map<FenceTarget, Promise<unknown>>();
   const enableNetwork = (target: FenceTarget): Promise<unknown> => {
@@ -605,6 +634,18 @@ export function createTabFence(
       });
     };
     const onRequestPaused = (event: PausedRequest): void => {
+      if (event.resourceType !== undefined && event.resourceType !== 'Document') {
+        const { requestId } = event;
+        void admitResource(event.request.url)
+          .then(
+            () => settleInterception(target, 'Fetch.continueRequest', { requestId }),
+            () => settleInterception(target, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }),
+          )
+          .catch((error: unknown) => {
+            if (states.has(target)) console.warn('[browserclaw] could not settle a resource request', error);
+          });
+        return;
+      }
       if (hostsFrame(event.frameId)) setDocumentPending(true);
       if (event.networkId !== undefined && event.networkId !== '')
         onRequestWillBeSent({ requestId: event.networkId, type: event.resourceType, frameId: event.frameId });
@@ -1079,6 +1120,7 @@ export function createTabFence(
     states,
     initialization,
     invocations,
+    admitResource,
     standing,
     ready,
     notify,
@@ -1148,6 +1190,8 @@ export type NavigationAuthorityRelease = ((options?: {
   settle: (capMs: number) => Promise<void>;
 };
 
+const socketRoutes = new WeakMap<Page, Promise<void>>();
+
 async function tabFenceFor(page: Page): Promise<TabFence> {
   let fence = tabFences.get(page);
   if (!fence) {
@@ -1170,6 +1214,26 @@ async function tabFenceFor(page: Page): Promise<TabFence> {
       });
       tabFences.set(page, fence);
     }
+  }
+  if (typeof page.routeWebSocket === 'function') {
+    let route = socketRoutes.get(page);
+    if (!route) {
+      route = page.routeWebSocket(/^wss?:/i, async (socket) => {
+        const current = tabFences.get(page);
+        try {
+          if (!current) {
+            await socket.close();
+            return;
+          }
+          await current.admitResource(socket.url().replace(/^ws/i, 'http'));
+          socket.connectToServer();
+        } catch {
+          await socket.close();
+        }
+      });
+      socketRoutes.set(page, route);
+    }
+    await route;
   }
   return fence;
 }

@@ -7,14 +7,14 @@ import type { RefRegistry } from './ref-registry.js';
 
 /**
  * Policy for controlling which URLs browser navigation is allowed to reach.
- * Secure by default: private/internal/loopback addresses are blocked.
+ * Secure by default: unlisted DNS hostnames and private/internal/loopback addresses are blocked.
  * Set `dangerouslyAllowPrivateNetwork: true` to allow them.
  */
 export interface SsrfPolicy {
   /**
    * Allow navigation to private/internal network addresses.
    * Default: `false` — private/internal/loopback addresses are blocked. Set to `true` to allow them.
-   * Hostname navigation stays exposed to browser-side DNS rebinding; see `requireAllowlistedHostnames`.
+   * Unlisted DNS hostnames are also blocked by default; see `requireAllowlistedHostnames`.
    */
   dangerouslyAllowPrivateNetwork?: boolean;
   /**
@@ -23,10 +23,10 @@ export interface SsrfPolicy {
    */
   allowPrivateNetwork?: boolean;
   /**
-   * Hostnames that bypass the private/internal-address check (permissive
-   * carve-out). Use this to connect to a named host that happens to resolve
-   * to a private IP (e.g. a corporate bastion) without fully disabling the
-   * private-network block.
+   * Exact trusted hostnames admitted by the default hostname gate. These also
+   * bypass the private/internal-address check, so use this to connect to a named
+   * host that intentionally resolves to a private IP (e.g. a corporate bastion)
+   * without fully disabling the private-network block.
    */
   allowedHostnames?: string[];
   /**
@@ -50,7 +50,9 @@ export interface SsrfPolicy {
    * listed names must still be trusted because Chrome resolves them independently.
    * The gate does not pin browser DNS or grant private-address access to a
    * `hostnameAllowlist` entry.
-   * Default: `false`. Has no effect when `dangerouslyAllowPrivateNetwork` is `true`.
+   * Default: `true`. Set to `false` only when external browser or network controls
+   * prevent private access despite DNS rebinding. Has no effect when
+   * `dangerouslyAllowPrivateNetwork` is `true`.
    */
   requireAllowlistedHostnames?: boolean;
   /**
@@ -169,6 +171,10 @@ export interface LaunchOptions {
    * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
    */
   allowedOutputRoots?: string[];
+  /** Maximum bytes per saved download. Defaults to 100 MiB. */
+  maxDownloadBytes?: number;
+  /** Cumulative byte budget across this browser handle's tabs. Defaults to 512 MiB. */
+  maxTotalDownloadBytes?: number;
 }
 
 /** Options for connecting to an existing browser instance. */
@@ -205,6 +211,10 @@ export interface ConnectOptions {
    * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
    */
   allowedOutputRoots?: string[];
+  /** Maximum bytes per saved download. Defaults to 100 MiB. */
+  maxDownloadBytes?: number;
+  /** Cumulative byte budget across this browser handle's tabs. Defaults to 512 MiB. */
+  maxTotalDownloadBytes?: number;
 }
 
 // ── Snapshot ──

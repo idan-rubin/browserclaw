@@ -24,7 +24,14 @@ import {
   type PasswordFieldMemory,
 } from './password-field-memory.js';
 
-export class SnapshotFormChangedError extends Error {}
+export class SnapshotFormChangedError extends Error {
+  constructor(
+    message: string,
+    readonly valuesCollected = false,
+  ) {
+    super(message);
+  }
+}
 
 class SnapshotTreeChangedError extends SnapshotFormChangedError {
   constructor() {
@@ -194,6 +201,24 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
   for (const field of [...known, ...fresh]) {
     if (!Element.prototype.hasAttribute.call(field, marker)) Element.prototype.setAttribute.call(field, marker, '');
   }
+  const values = new Set();
+  const collect = () => {
+    for (const root of roots) for (const field of select(root, selector)) {
+      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
+        if (field.value) values.add(field.value);
+        if (field instanceof HTMLSelectElement) for (const option of field.selectedOptions) {
+          if (option.label) values.add(option.label);
+          if (option.value) values.add(option.value);
+        }
+      } else {
+        if (field.textContent) values.add(field.textContent);
+        if (field instanceof HTMLElement && field.innerText) values.add(field.innerText);
+        const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) if (walker.currentNode.data) values.add(walker.currentNode.data);
+      }
+    }
+  };
+  collect();
   const protectedNodes = new WeakSet();
   for (const root of roots) {
     for (const field of select(root, selector)) {
@@ -213,7 +238,8 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
       clearTimeout(timer);
       inspect(observer.takeRecords());
       observer.disconnect();
-      return { sensitivityChanged, elementsAdded, detached: detached.size, fresh: fresh.length };
+      collect();
+      return { values: [...values], sensitivityChanged, elementsAdded, detached: detached.size, fresh: fresh.length };
     }
   };
 }`;
@@ -260,6 +286,7 @@ async function observeFieldSensitivity<T>(
   fields: PasswordFieldMemory,
   cache?: TopologyCache,
   mainDocumentOnly = false,
+  values?: Set<string>,
 ): Promise<T> {
   const group = 'browserclaw-field-observers';
   const observers: { objectId: string; frame: string; loaderId?: string }[] = [];
@@ -292,7 +319,13 @@ async function observeFieldSensitivity<T>(
           elementsAdded: boolean;
           detached: number;
           fresh: number;
+          values?: unknown;
         };
+        if (values) {
+          if (!Array.isArray(flags.values) || !flags.values.every((v: unknown) => typeof v === 'string'))
+            throw new SnapshotFormChangedError('Field values could not be verified.');
+          for (const value of flags.values) values.add(value);
+        }
         sensitivity.sensitivityChanged ||= flags.sensitivityChanged;
         state.elementsAdded ||= flags.elementsAdded;
         if (flags.fresh > 0 && loaderId !== undefined)
@@ -404,7 +437,7 @@ async function observeFieldSensitivity<T>(
     await finish();
     session.off('DOM.distributedNodesUpdated', onDistribution);
     if (sensitivity.sensitivityChanged)
-      throw new SnapshotFormChangedError('Field sensitivity changed during the snapshot. Take a fresh snapshot.');
+      throw new SnapshotFormChangedError('Field sensitivity changed during the snapshot. Take a fresh snapshot.', true);
     if (state.elementsAdded && !state.treeChanged) {
       // A shadow tree may have been attached to a subtree before that subtree entered the document.
       if (cache) delete cache.topology;
@@ -431,10 +464,11 @@ export async function withStableFieldSensitivity<T>(
   timeoutMs: number,
   capture: () => Promise<T>,
   page: Page,
+  values?: Set<string>,
 ): Promise<T> {
   const fields = passwordFieldMemory(page);
   return await retryChangedTree(async (state) => {
-    const result = await observeFieldSensitivity(session, state, timeoutMs, capture, fields);
+    const result = await observeFieldSensitivity(session, state, timeoutMs, capture, fields, undefined, false, values);
     trimPasswordHistory(fields, state.documents, page);
     return result;
   });
@@ -446,6 +480,7 @@ export async function withPageFieldSensitivity<T>(
   timeoutMs: number,
   capture: () => Promise<T>,
   covered?: ReadonlySet<Frame>,
+  values?: Set<string>,
 ): Promise<T> {
   const deadline = performance.now() + timeoutMs;
   const fields = passwordFieldMemory(page);
@@ -465,7 +500,16 @@ export async function withPageFieldSensitivity<T>(
         };
         const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
         const run = (session: CDPSession, cache?: TopologyCache) =>
-          observeFieldSensitivity(session, sensitivity, remaining, waitForCapture, fields, cache, mainDocumentOnly);
+          observeFieldSensitivity(
+            session,
+            sensitivity,
+            remaining,
+            waitForCapture,
+            fields,
+            cache,
+            mainDocumentOnly,
+            values,
+          );
         const check =
           frame === page.mainFrame()
             ? withMainFrameTopology(page, remaining, run)
@@ -507,6 +551,7 @@ export async function rememberPasswordFields(
   page: Page,
   timeoutMs: number,
   frames?: ReadonlySet<Frame>,
+  values?: Set<string>,
 ): Promise<void> {
-  await withPageFieldSensitivity(page, timeoutMs, () => Promise.resolve(), frames);
+  await withPageFieldSensitivity(page, timeoutMs, () => Promise.resolve(), frames, values);
 }

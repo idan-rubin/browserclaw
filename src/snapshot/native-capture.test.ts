@@ -61,6 +61,7 @@ function captureFixture(attach?: Promise<CDPSession>, documentRead?: Promise<unk
   const locator = { elementHandle: () => Promise.resolve({ evaluate, dispose }) } as unknown as Locator;
   const capture = () =>
     captureNativeRoleSnapshot({
+      sensitiveValues: new Set(),
       page,
       locator,
       remaining: () => 20,

@@ -48,6 +48,52 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     await browser.close();
   });
 
+  it.each(['password', 'one-time-code'])(
+    'masks %s copies in names, descriptions, refs and enrichment',
+    async (kind) => {
+      const type = kind === 'password' ? 'type="password"' : 'autocomplete="one-time-code"';
+      await page.setContent(
+        '<input ' +
+          type +
+          ' value="' +
+          SECRET +
+          '" id="' +
+          SECRET +
+          '" aria-label="' +
+          SECRET +
+          '" aria-description="' +
+          SECRET +
+          '">' +
+          '<button data-key="' +
+          SECRET +
+          '">Continue</button>',
+      );
+      for (const result of [
+        await snapshotAi({ cdpUrl: 'test', options: { locators: true } }),
+        await snapshotRole({ cdpUrl: 'test' }),
+        await snapshotAria({ cdpUrl: 'test' }),
+      ]) {
+        expect(JSON.stringify(result)).not.toContain(SECRET);
+        expect(JSON.stringify(result)).toContain('Continue');
+      }
+    },
+  );
+
+  it('keeps roles and refs intact for short values and masks attributes before truncation', async () => {
+    const value = 'abcdef'.repeat(25);
+    await page.setContent(
+      '<input type="password" value="t"><input type="password" value="' +
+        value +
+        '"><button data-label="' +
+        value +
+        '">Go</button>',
+    );
+    for (const result of [await snapshotAi({ cdpUrl: 'test' }), await snapshotRole({ cdpUrl: 'test' })]) {
+      expect(result.snapshot).not.toContain(value.slice(0, 80));
+      expect(Object.values(result.refs)).toContainEqual(expect.objectContaining({ role: 'button', name: 'Go' }));
+    }
+  });
+
   const captures = {
     ai: async () => (await snapshotAi({ cdpUrl: 'test' })).snapshot,
     'aria refs': async () => (await snapshotRole({ cdpUrl: 'test', refsMode: 'aria' })).snapshot,

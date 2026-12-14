@@ -1,9 +1,10 @@
-import type { CDPSession, Locator, Page } from 'playwright-core';
+import type { CDPSession, Page } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
 import { newPageCdpSession } from '../cdp-session.js';
 import { getPageEmulationState, runPageEmulationTransition } from '../page-emulation.js';
 import { isHeadlessContext } from '../page-utils.js';
+import type { RefTarget } from '../ref-target.js';
 
 interface CaptureOptions {
   type: 'png' | 'jpeg';
@@ -83,14 +84,14 @@ async function capturePageScreenshot(
   page: Page,
   options: CaptureOptions,
   signal: AbortSignal,
-  locator?: Locator,
+  locator?: RefTarget,
   deadline?: number,
 ): Promise<Buffer> {
   signal.throwIfAborted();
   const remaining = () => (deadline === undefined ? 0 : Math.max(1, deadline - Date.now()));
   const state = getPageEmulationState(page);
   const owner = state.metricsOwner;
-  const element = await locator?.elementHandle({ timeout: remaining() });
+  const element = locator && 'asElement' in locator ? locator : await locator?.elementHandle({ timeout: remaining() });
   try {
     await element?.scrollIntoViewIfNeeded({ timeout: remaining(), signal });
     signal.throwIfAborted();
@@ -144,7 +145,7 @@ async function capturePageScreenshot(
         });
       }
     } finally {
-      await element?.dispose();
+      if (element !== locator) await element?.dispose();
     }
   }
 }
@@ -152,7 +153,7 @@ async function capturePageScreenshot(
 export async function captureScreenshotWithEmulation(
   page: Page,
   options: CaptureOptions,
-  locator?: Locator,
+  locator?: RefTarget,
 ): Promise<Buffer> {
   if (locator && options.fullPage === true) throw new Error('fullPage is not supported for element screenshots');
   const controller = new AbortController();

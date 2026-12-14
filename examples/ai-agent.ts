@@ -38,7 +38,10 @@ async function askAI(
 }
 
 async function main() {
-  const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+  const browser = await BrowserClaw.launch({
+    url: 'https://demo.playwright.dev/todomvc',
+    ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+  });
 
   try {
     const page = await browser.currentPage();

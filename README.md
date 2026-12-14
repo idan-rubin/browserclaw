@@ -30,7 +30,10 @@
 ```typescript
 import { BrowserClaw } from 'browserclaw';
 
-const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+const browser = await BrowserClaw.launch({
+  url: 'https://demo.playwright.dev/todomvc',
+  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+});
 const page = await browser.currentPage();
 
 const { snapshot } = await page.snapshot({ interactive: true }); // the page, as text
@@ -73,7 +76,7 @@ browserclaw is the browser tool, not the agent. Your model reads text, the thing
     </td>
     <td width="50%" valign="top">
       <b>Secure by default</b><br />
-      Private-network addresses are blocked, including through redirects and in tabs a page opens. Password, one-time-code and card values reach your model as <code>[redacted]</code>.
+      Untrusted DNS names and private-network addresses are blocked, including through redirects and in tabs a page opens. Password, one-time-code and card values reach your model as <code>[redacted]</code>.
     </td>
   </tr>
   <tr>
@@ -101,7 +104,10 @@ No model needed for a first run. This opens a to-do app, prints what your model 
 ```typescript
 import { BrowserClaw } from 'browserclaw';
 
-const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+const browser = await BrowserClaw.launch({
+  url: 'https://demo.playwright.dev/todomvc',
+  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+});
 try {
   const page = await browser.currentPage();
   await page.waitFor({ text: 'todos' });
@@ -124,8 +130,6 @@ It prints the page the way your model reads it. These are the lines for the to-d
     - heading "todos" [level=1] [ref=e5]
     - textbox "What needs to be done?" [active] [ref=e6]
 ```
-
-For a browser limited to trusted sites, set `ssrfPolicy.requireAllowlistedHostnames` to `true` and list the public hosts in `ssrfPolicy.hostnameAllowlist`. See the [navigation policy](docs/api.md#ssrf-policy-navigating-agent-supplied-urls).
 
 Pointing it at your own dev server? Private-network addresses are blocked by default, and `localhost` is one of them. Allow it by name:
 
@@ -180,7 +184,10 @@ import Anthropic from '@anthropic-ai/sdk';
 const llm = new Anthropic();
 const model = process.env.ANTHROPIC_MODEL;
 if (!model) throw new Error('Set ANTHROPIC_MODEL to a model available to your account');
-const browser = await BrowserClaw.launch({ url: 'https://news.ycombinator.com' });
+const browser = await BrowserClaw.launch({
+  url: 'https://news.ycombinator.com',
+  ssrfPolicy: { hostnameAllowlist: ['news.ycombinator.com'] },
+});
 try {
   const page = await browser.currentPage();
 

@@ -1,4 +1,4 @@
-import type { Locator, Page } from 'playwright-core';
+import type { Page } from 'playwright-core';
 
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import {
@@ -9,7 +9,9 @@ import {
   normalizeTimeoutMs,
 } from '../connection.js';
 import { EvaluateTimeoutError } from '../errors.js';
+import type { ResolvedRef } from '../ref-resolver.js';
 import { isDeadlineExceededError } from '../ref-resolver.js';
+import { withRefTarget, evaluateTarget } from '../ref-target.js';
 import {
   assertBrowserNavigationResultAllowed,
   InvalidBrowserNavigationUrlError,
@@ -465,20 +467,23 @@ export async function evaluateViaPlaywright(opts: {
       return await assertInteractionNavigationCompletedSafely({
         action: async () => {
           const deadline = createActionDeadline(outerTimeout);
-          let locator: Locator;
+          let target: ResolvedRef;
           try {
-            ({ locator } = await resolveRefLocator(page, ref, { deadline, signal }));
+            target = await resolveRefLocator(page, ref, { deadline, signal });
           } catch (error) {
             throw isDeadlineExceededError(error) ? await elementWaitTimeout() : error;
           }
-          return await runEvaluation(
-            (elementWaitMs) =>
-              locator.evaluate(
-                ELEMENT_EVALUATOR as (...args: unknown[]) => unknown,
-                { fnBody: fnText, timeoutMs: evaluateTimeout },
-                { timeout: elementWaitMs },
-              ),
-            deadline,
+          return await withRefTarget(target, (locator) =>
+            runEvaluation(
+              (elementWaitMs) =>
+                evaluateTarget(
+                  locator,
+                  ELEMENT_EVALUATOR as (...args: unknown[]) => unknown,
+                  { fnBody: fnText, timeoutMs: evaluateTimeout },
+                  { timeout: elementWaitMs },
+                ),
+              deadline,
+            ),
           );
         },
         abortPromise,

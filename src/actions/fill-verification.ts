@@ -1,7 +1,8 @@
-import type { Frame, Locator, Page } from 'playwright-core';
+import type { Frame, Page } from 'playwright-core';
 
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
+import { evaluateTarget, type RefTarget } from '../ref-target.js';
 import { rememberPasswordFields } from '../snapshot/sensitivity-guard.js';
 
 const VERIFY_READS = 5;
@@ -67,14 +68,15 @@ function isRejected(outcome: FillOutcome): outcome is FieldValueOutcome {
  * Read a field's kind, type, value and maxlength. Undefined when the read fails or hits the deadline.
  */
 async function readFieldState(
-  locator: Locator,
+  locator: RefTarget,
   deadline: ActionDeadline,
   label: string,
   signal?: AbortSignal,
 ): Promise<FieldState | undefined> {
   try {
     const outcome = await deadline.race(
-      locator.evaluate(
+      evaluateTarget(
+        locator,
         (el: Element) => {
           const tag = el.tagName.toLowerCase();
           if (tag === 'input' || tag === 'textarea') {
@@ -101,16 +103,20 @@ async function readFieldState(
   return undefined;
 }
 
-async function framesHolding(page: Page, locator: Locator, deadline: ActionDeadline): Promise<Set<Frame> | undefined> {
+async function framesHolding(
+  page: Page,
+  locator: RefTarget,
+  deadline: ActionDeadline,
+): Promise<Set<Frame> | undefined> {
   if (page.frames().length === 1) return undefined;
   try {
-    const field = await locator.elementHandle({ timeout: deadline.remaining() });
+    const field = 'elementHandle' in locator ? await locator.elementHandle({ timeout: deadline.remaining() }) : locator;
     try {
       const frames = new Set<Frame>();
       for (let frame = await field.ownerFrame(); frame; frame = frame.parentFrame()) frames.add(frame);
       return frames.size > 0 ? frames : undefined;
     } finally {
-      void field.dispose().catch(() => undefined);
+      if (field !== locator) void field.dispose().catch(() => undefined);
     }
   } catch (error) {
     console.warn(
@@ -123,7 +129,7 @@ async function framesHolding(page: Page, locator: Locator, deadline: ActionDeadl
 /** Read a field about to be typed into. A password field is kept first, so what is typed stays masked without its mark. */
 export async function readFieldBeforeEntry(
   page: Page,
-  locator: Locator,
+  locator: RefTarget,
   deadline: ActionDeadline,
   label: string,
   signal?: AbortSignal,
@@ -141,7 +147,7 @@ export async function readFieldBeforeEntry(
 }
 
 async function settledOutcome(
-  locator: Locator,
+  locator: RefTarget,
   before: FieldState,
   text: string,
   deadline: ActionDeadline,
@@ -190,10 +196,11 @@ function rejectionMessage(
   }
 }
 
-async function fieldHasFocus(locator: Locator, deadline: ActionDeadline, signal?: AbortSignal): Promise<boolean> {
+async function fieldHasFocus(locator: RefTarget, deadline: ActionDeadline, signal?: AbortSignal): Promise<boolean> {
   try {
     const focused = await raceDeadline(
-      locator.evaluate(
+      evaluateTarget(
+        locator,
         (el: Element) => {
           let active = el.ownerDocument.activeElement;
           while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
@@ -215,7 +222,7 @@ async function fieldHasFocus(locator: Locator, deadline: ActionDeadline, signal?
 
 export async function fillAndVerify(opts: {
   page: Page;
-  locator: Locator;
+  locator: RefTarget;
   text: string;
   label: string;
   deadline: ActionDeadline;

@@ -1,6 +1,7 @@
 import type * as DnsModule from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import type { Page } from 'playwright-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -171,6 +172,51 @@ describe('fallback role click identity', () => {
     };
   }
 
+  const operations = {
+    type: () => typeViaPlaywright({ ...options(), ref: 'e1', text: 'sample' }),
+    select: () => selectOptionViaPlaywright({ ...options(), ref: 'e1', values: ['choice'] }),
+    fill: () => fillFormViaPlaywright({ ...options(), fields: [{ ref: 'e1', type: 'text', value: 'sample' }] }),
+    scroll: () => scrollIntoViewViaPlaywright({ ...options(), ref: 'e1' }),
+    drag: () => dragViaPlaywright({ ...options(), startRef: 'e1', endRef: 'e2' }),
+    upload: () => setInputFilesViaPlaywright({ ...options(), ref: 'e1', paths: ['/validated/file.txt'] }),
+    download: () => downloadViaPlaywright({ ...options(), ref: 'e1', path: join(DEFAULT_DOWNLOAD_DIR, 'report.txt') }),
+  };
+  it.each(Object.keys(operations) as (keyof typeof operations)[])(
+    'keeps %s on its original role element during retries',
+    async (name) => {
+      const { dispatch } = fixture();
+      const target = pinnedTarget();
+      const detached = vi.fn(() => {
+        target.replaceDocument();
+        return Promise.reject(new Error('element detached'));
+      });
+      Object.assign(target.element, {
+        fill: detached,
+        selectOption: detached,
+        hover: detached,
+        setInputFiles: detached,
+        click: detached,
+      });
+      if (name === 'scroll') target.element.evaluate.mockImplementationOnce(detached);
+      await expect(operations[name]()).rejects.toMatchObject({ name: 'StaleRefError' });
+      expect(detached).toHaveBeenCalledOnce();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(target.pinned.dispose).toHaveBeenCalled();
+    },
+  );
+
+  it('keeps a waiting hover bound to its original role element', async () => {
+    const { locator } = fixture();
+    const target = pinnedTarget();
+    target.element.hover.mockImplementationOnce(() => {
+      target.replaceDocument();
+      return Promise.reject(new Error('element detached'));
+    });
+    await expect(hoverViaPlaywright({ ...options(), ref: 'e1' })).rejects.toBeInstanceOf(StaleRefError);
+    expect(locator.hover).not.toHaveBeenCalled();
+    expect(target.pinned.dispose).toHaveBeenCalledOnce();
+  });
+
   it('rejects hover navigation before a delayed click reaches the replacement document', async () => {
     const { locator } = fixture();
     const target = pinnedTarget();
@@ -312,7 +358,7 @@ describe('new mutation navigation guard call sites', () => {
   });
 
   it('allows the same download click with private opt-in and publishes its payload', async () => {
-    const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const directory = await mkdtemp(join(tmpdir(), 'bc-guard-download-'));
@@ -332,7 +378,7 @@ describe('new mutation navigation guard call sites', () => {
       control.page.emit('download', {
         url: () => 'http://169.254.169.254/file',
         suggestedFilename: () => 'payload.txt',
-        saveAs: (tempPath: string) => writeFile(tempPath, 'payload'),
+        createReadStream: () => Promise.resolve(Readable.from([Buffer.from('payload')])),
       });
       await expect(pending).resolves.toMatchObject({ path });
       expect(await readFile(path, 'utf8')).toBe('payload');
@@ -378,7 +424,7 @@ describe('new mutation navigation guard call sites', () => {
   });
 
   it('saves to the literal path it validated instead of a trimmed one', async () => {
-    const { mkdtemp, readFile, rm, stat, writeFile } = await import('node:fs/promises');
+    const { mkdtemp, readFile, rm, stat } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const directory = await mkdtemp(join(tmpdir(), 'bc-literal-download-'));
@@ -399,7 +445,7 @@ describe('new mutation navigation guard call sites', () => {
       control.page.emit('download', {
         url: () => 'http://169.254.169.254/file',
         suggestedFilename: () => 'payload.txt',
-        saveAs: (tempPath: string) => writeFile(tempPath, 'payload'),
+        createReadStream: () => Promise.resolve(Readable.from([Buffer.from('payload')])),
       });
       await expect(pending).resolves.toMatchObject({ path });
       expect(await readFile(path, 'utf8')).toBe('payload');
@@ -431,27 +477,32 @@ describe('new mutation navigation guard call sites', () => {
   });
 });
 
+const preflightOptions = () => options({ hostnameAllowlist: ['*.preflight.example'] });
+
 const cancellableActions = {
-  click: (signal: AbortSignal) => clickViaPlaywright({ ...options(), ref: 'e1', signal }),
-  doubleClick: (signal: AbortSignal) => clickViaPlaywright({ ...options(), ref: 'e1', doubleClick: true, signal }),
-  delayedClick: (signal: AbortSignal) => clickViaPlaywright({ ...options(), ref: 'e1', delayMs: 1, signal }),
-  hover: (signal: AbortSignal) => hoverViaPlaywright({ ...options(), ref: 'e1', signal }),
-  type: (signal: AbortSignal) => typeViaPlaywright({ ...options(), ref: 'e1', text: 'value', signal }),
-  select: (signal: AbortSignal) => selectOptionViaPlaywright({ ...options(), ref: 'e1', values: ['value'], signal }),
-  drag: (signal: AbortSignal) => dragViaPlaywright({ ...options(), startRef: 'e1', endRef: 'e2', signal }),
-  scroll: (signal: AbortSignal) => scrollIntoViewViaPlaywright({ ...options(), ref: 'e1', signal }),
+  click: (signal: AbortSignal) => clickViaPlaywright({ ...preflightOptions(), ref: 'e1', signal }),
+  doubleClick: (signal: AbortSignal) =>
+    clickViaPlaywright({ ...preflightOptions(), ref: 'e1', doubleClick: true, signal }),
+  delayedClick: (signal: AbortSignal) => clickViaPlaywright({ ...preflightOptions(), ref: 'e1', delayMs: 1, signal }),
+  hover: (signal: AbortSignal) => hoverViaPlaywright({ ...preflightOptions(), ref: 'e1', signal }),
+  type: (signal: AbortSignal) => typeViaPlaywright({ ...preflightOptions(), ref: 'e1', text: 'value', signal }),
+  select: (signal: AbortSignal) =>
+    selectOptionViaPlaywright({ ...preflightOptions(), ref: 'e1', values: ['value'], signal }),
+  drag: (signal: AbortSignal) => dragViaPlaywright({ ...preflightOptions(), startRef: 'e1', endRef: 'e2', signal }),
+  scroll: (signal: AbortSignal) => scrollIntoViewViaPlaywright({ ...preflightOptions(), ref: 'e1', signal }),
   atomicUpload: (signal: AbortSignal) =>
-    uploadViaPlaywright({ ...options(), ref: 'e1', paths: ['/validated/file.txt'], signal }),
+    uploadViaPlaywright({ ...preflightOptions(), ref: 'e1', paths: ['/validated/file.txt'], signal }),
 };
 
 describe('interaction policy preflight cancellation', () => {
   const preflightActions = {
     ...cancellableActions,
     fill: (signal: AbortSignal) =>
-      fillFormViaPlaywright({ ...options(), fields: [{ ref: 'e1', type: 'text', value: 'value' }], signal }),
-    mouse: (signal: AbortSignal) => mouseClickViaPlaywright({ ...options(), x: 1, y: 2, signal }),
-    evaluate: (signal: AbortSignal) => evaluateViaPlaywright({ ...options(), fn: '() => 42', signal }),
-    evaluateRef: (signal: AbortSignal) => evaluateViaPlaywright({ ...options(), ref: 'e1', fn: '() => 42', signal }),
+      fillFormViaPlaywright({ ...preflightOptions(), fields: [{ ref: 'e1', type: 'text', value: 'value' }], signal }),
+    mouse: (signal: AbortSignal) => mouseClickViaPlaywright({ ...preflightOptions(), x: 1, y: 2, signal }),
+    evaluate: (signal: AbortSignal) => evaluateViaPlaywright({ ...preflightOptions(), fn: '() => 42', signal }),
+    evaluateRef: (signal: AbortSignal) =>
+      evaluateViaPlaywright({ ...preflightOptions(), ref: 'e1', fn: '() => 42', signal }),
   };
 
   it.each(Object.keys(preflightActions) as (keyof typeof preflightActions)[])(
@@ -498,7 +549,7 @@ describe('interaction policy preflight cancellation', () => {
     page.url = () => 'https://allowed.preflight.example/';
     mocks.lookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
     const controller = new AbortController();
-    await hoverViaPlaywright({ ...options(), ref: 'e1', signal: controller.signal });
+    await hoverViaPlaywright({ ...preflightOptions(), ref: 'e1', signal: controller.signal });
     expect(mocks.lookup).toHaveBeenCalled();
     expect(sent).toHaveBeenCalled();
   });
@@ -523,7 +574,7 @@ describe('interaction policy preflight cancellation', () => {
     const reason = new Error('cancel second preflight');
     const action = vi.fn().mockResolvedValue(undefined);
     const pending = withPageNavigationRequestGuard({
-      ...options(),
+      ...preflightOptions(),
       page: page as unknown as Page,
       action,
       signal: controller.signal,
@@ -561,7 +612,7 @@ describe('interaction policy preflight cancellation', () => {
     );
     const controller = new AbortController();
     const reason = new Error('cancel evaluator preflight');
-    const pending = evaluateViaPlaywright({ ...options({}), fn: '() => 42', signal: controller.signal });
+    const pending = evaluateViaPlaywright({ ...preflightOptions(), fn: '() => 42', signal: controller.signal });
     const settled = vi.fn();
     void pending.then(settled, settled);
     try {

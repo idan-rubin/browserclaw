@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 import { BrowserClaw } from '../browser.js';
+import type { LaunchOptions } from '../types.js';
 
 export const realBrowserExecutable = [
   chromium.executablePath(),
@@ -74,13 +75,16 @@ export interface ScratchBrowser {
 }
 
 /** A headless BrowserClaw on a scratch profile and a non-default CDP port; retries once on a port collision. */
-export async function launchScratchBrowser(): Promise<ScratchBrowser> {
+export async function launchScratchBrowser(
+  limits: Pick<LaunchOptions, 'maxDownloadBytes' | 'maxTotalDownloadBytes' | 'allowedOutputRoots'> = {},
+): Promise<ScratchBrowser> {
   const userDataDir = await mkdtemp(join(tmpdir(), 'bc-faster-actions-'));
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     const cdpPort = 19000 + Math.floor(Math.random() * 900);
     try {
       const browser = await BrowserClaw.launch({
+        ...limits,
         headless: true,
         noSandbox: process.platform === 'linux',
         executablePath: realBrowserExecutable,

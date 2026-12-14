@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({ lookup: vi.fn() }));
 vi.mock('node:dns/promises', async (original) => ({ ...(await original<typeof Dns>()), lookup: mocks.lookup }));
 
 const cdpUrl = 'ws://127.0.0.1:39921/devtools/browser/review';
+const ssrfPolicy = { requireAllowlistedHostnames: false };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -77,17 +78,19 @@ afterEach(async () => {
 
 describe('review: real selected-page policy cancellation', () => {
   const actions = {
-    evaluate: (signal: AbortSignal) => evaluateViaPlaywright({ cdpUrl, targetId: 'T1', fn: '() => 42', signal }),
-    key: (signal: AbortSignal) => pressKeyViaPlaywright({ cdpUrl, targetId: 'T1', key: 'Enter', signal }),
+    evaluate: (signal: AbortSignal) =>
+      evaluateViaPlaywright({ cdpUrl, ssrfPolicy, targetId: 'T1', fn: '() => 42', signal }),
+    key: (signal: AbortSignal) => pressKeyViaPlaywright({ cdpUrl, ssrfPolicy, targetId: 'T1', key: 'Enter', signal }),
     download: (signal: AbortSignal) =>
       downloadViaPlaywright({
         cdpUrl,
+        ssrfPolicy,
         targetId: 'T1',
         ref: 'e1',
         path: join(DEFAULT_DOWNLOAD_DIR, 'review-never-written'),
         signal,
       }),
-    waiter: (signal: AbortSignal) => waitForDownloadViaPlaywright({ cdpUrl, targetId: 'T1', signal }),
+    waiter: (signal: AbortSignal) => waitForDownloadViaPlaywright({ cdpUrl, ssrfPolicy, targetId: 'T1', signal }),
   };
   it.each(Object.keys(actions) as (keyof typeof actions)[])(
     '%s cancels the first DNS check without dispatch',
@@ -127,7 +130,7 @@ describe('review: real selected-page policy cancellation', () => {
     mocks.lookup.mockReturnValue(dns.promise);
     const controller = new AbortController();
     const reason = new Error('cancel selected document');
-    const pending = getPageForTargetId({ cdpUrl, targetId: 'T1', signal: controller.signal });
+    const pending = getPageForTargetId({ cdpUrl, ssrfPolicy, targetId: 'T1', signal: controller.signal });
     const settled = vi.fn();
     void pending.then(settled, settled);
     try {
@@ -147,12 +150,14 @@ describe('review: real selected-page policy cancellation', () => {
     }
     if (privateAddress) {
       await vi.waitFor(() => {
-        expect(isBlockedPageRef(cdpUrl, f.page)).toBe(true);
+        expect(isBlockedPageRef(cdpUrl, f.page, ssrfPolicy)).toBe(true);
       });
-      await expect(getPageForTargetId({ cdpUrl, targetId: 'T1' })).rejects.toBeInstanceOf(BlockedBrowserTargetError);
+      await expect(getPageForTargetId({ cdpUrl, ssrfPolicy, targetId: 'T1' })).rejects.toBeInstanceOf(
+        BlockedBrowserTargetError,
+      );
     } else {
-      await expect(getPageForTargetId({ cdpUrl, targetId: 'T1' })).resolves.toBe(f.page);
-      expect(isBlockedPageRef(cdpUrl, f.page)).toBe(false);
+      await expect(getPageForTargetId({ cdpUrl, ssrfPolicy, targetId: 'T1' })).resolves.toBe(f.page);
+      expect(isBlockedPageRef(cdpUrl, f.page, ssrfPolicy)).toBe(false);
     }
   });
 });
@@ -166,6 +171,7 @@ describe('review: background preflight security ownership', () => {
     const reason = new Error('cancel pending baseline');
     const pending = assertInteractionNavigationCompletedSafely({
       cdpUrl,
+      ssrfPolicy,
       page: f.page,
       previousUrl: f.page.url(),
       signal: controller.signal,
@@ -189,7 +195,7 @@ describe('review: background preflight security ownership', () => {
       await pending.catch(() => undefined);
     }
     await vi.waitFor(() => {
-      expect(isBlockedPageRef(cdpUrl, f.page)).toBe(privateAddress);
+      expect(isBlockedPageRef(cdpUrl, f.page, ssrfPolicy)).toBe(privateAddress);
     });
     expect(f.native).not.toHaveBeenCalled();
   });
@@ -213,6 +219,7 @@ describe('review: background preflight security ownership', () => {
       });
       const pending = withPageNavigationRequestGuard({
         cdpUrl,
+        ssrfPolicy,
         page: f.page,
         signal: controller.signal,
         action: f.native,

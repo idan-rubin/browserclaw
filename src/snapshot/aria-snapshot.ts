@@ -30,7 +30,7 @@ import { finalizeSnapshot } from './finalize.js';
 import { captureNativeRoleSnapshot } from './native-capture.js';
 import { markNativeRefs } from './native-markers.js';
 import { axValue, type AXNode } from './native-tree.js';
-import { redactSensitiveAXNodeValues } from './sensitive-field-values.js';
+import { fieldRedactor, scrubAXMetadata, redactSensitiveAXNodeValues } from './sensitive-field-values.js';
 import { withStableFieldSensitivity } from './sensitivity-guard.js';
 
 interface SnapshotPageOptions {
@@ -249,7 +249,9 @@ export async function snapshotRole(
               );
               return { ...empty, ...meta() };
             }
+            const sensitiveValues = new Set<string>();
             const built = await captureNativeRoleSnapshot({
+              sensitiveValues,
               page,
               frame: rootFrame,
               locator,
@@ -274,7 +276,9 @@ export async function snapshotRole(
               },
             });
             assertCurrent();
+            const redact = fieldRedactor(sensitiveValues);
             const enriched = await enrichSnapshotFromDom(page, {
+              redact,
               rootSelector: selector,
               frame: nativeFrame,
               skipNativeMarkedElements: true,
@@ -335,6 +339,7 @@ export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number 
             async (session) => {
               await session.send('Accessibility.enable');
               assertCurrent();
+              const sensitiveValues = new Set<string>();
               const response = await withStableFieldSensitivity(
                 session,
                 deadline.remaining(),
@@ -344,7 +349,9 @@ export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number 
                   return response;
                 },
                 page,
+                sensitiveValues,
               );
+              scrubAXMetadata(response.nodes, sensitiveValues);
               assertCurrent();
               const nodes = formatAriaNodes(response.nodes, limit);
               const markable = nodes.flatMap((node) =>

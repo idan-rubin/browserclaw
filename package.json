@@ -1,6 +1,6 @@
 {
   "name": "browserclaw",
-  "version": "0.22.0",
+  "version": "0.22.1",
   "description": "Efficient browsing for AI agents. Snapshot in, ref out: no selectors, no vision model.",
   "type": "module",
   "main": "./dist/index.cjs",

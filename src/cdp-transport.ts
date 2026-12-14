@@ -5,6 +5,7 @@ import { createHistoryRestore, type FrameTree } from './cdp-history.js';
 import { cdpNetworkLogs, createCdpNetworkLog, type ReadFrameTree } from './cdp-network-log.js';
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { connectLocalChromePipe } from './chrome-pipe-proxy.js';
+import { DownloadProgress } from './download-budget.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
 import { dispatchObservation, type Observation } from './observation-source.js';
 import { RESPONSE_BODY_MAX_BYTES } from './response-body.js';
@@ -81,6 +82,7 @@ export async function connectOverPinnedCdp(
   let queuedSend: Promise<void> | undefined;
   let onMessage: ConnectOverCDPTransport['onmessage'];
   let onClose: ConnectOverCDPTransport['onclose'];
+  const downloads = new Map<string, DownloadProgress>();
   const pending: { message: object; source?: Observation; afterDispatch?: () => void }[] = [];
   let closeReason: string | undefined;
   let closeNotified = false;
@@ -99,6 +101,7 @@ export async function connectOverPinnedCdp(
     if (closeReason !== undefined) return;
     closeReason = reason;
     pending.length = 0;
+    downloads.clear();
     heldResumes.clear();
     rejectInternalReplies();
     popupFence.close();
@@ -109,6 +112,7 @@ export async function connectOverPinnedCdp(
   const notifyClose = (reason: string): void => {
     setImmediate(() => {
       closeReason ??= reason;
+      downloads.clear();
       heldResumes.clear();
       rejectInternalReplies();
       popupFence.close();
@@ -137,7 +141,20 @@ export async function connectOverPinnedCdp(
     });
   };
   const deliver = (message: Record<string, unknown>): void => {
-    const source = networkLog.receive(message);
+    let source = networkLog.receive(message);
+    if (message.method === 'Browser.downloadWillBegin' || message.method === 'Browser.downloadProgress') {
+      const params = record(message.params);
+      if (params && typeof params.guid === 'string') {
+        if (message.method === 'Browser.downloadWillBegin') {
+          const download = new DownloadProgress();
+          downloads.set(params.guid, download);
+          source = { kind: 'download', source: undefined, download };
+        } else {
+          if (typeof params.receivedBytes === 'number') downloads.get(params.guid)?.report(params.receivedBytes);
+          if (params.state !== 'inProgress') downloads.delete(params.guid);
+        }
+      }
+    }
     const detachedTarget =
       message.method === 'Target.detachedFromTarget' && typeof message.sessionId !== 'string'
         ? record(message.params)?.targetId

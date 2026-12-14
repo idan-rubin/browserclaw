@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import type { Locator, Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -254,7 +255,7 @@ describe('PR157 download admission', () => {
       f.page.emit('download', {
         url: () => 'https://93.184.216.34/file',
         suggestedFilename: () => 'first.bin',
-        saveAs: (path: string) => writeFile(path, 'first payload'),
+        createReadStream: () => Promise.resolve(Readable.from([Buffer.from('first payload')])),
       });
       const outcome = await firstOutcome;
       expect(outcome.error).toBeUndefined();
@@ -266,7 +267,7 @@ describe('PR157 download admission', () => {
       f.page.emit('download', {
         url: () => 'https://93.184.216.34/file',
         suggestedFilename: () => 'first.bin',
-        saveAs: (path: string) => writeFile(path, 'first payload'),
+        createReadStream: () => Promise.resolve(Readable.from([Buffer.from('first payload')])),
       });
       await firstOutcome;
       await second?.catch(() => undefined);

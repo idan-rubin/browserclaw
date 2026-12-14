@@ -23,6 +23,7 @@ async function abandon(watch: ArmedWatch): Promise<void> {
 }
 
 export class FieldWatchHandover {
+  readonly sensitiveValues = new Set<string>();
   private waiting?: ArmedWatch;
   private released = false;
 

@@ -57,6 +57,7 @@ import {
   getPageErrorsViaPlaywright,
   getNetworkRequestsViaPlaywright,
 } from './capture/activity.js';
+import { withPageDocumentRead } from './capture/document-read.js';
 import { pdfViaPlaywright } from './capture/pdf.js';
 import { responseBodyViaPlaywright, waitForRequestViaPlaywright } from './capture/response.js';
 import { takeScreenshotViaPlaywright, screenshotWithLabelsViaPlaywright } from './capture/screenshot.js';
@@ -81,6 +82,7 @@ import {
   BrowserTabNotFoundError,
   resolveActiveTargetId,
 } from './connection.js';
+import { createDownloadBudget, type DownloadBudget } from './download-budget.js';
 import { assertKnownOptions } from './option-keys.js';
 import { describeCdpEndpointForError } from './security.js';
 import { snapshotAi } from './snapshot/ai-snapshot.js';
@@ -1114,24 +1116,18 @@ export class CrawlPage {
    * Get the current URL of the page.
    */
   async url(): Promise<string> {
-    const page = await getPageForTargetId({
-      cdpUrl: this.cdpUrl,
-      targetId: this._targetId,
-      ssrfPolicy: this.ssrfPolicy,
-    });
-    return page.url();
+    const opts = { cdpUrl: this.cdpUrl, targetId: this._targetId, ssrfPolicy: this.ssrfPolicy };
+    const page = await getPageForTargetId({ ...opts, bindDocument: true });
+    return withPageDocumentRead({ ...opts, page, run: () => Promise.resolve(page.url()) });
   }
 
   /**
    * Get the page title.
    */
   async title(): Promise<string> {
-    const page = await getPageForTargetId({
-      cdpUrl: this.cdpUrl,
-      targetId: this._targetId,
-      ssrfPolicy: this.ssrfPolicy,
-    });
-    return page.title();
+    const opts = { cdpUrl: this.cdpUrl, targetId: this._targetId, ssrfPolicy: this.ssrfPolicy };
+    const page = await getPageForTargetId({ ...opts, bindDocument: true });
+    return withPageDocumentRead({ ...opts, page, run: () => page.title() });
   }
 
   /**
@@ -2193,7 +2189,10 @@ export class CrawlPage {
  * ```ts
  * import { BrowserClaw } from 'browserclaw';
  *
- * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+ * const browser = await BrowserClaw.launch({
+ *   url: 'https://demo.playwright.dev/todomvc',
+ *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+ * });
  * const page = await browser.currentPage();
  *
  * const { snapshot, refs } = await page.snapshot();
@@ -2223,6 +2222,7 @@ export class BrowserClaw {
     recordVideo?: { dir: string; size?: { width: number; height: number } },
     stealth = false,
     outputRoots?: string[],
+    downloads?: DownloadBudget,
   ) {
     this.cdpUrl = cdpUrl;
     this.chrome = chrome;
@@ -2233,6 +2233,7 @@ export class BrowserClaw {
     this.outputRoots = outputRoots;
     this.releaseConnection = lease.release;
     bindConnectionOwner(this, {
+      downloads,
       endpoint: lease.endpoint,
       signal: lease.signal,
       cdpPolicy: chrome ? {} : (ssrfPolicy ?? {}),
@@ -2251,20 +2252,29 @@ export class BrowserClaw {
    * @example
    * ```ts
    * // Launch and navigate to a URL
-   * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
+   * const browser = await BrowserClaw.launch({
+   *   url: 'https://demo.playwright.dev/todomvc',
+   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+   * });
    *
    * // Headless mode
-   * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc', headless: true });
+   * const browser = await BrowserClaw.launch({
+   *   url: 'https://demo.playwright.dev/todomvc',
+   *   headless: true,
+   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
+   * });
    *
    * // Specific browser
    * const browser = await BrowserClaw.launch({
    *   url: 'https://demo.playwright.dev/todomvc',
    *   executablePath: '/usr/bin/google-chrome',
+   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
    * });
    * ```
    */
   static async launch(opts: LaunchOptions = {}): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.launch', opts);
+    const downloads = createDownloadBudget(opts);
     const outputRoots = opts.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts.stealth === true;
@@ -2300,6 +2310,7 @@ export class BrowserClaw {
         opts.recordVideo,
         stealth,
         outputRoots,
+        downloads,
       );
       if (opts.url !== undefined && opts.url !== '') {
         const navT0 = Date.now();
@@ -2346,13 +2357,16 @@ export class BrowserClaw {
    * @example
    * ```ts
    * // Chrome started with: chrome --remote-debugging-port=9222
-   * const browser = await BrowserClaw.connect('http://localhost:9222');
+   * const browser = await BrowserClaw.connect('http://localhost:9222', {
+   *   ssrfPolicy: { allowedHostnames: ['localhost'], hostnameAllowlist: ['localhost', 'demo.playwright.dev'] },
+   * });
    * const page = await browser.currentPage(); // the tab in front
    * await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
    * ```
    */
   static async connect(cdpUrl?: string, opts?: ConnectOptions): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.connect', cdpUrl, opts);
+    const downloads = createDownloadBudget(opts);
     const outputRoots = opts?.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts?.stealth === true;
@@ -2384,7 +2398,17 @@ export class BrowserClaw {
         connectMs: Date.now() - connectT0,
         timestamps: { startedAt, connectedAt: new Date().toISOString() },
       };
-      return new BrowserClaw(resolvedUrl, null, telemetry, lease, ssrfPolicy, opts?.recordVideo, stealth, outputRoots);
+      return new BrowserClaw(
+        resolvedUrl,
+        null,
+        telemetry,
+        lease,
+        ssrfPolicy,
+        opts?.recordVideo,
+        stealth,
+        outputRoots,
+        downloads,
+      );
     } catch (error) {
       await lease.release().catch(() => undefined);
       throw error;
@@ -2563,7 +2587,10 @@ export class BrowserClaw {
    *
    * @example
    * ```ts
-   * const browser = await BrowserClaw.launch({ url: 'https://example.com' });
+   * const browser = await BrowserClaw.launch({
+   *   url: 'https://example.com',
+   *   ssrfPolicy: { hostnameAllowlist: ['example.com'] },
+   * });
    * const page = await browser.currentPage();
    *
    * // ... do work ...
