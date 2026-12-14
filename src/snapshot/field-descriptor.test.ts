@@ -16,14 +16,14 @@ describe('a field that was a password field', () => {
     [{ tagName: 'INPUT', type: null, marked: true }, true],
     [{ tagName: 'INPUT', type: 'text', marked: false }, false],
     [{ tagName: 'INPUT', type: 'text' }, false],
-    [{ tagName: 'DIV', type: null, marked: true }, false],
+    [{ tagName: 'DIV', type: null, marked: true }, true],
   ])('%o -> %s', (field, sensitive) => {
     expect(isSensitiveFieldDescriptor(field)).toBe(sensitive);
   });
 
   it('stays in the sensitive selector through its marker', () => {
     expect(PASSWORD_FIELD_SELECTOR).toBe('input[type="password" i]');
-    expect(SENSITIVE_FIELD_SELECTOR.split(', ')).toContain(`input[${PASSWORD_FIELD_MARKER_ATTRIBUTE}]`);
+    expect(SENSITIVE_FIELD_SELECTOR.split(', ')).toContain(`[${PASSWORD_FIELD_MARKER_ATTRIBUTE}]`);
   });
 
   it('keeps its value masked in the accessibility tree once its type is text', async () => {

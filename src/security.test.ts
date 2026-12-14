@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile, symlink, rm, realpath } from 'node:fs/promises';
+import { mkdir, rename, writeFile, symlink, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve, join } from 'node:path';
 
@@ -23,6 +23,7 @@ import {
   resolveExistingPathsWithinRoot,
   resolveStrictExistingPathsWithinRoot,
   sanitizeUntrustedFileName,
+  writeConfinedOutput,
   writeViaSiblingTempPath,
   assertBrowserNavigationResultAllowed,
   assertBrowserNavigationRedirectChainAllowed,
@@ -2117,6 +2118,41 @@ describe('security.ts', () => {
 
     afterEach(async () => {
       await rm(tempRoot, { recursive: true, force: true });
+    });
+
+    it('rejects a substituted output root before staging', async () => {
+      const root = join(tempRoot, 'approved');
+      const other = join(tempRoot, 'other');
+      await mkdir(root);
+      await mkdir(other);
+      const targetPath = join(root, 'file.txt');
+      const rootDir = await resolveConfinedOutputRoot(targetPath, { outputRoots: [root] });
+      await rename(root, join(tempRoot, 'original'));
+      await symlink(other, root, 'junction');
+      const writeTemp = vi.fn((path: string) => writeFile(path, 'content'));
+      await expect(writeConfinedOutput({ rootDir, targetPath, writeTemp })).rejects.toThrow(/root/);
+      await expect(writeViaSiblingTempPath({ rootDir, targetPath, writeTemp })).rejects.toThrow(/root/);
+      expect(writeTemp).not.toHaveBeenCalled();
+    });
+
+    it('refuses publication if the output parent changes during staging', async () => {
+      const parent = join(tempRoot, 'staging');
+      const other = join(tempRoot, 'other');
+      await mkdir(parent);
+      await mkdir(other);
+      const targetPath = join(parent, 'out.txt');
+      const rootDir = await resolveConfinedOutputRoot(targetPath, { outputRoots: [tempRoot] });
+      await expect(
+        writeConfinedOutput({
+          rootDir,
+          targetPath,
+          writeTemp: async (path) => {
+            await writeFile(path, 'staged');
+            await rename(parent, join(tempRoot, 'previous'));
+            await symlink(other, parent, 'junction');
+          },
+        }),
+      ).rejects.toThrow('parent changed');
     });
 
     it('should write file atomically', async () => {

@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 
 import type { Browser, BrowserContext, Page } from 'playwright-core';
 
+import { usesBrowserEgress } from '../browser-egress.js';
 import { newPageCdpSession } from '../cdp-session.js';
 import {
   assertBrowserNavigationAllowed,
@@ -413,6 +414,38 @@ function pageOwner(page: Page): FenceOwner {
   };
 }
 
+// A connected browser's worker traffic runs outside the page's Fetch session.
+const WORKER_POLICY = `(() => {
+  const install = () => {
+    if (!document.head) return false;
+    const meta = document.createElement('meta');
+    meta.httpEquiv = 'Content-Security-Policy';
+    meta.content = "worker-src 'none'";
+    document.head.prepend(meta);
+    meta.remove();
+    return true;
+  };
+  if (!install()) {
+    const observer = new MutationObserver(() => {
+      if (install()) observer.disconnect();
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  }
+})();`;
+
+function requiresWorkerGuard(policy: BrowserNavigationPolicyOptions): boolean {
+  return !usesBrowserEgress(policy.standingSsrfPolicy ?? policy.ssrfPolicy) && !unrestrictedNetwork(policy);
+}
+
+function unrestrictedNetwork(policy: BrowserNavigationPolicyOptions): boolean {
+  return [policy.ssrfPolicy ?? policy.standingSsrfPolicy, policy.standingSsrfPolicy ?? policy.ssrfPolicy].every(
+    (destinations) =>
+      isPrivateNetworkAllowedByPolicy(destinations) &&
+      (destinations?.hostnameAllowlist?.length ?? 0) === 0 &&
+      (destinations?.blockedHostnames?.length ?? 0) === 0,
+  );
+}
+
 export function createTabFence(
   initialOwner: FenceOwner,
   session: FenceSession,
@@ -431,6 +464,19 @@ export function createTabFence(
   let actionFocus: Promise<unknown> | undefined;
   let change = createDeferred<undefined>();
   const standing = birth ? createOpenedTabStanding(birth.opener) : createStandingNavigationPolicy();
+  const workerGuards = new WeakMap<FenceTarget, Promise<unknown>>();
+  let guardWorkers = birth !== undefined && requiresWorkerGuard(standing.current() ?? {});
+  const protectWorkers = (target: FenceTarget): Promise<unknown> => {
+    const installed = workerGuards.get(target);
+    if (installed) return installed;
+    const pending = target.send('Page.addScriptToEvaluateOnNewDocument', {
+      worldName: 'browserclaw-worker-policy',
+      runImmediately: true,
+      source: WORKER_POLICY,
+    });
+    workerGuards.set(target, pending);
+    return pending;
+  };
   const admitResource = async (url: string): Promise<void> => {
     if (/^(?:data|blob):/i.test(url)) return;
     const checked = new Set<BrowserNavigationPolicyOptions>();
@@ -1051,6 +1097,11 @@ export function createTabFence(
     target.events.on('Target.detachedFromTarget', onDetached);
     disposers.add(removeListeners);
     await attachTarget(target);
+    if (guardWorkers) {
+      const protection = protectWorkers(target);
+      if (birth && !target.parent) void protection.catch(failInvocations);
+      else await protection;
+    }
     await target.send('Target.setAutoAttach', {
       autoAttach: true,
       waitForDebuggerOnStart: true,
@@ -1132,6 +1183,10 @@ export function createTabFence(
     initialization,
     invocations,
     admitResource,
+    async restrictWorkers() {
+      guardWorkers = true;
+      await Promise.all([...states.keys()].map(protectWorkers));
+    },
     standing,
     ready,
     notify,
@@ -1226,16 +1281,8 @@ async function tabFenceFor(page: Page, policy: BrowserNavigationPolicyOptions): 
       tabFences.set(page, fence);
     }
   }
-  const unrestricted = [
-    policy.ssrfPolicy ?? policy.standingSsrfPolicy,
-    policy.standingSsrfPolicy ?? policy.ssrfPolicy,
-  ].every(
-    (destinations) =>
-      isPrivateNetworkAllowedByPolicy(destinations) &&
-      (destinations?.hostnameAllowlist?.length ?? 0) === 0 &&
-      (destinations?.blockedHostnames?.length ?? 0) === 0,
-  );
-  if (!unrestricted && typeof page.routeWebSocket === 'function') {
+  if (requiresWorkerGuard(policy)) await fence.restrictWorkers();
+  if (!unrestrictedNetwork(policy) && typeof page.routeWebSocket === 'function') {
     let route = socketRoutes.get(page);
     if (!route) {
       route = page.routeWebSocket(/^wss?:/i, async (socket) => {

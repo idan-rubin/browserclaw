@@ -13,6 +13,7 @@ import type Ws from 'ws';
 
 const execFileAsync = promisify(execFile);
 
+import { startBrowserEgress } from './browser-egress.js';
 import {
   cdpMessageText,
   closeCdpSocket,
@@ -29,6 +30,7 @@ import {
   cdpEndpointAuthority,
   resolveCdpEndpointPin,
   getHeadersWithAuth,
+  isPrivateNetworkAllowedByPolicy,
   parseCdpUrl,
   scopeCdpPolicyToConfiguredEndpoint,
   stripUrlCredentials,
@@ -1557,7 +1559,25 @@ export function buildChromeLaunchArgs(opts: BuildChromeLaunchArgsOptions): strin
   return args;
 }
 
-export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChrome> {
+export async function launchChrome(opts: LaunchOptions = {}, policy?: SsrfPolicy): Promise<RunningChrome> {
+  if (!policy || isPrivateNetworkAllowedByPolicy(policy)) return await startChrome(opts);
+  const extraArgs = opts.chromeArgs ?? [];
+  if (hasChromeProxyControlArg(extraArgs) || extraArgs.some((arg) => chromeArgName(arg) === '--proxy-bypass-list'))
+    throw new Error('chromeArgs cannot bypass the browser network policy.');
+  const egress = await startBrowserEgress(policy);
+  try {
+    const chrome = await startChrome(opts, egress.args);
+    egress.bind(chrome.cdpUrl);
+    chrome.proc.once('exit', egress.close);
+    if (chrome.proc.exitCode !== null || chrome.proc.signalCode !== null) egress.close();
+    return chrome;
+  } catch (error) {
+    egress.close();
+    throw error;
+  }
+}
+
+async function startChrome(opts: LaunchOptions, networkArgs?: string[]): Promise<RunningChrome> {
   const requestedPort = opts.cdpPort ?? 0;
   if (requestedPort !== 0) await ensurePortAvailable(requestedPort);
 
@@ -1590,7 +1610,7 @@ export async function launchChrome(opts: LaunchOptions = {}): Promise<RunningChr
       noSandbox: opts.noSandbox === true,
       ignoreHTTPSErrors: opts.ignoreHTTPSErrors === true,
       ciDefaults: opts.ciDefaults === true,
-      chromeArgs: opts.chromeArgs,
+      chromeArgs: networkArgs ? [...networkArgs, ...(opts.chromeArgs ?? [])] : opts.chromeArgs,
       platform: process.platform,
       useMockKeychain,
     });

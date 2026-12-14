@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { BrowserClaw } from './browser.js';
 import * as cdpNetwork from './cdp-network.js';
+import * as chromeLauncher from './chrome-launcher.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import { bindConnectionOwner, scopeConnectionOperations } from './connection-operation.js';
 import {
@@ -22,6 +24,18 @@ describe('CDP bearer token after the first connect', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await disconnectBrowser();
+  });
+
+  it.each([undefined, '', '  '])('requires an explicit endpoint before using authToken with %j', async (url) => {
+    const discover = vi.spyOn(chromeLauncher, 'discoverChromeCdpUrl').mockResolvedValue(null);
+    await expect(BrowserClaw.connect(url, { authToken: 'test-token' })).rejects.toThrow('explicit CDP URL');
+    expect(discover).not.toHaveBeenCalled();
+  });
+
+  it('keeps discovery available without credentials', async () => {
+    const discover = vi.spyOn(chromeLauncher, 'discoverChromeCdpUrl').mockResolvedValue(null);
+    await expect(BrowserClaw.connect()).rejects.toThrow('No Chrome instance');
+    expect(discover).toHaveBeenCalledOnce();
   });
 
   const asNewClient = (cdpUrl: string, authToken?: string) =>

@@ -8,16 +8,16 @@ export const SENSITIVE_AUTOCOMPLETE_TOKENS = new Set([
 
 export const PASSWORD_FIELD_SELECTOR = 'input[type="password" i]';
 
-/** Stays on an input that was a password field, so a "show password" toggle does not unmask it. */
+/** Keeps previously sensitive fields masked after their attributes change. */
 export const PASSWORD_FIELD_MARKER_ATTRIBUTE = 'data-bc-password';
-
-export const UNMARKED_PASSWORD_FIELD_SELECTOR = `${PASSWORD_FIELD_SELECTOR}:not([${PASSWORD_FIELD_MARKER_ATTRIBUTE}])`;
 
 export const SENSITIVE_FIELD_SELECTOR = [
   PASSWORD_FIELD_SELECTOR,
-  `input[${PASSWORD_FIELD_MARKER_ATTRIBUTE}]`,
+  `[${PASSWORD_FIELD_MARKER_ATTRIBUTE}]`,
   ...[...SENSITIVE_AUTOCOMPLETE_TOKENS].map((token) => `[autocomplete~="${token}" i]`),
 ].join(', ');
+
+export const UNMARKED_SENSITIVE_FIELD_SELECTOR = `:is(${SENSITIVE_FIELD_SELECTOR}):not([${PASSWORD_FIELD_MARKER_ATTRIBUTE}])`;
 
 export interface FieldDescriptor {
   tagName: string;
@@ -27,7 +27,7 @@ export interface FieldDescriptor {
 }
 
 export function isSensitiveFieldDescriptor(field: FieldDescriptor): boolean {
-  if (field.tagName.toLowerCase() === 'input' && (field.type?.toLowerCase() === 'password' || field.marked === true))
+  if (field.marked === true || (field.tagName.toLowerCase() === 'input' && field.type?.toLowerCase() === 'password'))
     return true;
   return (field.autocomplete ?? '')
     .toLowerCase()

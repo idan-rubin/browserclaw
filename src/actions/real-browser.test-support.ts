@@ -76,7 +76,10 @@ export interface ScratchBrowser {
 
 /** A headless BrowserClaw on a scratch profile and a non-default CDP port; retries once on a port collision. */
 export async function launchScratchBrowser(
-  limits: Pick<LaunchOptions, 'maxDownloadBytes' | 'maxTotalDownloadBytes' | 'allowedOutputRoots'> = {},
+  limits: Pick<
+    LaunchOptions,
+    'maxDownloadBytes' | 'maxTotalDownloadBytes' | 'allowedOutputRoots' | 'ssrfPolicy' | 'chromeArgs'
+  > = {},
 ): Promise<ScratchBrowser> {
   const userDataDir = await mkdtemp(join(tmpdir(), 'bc-faster-actions-'));
   let lastError: unknown;
@@ -90,7 +93,7 @@ export async function launchScratchBrowser(
         executablePath: realBrowserExecutable,
         userDataDir,
         cdpPort,
-        ssrfPolicy: { dangerouslyAllowPrivateNetwork: true },
+        ssrfPolicy: limits.ssrfPolicy ?? { dangerouslyAllowPrivateNetwork: true },
       });
       return {
         browser,

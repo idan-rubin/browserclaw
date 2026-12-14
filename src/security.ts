@@ -988,6 +988,12 @@ export async function assertBrowserNavigationAllowed(
     lookupFn?: LookupFn;
   } & BrowserNavigationPolicyOptions,
 ): Promise<void> {
+  await resolveBrowserNavigation(opts);
+}
+
+export async function resolveBrowserNavigation(
+  opts: { url: string; lookupFn?: LookupFn } & BrowserNavigationPolicyOptions,
+): Promise<PinnedHostname | undefined> {
   opts.signal?.throwIfAborted();
   const rawUrl = opts.url.trim();
   if (rawUrl === '') throw new InvalidBrowserNavigationUrlError('url is required');
@@ -1041,7 +1047,7 @@ export async function assertBrowserNavigationAllowed(
     );
   }
 
-  await resolvePinnedHostnameWithPolicy(parsed.hostname, {
+  return await resolvePinnedHostnameWithPolicy(parsed.hostname, {
     lookupFn: opts.lookupFn,
     policy: opts.ssrfPolicy,
     signal: opts.signal,
@@ -1450,20 +1456,24 @@ export async function writeViaSiblingTempPath(params: {
   targetPath: string;
   writeTemp: (tempPath: string) => Promise<void>;
 }): Promise<void> {
+  const requestedRoot = pathForWindowsFilesystem(resolvePathPreservingWindowsRoot(params.rootDir));
+  if (hasWindowsPathAlias(params.rootDir) || hasWindowsPathAlias(params.targetPath))
+    throw new Error('Output path uses a Windows filesystem namespace alias');
+  const rootDir = await realpath(requestedRoot);
+  if (rootDir !== requestedRoot && (await lstat(requestedRoot)).isSymbolicLink())
+    throw new Error('Unsafe output path: root is a symbolic link.');
+  await writeConfinedOutput({ ...params, rootDir });
+}
+
+/** The root was already authorized by resolveConfinedOutputRoot. Never rebase it on a new realpath. */
+export async function writeConfinedOutput(params: Parameters<typeof writeViaSiblingTempPath>[0]): Promise<void> {
   const assertNoAlias = (value: string): void => {
     if (hasWindowsPathAlias(value)) throw new Error('Output path uses a Windows filesystem namespace alias');
   };
   assertNoAlias(params.rootDir);
   assertNoAlias(params.targetPath);
-  let rootDir: string;
-  try {
-    rootDir = await realpath(pathForWindowsFilesystem(resolvePathPreservingWindowsRoot(params.rootDir)));
-  } catch {
-    console.warn(`[browserclaw] writeViaSiblingTempPath: rootDir realpath failed, using lexical resolve`);
-    rootDir = resolvePathPreservingWindowsRoot(params.rootDir);
-  }
-  assertNoAlias(rootDir);
-  const trustedRoots = [resolvePathPreservingWindowsRoot(params.rootDir), rootDir];
+  const rootDir = params.rootDir;
+  const trustedRoots = [rootDir];
   const assertNoForeignShare = (value: string): void => {
     if (isForeignWindowsShareOrDevicePath(value, trustedRoots))
       throw new Error('Target path is outside the allowed root');
@@ -1501,17 +1511,26 @@ export async function writeViaSiblingTempPath(params: {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
 
+  const assertParent = async (): Promise<void> => {
+    const parent = dirname(targetPath);
+    if ((await realpath(pathForWindowsFilesystem(parent))) !== parent)
+      throw new Error('Unsafe output path: parent changed outside the allowed root.');
+  };
   const tempPath = buildSiblingTempPath(targetPath);
   let renameSucceeded = false;
   try {
+    await assertParent();
     await params.writeTemp(tempPath);
+    await assertParent();
     await rename(tempPath, targetPath);
     renameSucceeded = true;
   } finally {
     if (!renameSucceeded)
-      await rm(tempPath, { force: true }).catch(() => {
-        /* noop */
-      });
+      await assertParent()
+        .then(() => rm(tempPath, { force: true }))
+        .catch(() => {
+          console.warn('[browserclaw] could not safely remove temporary output');
+        });
   }
 }
 

@@ -7,7 +7,6 @@ import {
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
   SENSITIVE_AUTOCOMPLETE_TOKENS,
   SENSITIVE_FIELD_SELECTOR,
-  UNMARKED_PASSWORD_FIELD_SELECTOR,
 } from './field-descriptor.js';
 import {
   hasFrameTopology,
@@ -138,7 +137,7 @@ function frameDocuments(tree: FrameTree, documents = new Map<string, string>()):
   return documents;
 }
 
-const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, openHosts, expectedRoots, closedRoots, ...nodes) {
+const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, expectedRoots, closedRoots, ...nodes) {
   const select = (root, selector) => (root instanceof Element ? Element : root instanceof Document ? Document : DocumentFragment)
     .prototype.querySelectorAll.call(root, selector);
   const roots = [document, ...nodes.slice(0, closedRoots)];
@@ -194,34 +193,44 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
   const observer = new MutationObserver(inspect);
   for (const root of roots) observer.observe(root, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['type', 'autocomplete', marker] });
   const fresh = [];
-  for (const root of roots) {
-    for (const field of select(root, password + ', input[' + marker + ']')) {
-      if (!known.has(field)) fresh.push(field);
-    }
-  }
-  for (const field of [...known, ...fresh]) {
+  const mark = field => {
     if (!Element.prototype.hasAttribute.call(field, marker)) Element.prototype.setAttribute.call(field, marker, '');
-  }
+  };
+  for (const field of known) mark(field);
   const values = new Set();
   const protectedNodes = new WeakSet();
   const collect = (protect) => {
-    for (const root of roots) for (const field of select(root, selector)) {
-      if (protect) {
-        for (let node = field; node; node = node.parentNode) protectedNodes.add(node);
-        for (const child of select(field, '*')) protectedNodes.add(child);
-      }
-      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
-        if (field.value) values.add(field.value);
-        if (field instanceof HTMLSelectElement) for (const option of field.selectedOptions) {
-          if (option.label) values.add(option.label);
-          if (option.value) values.add(option.value);
+    for (const root of roots) {
+      let segments = '';
+      for (const field of select(root, selector)) {
+        if (protect) {
+          if (!known.has(field)) {
+            fresh.push(field);
+            mark(field);
+          }
+          for (let node = field; node; node = node.parentNode) protectedNodes.add(node);
+          for (const child of select(field, '*')) protectedNodes.add(child);
         }
-      } else {
-        if (field.textContent) values.add(field.textContent);
-        if (field instanceof HTMLElement && field.innerText) values.add(field.innerText);
-        const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
-        while (walker.nextNode()) if (walker.currentNode.data) values.add(walker.currentNode.data);
+        if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
+          const value = field.value;
+          if (value) values.add(value);
+          if (value && value.length < 6) segments += value;
+          else if (segments) {
+            if (segments.length >= 4) values.add(segments);
+            segments = '';
+          }
+          if (field instanceof HTMLSelectElement) for (const option of field.selectedOptions) {
+            if (option.label) values.add(option.label);
+            if (option.value) values.add(option.value);
+          }
+        } else {
+          if (field.textContent) values.add(field.textContent);
+          if (field instanceof HTMLElement && field.innerText) values.add(field.innerText);
+          const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) if (walker.currentNode.data) values.add(walker.currentNode.data);
+        }
       }
+      if (segments.length >= 4) values.add(segments);
     }
   };
   collect(true);
@@ -335,7 +344,7 @@ export async function remainingFieldsEmpty(page: Page, mainGuarded: boolean, tim
           if (pending.length > expected) return false;
           if (doc !== document || !skipMain) {
             for (const field of query.call(doc,selector)) {
-              if (!Element.prototype.hasAttribute.call(field,marker) || value.call(field) !== '') return false;
+              if (field.localName !== 'input' || !Element.prototype.hasAttribute.call(field,marker) || value.call(field) !== '') return false;
             }
           }
           for (const frame of query.call(doc,'iframe')) {
@@ -479,7 +488,6 @@ async function observeFieldSensitivity<T>(
           arguments: [
             { value: SENSITIVE_FIELD_SELECTOR },
             { value: [...SENSITIVE_AUTOCOMPLETE_TOKENS] },
-            { value: UNMARKED_PASSWORD_FIELD_SELECTOR },
             { value: PASSWORD_FIELD_MARKER_ATTRIBUTE },
             { value: timeoutMs },
             { value: [...new Set(groupRoots.flatMap((root) => (root.openHost !== undefined ? [root.openHost] : [])))] },
@@ -613,7 +621,7 @@ export async function withPageFieldSensitivity<T>(
   });
 }
 
-/** Mark the page's password fields and keep them, so one stays masked after its page drops the mark and shows it. */
+/** Keep sensitive fields masked after the page changes or drops their attributes. */
 export async function rememberPasswordFields(
   page: Page,
   timeoutMs: number,

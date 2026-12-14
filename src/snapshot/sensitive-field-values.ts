@@ -7,7 +7,7 @@ import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
   SENSITIVE_FIELD_SELECTOR,
-  UNMARKED_PASSWORD_FIELD_SELECTOR,
+  UNMARKED_SENSITIVE_FIELD_SELECTOR,
   type FieldDescriptor,
 } from './field-descriptor.js';
 import type { FieldWatchHandover } from './field-watch-handover.js';
@@ -44,7 +44,7 @@ export function fieldRedactor(values: ReadonlySet<string>): (text: string) => st
     }
   }
   if (!variants.size) return (text) => text;
-  const long = [...variants].filter((value) => value.length >= 6).sort((a, b) => b.length - a.length);
+  const long = [...variants].filter((value) => value.length >= 4).sort((a, b) => b.length - a.length);
   return (text) => {
     if (!text || text === REDACTED_FIELD_VALUE) return text;
     const normalized = normalizePrintedText(text);
@@ -431,7 +431,7 @@ export async function takeRedactedAiSnapshotText(
       page,
       guarded,
       remaining(),
-      opts.sensitiveValues ? SENSITIVE_FIELD_SELECTOR : UNMARKED_PASSWORD_FIELD_SELECTOR,
+      opts.sensitiveValues ? SENSITIVE_FIELD_SELECTOR : UNMARKED_SENSITIVE_FIELD_SELECTOR,
     ))
       for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) frames.add(owner);
     if (frames.size > 0)

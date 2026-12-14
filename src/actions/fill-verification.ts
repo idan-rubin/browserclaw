@@ -3,6 +3,7 @@ import type { Frame, Page } from 'playwright-core';
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
 import { evaluateTarget, type RefTarget } from '../ref-target.js';
+import { isSensitiveFieldDescriptor } from '../snapshot/field-descriptor.js';
 import { rememberPasswordFields } from '../snapshot/sensitivity-guard.js';
 
 const VERIFY_READS = 5;
@@ -13,6 +14,7 @@ const UNVERIFIED_INPUT_TYPES = new Set(['date', 'time', 'datetime-local', 'month
 export interface FieldState {
   kind: 'input' | 'textarea' | 'contenteditable' | 'other';
   type: string;
+  autocomplete?: string | null;
   value: string;
   /** -1 when the field has no maxlength. */
   maxLength: number;
@@ -79,13 +81,20 @@ async function readFieldState(
         locator,
         (el: Element) => {
           const tag = el.tagName.toLowerCase();
+          const autocomplete = el.getAttribute('autocomplete');
           if (tag === 'input' || tag === 'textarea') {
             const field = el as HTMLInputElement | HTMLTextAreaElement;
             const type = tag === 'input' ? (field as HTMLInputElement).type.toLowerCase() : '';
-            return { kind: tag, type, value: field.value, maxLength: field.maxLength };
+            return { kind: tag, type, autocomplete, value: field.value, maxLength: field.maxLength };
           }
           if ((el as HTMLElement).isContentEditable)
-            return { kind: 'contenteditable', type: '', value: (el as HTMLElement).innerText, maxLength: -1 };
+            return {
+              kind: 'contenteditable',
+              type: '',
+              autocomplete,
+              value: (el as HTMLElement).innerText,
+              maxLength: -1,
+            };
           return { kind: 'other', type: '', value: '', maxLength: -1 };
         },
         undefined,
@@ -126,7 +135,7 @@ async function framesHolding(
   }
 }
 
-/** Read a field about to be typed into. A password field is kept first, so what is typed stays masked without its mark. */
+/** Remember sensitive fields before input handlers can change their attributes. */
 export async function readFieldBeforeEntry(
   page: Page,
   locator: RefTarget,
@@ -135,7 +144,11 @@ export async function readFieldBeforeEntry(
   signal?: AbortSignal,
 ): Promise<FieldState | undefined> {
   const state = await readFieldState(locator, deadline, label, signal);
-  if (state?.type === 'password')
+  if (
+    state?.type === 'password' ||
+    (state?.autocomplete != null &&
+      isSensitiveFieldDescriptor({ tagName: state.kind, autocomplete: state.autocomplete }))
+  )
     await raceDeadline(
       framesHolding(page, locator, deadline).then((frames) =>
         rememberPasswordFields(page, deadline.remaining(), frames),

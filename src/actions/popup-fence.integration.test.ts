@@ -17,6 +17,7 @@ import type { RunningChrome, SsrfPolicy } from '../types.js';
 import { installNavigationAuthorityFence } from './navigation-fence.js';
 import { createPageViaPlaywright, wasBrowserNavigationSourcePreservedAfterPolicyDenial } from './navigation.js';
 import { popupFenceTestHooks } from './popup-fence.js';
+import { launchScratchBrowser, type ScratchBrowser } from './real-browser.test-support.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
@@ -152,6 +153,17 @@ self.addEventListener('fetch', (event) => {
 
 describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)', { timeout: 30_000 }, () => {
   let browser: BrowserClaw;
+  let managed: BrowserClaw;
+  let control: ScratchBrowser | undefined;
+  let attached: BrowserClaw | undefined;
+  // Controls that need a wider policy cannot override a managed browser's network restrictions.
+  const useExternalBrowser = async () => {
+    control ??= await launchScratchBrowser();
+    const url = new URL(control.cdpUrl);
+    url.hostname = 'localhost';
+    attached ??= await BrowserClaw.connect(url.href, { ssrfPolicy: strict });
+    browser = attached;
+  };
   let userDataDir: string;
   let initialTab: string;
   let site: Server;
@@ -187,6 +199,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     const path = `/case-${String(pages.size)}`;
     pages.set(path, html);
     if (policy === strict) return await browser.open(`${allowed}${path}`);
+    await useExternalBrowser();
     const tab = await createPageViaPlaywright({ cdpUrl: browser.url, url: `${allowed}${path}`, ssrfPolicy: policy });
     return new CrawlPage(browser.url, tab.targetId, policy);
   };
@@ -290,6 +303,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
       noSandbox: process.platform === 'linux',
       ssrfPolicy: strict,
     });
+    managed = browser;
     initialTab = [...(await tabIds())][0] ?? '';
   }, 60_000);
   beforeEach(() => {
@@ -298,11 +312,15 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   });
   afterEach(async () => {
     warn.mockRestore();
-    for (const tab of await browser.tabs()) if (tab.targetId !== initialTab) await browser.close(tab.targetId);
+    for (const tab of await browser.tabs())
+      if (tab.targetId !== initialTab && tab.url !== 'about:blank') await browser.close(tab.targetId);
+    browser = managed;
   });
   afterAll(async () => {
     try {
-      await browser.stop();
+      await attached?.stop();
+      await control?.stop();
+      await managed.stop();
     } finally {
       rmSync(userDataDir, { recursive: true, force: true });
       await Promise.all([close(site), close(site6)]);
@@ -527,6 +545,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   });
 
   it('lets an action admit the first document under its own policy but keeps the standing policy', async () => {
+    await useExternalBrowser();
     const page = await openTab(button(`window.open('${denied}/secret-first')`));
     const playwrightPage = await page.playwrightPage();
     const failures: unknown[] = [];
@@ -575,6 +594,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   });
 
   it('control: a tab browserclaw has only read from opens tabs it does not intercept', async () => {
+    await useExternalBrowser();
     const page = await openTab('<p>first</p>');
     const playwrightPage = await (await page.playwrightPage()).context().newPage();
     pages.set('/unfenced', button(`window.open('${denied}/secret')`));
@@ -609,6 +629,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   });
 
   it('leaves a tab another client opens alone after a page asks for a tab it may not open', async () => {
+    await useExternalBrowser();
     await openTab(
       `<p>no gesture</p><script>setTimeout(() => { const a = document.createElement('a'); a.href = '${denied}/secret-noact'; document.body.append(a); a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, metaKey: true })); }, 100);</script>`,
     );
@@ -666,6 +687,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   });
 
   it('control: a fenced tab can still open a tab through an opener browserclaw has not fenced', async () => {
+    await useExternalBrowser();
     const reader = await openTab('<p>reader</p>');
     const opener = await (await reader.playwrightPage()).context().newPage();
     pages.set('/launder-opener', button(`window.open('/launder')`));

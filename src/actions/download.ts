@@ -17,7 +17,13 @@ import {
   normalizeTimeoutMs,
   bumpDownloadArmId,
 } from '../connection.js';
-import { createDownloadBudget, DownloadLimitError, type DownloadBudget } from '../download-budget.js';
+import {
+  claimDownload,
+  createDownloadBudget,
+  discardDownload,
+  DownloadLimitError,
+  type DownloadBudget,
+} from '../download-budget.js';
 import { currentDownloadProgress } from '../observation-source.js';
 import { withRefTarget } from '../ref-target.js';
 import {
@@ -26,7 +32,7 @@ import {
   assertBrowserNavigationResultAllowed,
   resolveConfinedOutputRoot,
   withBrowserNavigationPolicy,
-  writeViaSiblingTempPath,
+  writeConfinedOutput,
   sanitizeUntrustedFileName,
 } from '../security.js';
 import { ensureBrowserStagingDirectory } from '../staging-directory.js';
@@ -124,6 +130,7 @@ function createPageDownloadWaiter(
   const promise = new Promise<Download>((resolve) => {
     handler = (download: Download) => {
       if (done) return;
+      claimDownload(download);
       activeDownload = download;
       unsubscribe = currentDownloadProgress()?.subscribe((bytes) => {
         if (done || opts.cancelOnError?.() === false) return;
@@ -172,7 +179,10 @@ function createPageDownloadWaiter(
         cleanup();
       }
     },
-    cancel: cleanup,
+    cancel: () => {
+      if (!done && activeDownload && typeof activeDownload.cancel === 'function') discardDownload(activeDownload);
+      cleanup();
+    },
   };
 }
 
@@ -214,7 +224,7 @@ async function saveDownloadPayload(
   waiter: ReturnType<typeof createPageDownloadWaiter>,
 ): Promise<DownloadResult> {
   waiter.signal.throwIfAborted();
-  await writeViaSiblingTempPath({
+  await writeConfinedOutput({
     rootDir,
     targetPath: outPath,
     writeTemp: async (tempPath) => {
@@ -316,12 +326,8 @@ export function armNavigationDownloadCapture(
       }
       await assertNavigationDownloadUrlAllowed(download, navigationUrl, ssrfPolicy, cdpUrl);
       ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'downloads');
-      return await saveDownloadPayload(
-        download,
-        buildManagedDownloadPath(download.suggestedFilename() || 'download.bin'),
-        DEFAULT_DOWNLOAD_DIR,
-        waiter,
-      );
+      const path = buildManagedDownloadPath(download.suggestedFilename() || 'download.bin');
+      return await saveDownloadPayload(download, path, await resolveConfinedOutputRoot(path, {}), waiter);
     });
   return { armed: true, settle, cancel: waiter.cancel };
 }
