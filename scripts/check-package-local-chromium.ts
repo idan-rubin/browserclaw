@@ -15,6 +15,7 @@ const probe = String.raw`
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import path from 'node:path';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -52,17 +53,24 @@ childProcess.spawn = (executable) => {
   attempted.push(executable);
   throw new Error('package-discovery-probe-stopped-before-spawn');
 };
-net.createServer = () => {
-  const callbacks = new Map();
-  return {
-    once(name, callback) { callbacks.set(name, callback); return this; },
-    close(callback) { callback(); },
-    listen() { queueMicrotask(() => callbacks.get('listening')()); return this; },
-  };
-};
+const listening = new Set();
+net.createServer = () => Object.assign(new EventEmitter(), {
+  listen(port, address) {
+    this.address = () => ({ port: port || 12346, address, family: 'IPv4' });
+    listening.add(this);
+    queueMicrotask(() => this.emit('listening'));
+    return this;
+  },
+  close(callback) {
+    listening.delete(this);
+    callback?.();
+    return this;
+  },
+});
 syncBuiltinESMExports();
 await assert.rejects(library.BrowserClaw.launch({ cdpPort: 12345, userDataDir: profile }), /package-discovery-probe-stopped-before-spawn/);
 assert.deepEqual(attempted, [expected]);
+assert.equal(listening.size, 0, 'Launch failure left a server listening');
 process.stdout.write(JSON.stringify({ mode, selected: attempted[0] }));
 `;
 
