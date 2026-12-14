@@ -14,6 +14,7 @@ export interface Observation {
   kind: 'console' | 'error' | 'dialog' | 'request' | 'response';
   source: Source;
   responseSource?: Source;
+  responseIdentity?: object;
 }
 
 const context = new AsyncLocalStorage<Observation>();
@@ -26,6 +27,10 @@ export function dispatchObservation<T>(source: Observation | undefined, dispatch
 export function currentSource(kind: Observation['kind']): Source {
   const event = context.getStore();
   return event?.kind === kind ? event.source : kind === 'response' ? event?.responseSource : undefined;
+}
+
+export function currentResponseIdentity(): object | undefined {
+  return context.getStore()?.responseIdentity;
 }
 
 export function observe<T extends object>(row: T, source: Source): T {

@@ -88,8 +88,10 @@ export interface RunningChrome {
   exe: ChromeExecutable;
   /** Path to the Chrome user data directory */
   userDataDir: string;
-  /** CDP (Chrome DevTools Protocol) port number */
+  /** Port number of the authenticated CDP gateway */
   cdpPort: number;
+  /** Per-launch capability URL for the authenticated CDP gateway */
+  cdpUrl: string;
   /** Unix timestamp (ms) when the browser was started */
   startedAt: number;
   /** Milliseconds from spawn to CDP-ready */
@@ -111,7 +113,7 @@ export interface LaunchOptions {
   headless?: boolean;
   /** Path to a specific browser executable. Auto-detected if omitted. */
   executablePath?: string;
-  /** CDP port to use; launch throws if it is already in use. Default: a free port picked by the operating system */
+  /** Authenticated CDP gateway port; launch throws if it is busy. Default: a free port picked by the operating system */
   cdpPort?: number;
   /** Disable Chrome's sandbox (needed in some Docker/CI environments). Default: `false` */
   noSandbox?: boolean;
@@ -362,7 +364,7 @@ export type SnapshotScope = 'full_page' | 'viewport' | 'subtree';
 
 /** A node in the raw ARIA accessibility tree. */
 export interface AriaNode {
-  /** Ref ID for this node (e.g. `'ax1'`) */
+  /** Capture-local node ID (e.g. `'ax1'`); action methods do not accept it as a ref. */
   ref: string;
   /** ARIA role (e.g. `'button'`, `'heading'`, `'generic'`) */
   role: string;
@@ -665,6 +667,12 @@ export interface DownloadResult {
 export interface DialogOptions {
   /** Whether to accept or dismiss the dialog */
   accept: boolean;
+  /** Snapshot ref for an iframe or an element inside it. Defaults to the top-level document. */
+  frameRef?: string;
+  /** Exact dialog message expected from the armed document */
+  expectedMessage?: string;
+  /** Expected dialog type. Defaults to `'prompt'` when `promptText` is provided. */
+  expectedType?: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
   /** Text to enter in a prompt dialog */
   promptText?: string;
   /** Timeout for waiting for the dialog. Default: `120000` */
@@ -753,17 +761,25 @@ export interface GeolocationOptions {
   clear?: boolean;
 }
 
-/** HTTP credentials for authentication. */
-export interface HttpCredentials {
-  /** Username for HTTP authentication */
-  username?: string;
-  /** Password for HTTP authentication */
-  password?: string;
-  /** HTTP(S) origin allowed to receive the credentials. Defaults to the current page's web origin. */
-  origin?: string;
-  /** Clear HTTP credentials */
-  clear?: boolean;
-}
+/** HTTP credentials for authentication, or a request to clear them. */
+export type HttpCredentials =
+  | {
+      /** Username for HTTP authentication */
+      username: string;
+      /** Password for HTTP authentication */
+      password?: string;
+      /** Explicit HTTP(S) origin allowed to receive the credentials */
+      origin: string;
+      /** Set credentials */
+      clear?: false;
+    }
+  | {
+      username?: never;
+      password?: never;
+      origin?: never;
+      /** Clear HTTP credentials */
+      clear: true;
+    };
 
 // ── Context State ──
 

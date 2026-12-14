@@ -65,6 +65,23 @@ describe('assertInteractionNavigationCompletedSafely — secure by default', () 
     expect(page.url()).toBe(START_URL);
   });
 
+  it('stops an unlisted hostname before Chromium can resolve it with the gate enabled', async () => {
+    const { page, fence } = makeFencedPage();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await assertInteractionNavigationCompletedSafely({
+      action: () => Promise.resolve(),
+      cdpUrl: 'http://localhost:9222',
+      ssrfPolicy: { requireAllowlistedHostnames: true },
+      page,
+      previousUrl: START_URL,
+    });
+    expect(await fence.pauseDocument('https://rebind.attacker.invalid/secret')).toEqual({
+      continued: false,
+      errorReason: 'BlockedByClient',
+    });
+    expect(page.url()).toBe(START_URL);
+  });
+
   it('refuses a page left on a private URL at the next page lookup', async () => {
     const { page } = makeFencedPage();
     await assertInteractionNavigationCompletedSafely({

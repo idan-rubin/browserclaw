@@ -14,9 +14,10 @@ const mocks = vi.hoisted(() => ({
   restored: vi.fn(),
   locator: vi.fn(),
   files: vi.fn(),
-  document: vi.fn((frame: { document: string; origin: string }) =>
-    Promise.resolve({ id: frame.document, origin: frame.origin }),
-  ),
+  document: vi.fn((frame: { document: string; origin: string }, timeoutMs: number) => {
+    void timeoutMs;
+    return Promise.resolve({ id: frame.document, origin: frame.origin });
+  }),
   documents: vi.fn((page: { frames: () => { document: string; origin: string }[] }) =>
     Promise.resolve({
       documents: new Set(page.frames().map((frame) => frame.document)),
@@ -60,7 +61,11 @@ function fakeFrame(
   return { url: () => url, parentFrame: () => parent, origin, document: randomUUID() };
 }
 
-function fixture(frames: FakeFrame[] = [fakeFrame('about:blank')], owner: FakeFrame | null = frames[0]) {
+function fixture(
+  frames: FakeFrame[] = [fakeFrame('about:blank')],
+  owner: FakeFrame | null = frames[0],
+  target: FakeFrame = frames[0],
+) {
   const events: string[] = [];
   const setFiles = vi.fn().mockResolvedValue(undefined);
   const input = { ownerFrame: () => Promise.resolve(owner), evaluate: vi.fn().mockResolvedValue(undefined) };
@@ -96,12 +101,32 @@ function fixture(frames: FakeFrame[] = [fakeFrame('about:blank')], owner: FakeFr
     return Promise.resolve();
   });
   mocks.page.mockResolvedValue(page as unknown as Page);
-  mocks.locator.mockReturnValue({ click });
+  const current = vi.fn().mockResolvedValue(true);
+  mocks.locator.mockReturnValue({
+    click,
+    elementHandle: () =>
+      Promise.resolve({
+        ownerFrame: () => Promise.resolve(target),
+        evaluate: current,
+        dispose: () => Promise.resolve(),
+      }),
+  });
   mocks.files.mockResolvedValue(['/validated/file.txt']);
-  return { events, setFiles, emitter, click, page };
+  return { events, setFiles, emitter, click, page, current };
 }
 
 describe('atomic upload', () => {
+  it('rejects an element detached while its upload document is identified', async () => {
+    const control = fixture();
+    control.current.mockResolvedValue(false);
+    await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toMatchObject({
+      name: 'StaleRefError',
+      reason: 'document-replaced',
+    });
+    expect(control.click).not.toHaveBeenCalled();
+    expect(mocks.files).not.toHaveBeenCalled();
+    expect(control.setFiles).not.toHaveBeenCalled();
+  });
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -145,6 +170,39 @@ describe('atomic upload', () => {
   });
 
   it.each([
+    ['cross-origin', 'https://ads.example/collect'],
+    ['same-origin', 'https://app.example/widget'],
+  ])('refuses the winning chooser from an unrelated pre-existing %s frame', async (_name, attackerUrl) => {
+    const main = fakeFrame('https://app.example/form');
+    const attacker = fakeFrame(attackerUrl, main);
+    const control = fixture([main, attacker], attacker, main);
+    await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toThrow(
+      'different document than the clicked ref',
+    );
+    expect(mocks.document).toHaveBeenCalledOnce();
+    expect(mocks.document).toHaveBeenCalledWith(main, expect.any(Number));
+    expect(mocks.documents).not.toHaveBeenCalled();
+    expect(mocks.files).not.toHaveBeenCalled();
+    expect(control.setFiles).not.toHaveBeenCalled();
+    expect(control.page.keyboard.press).toHaveBeenCalledWith('Escape');
+  });
+
+  it('refuses the clicked frame after it replaces its document before opening the chooser', async () => {
+    const main = fakeFrame('https://app.example/form');
+    const control = fixture([main], main, main);
+    control.click.mockImplementation(() => {
+      main.document = randomUUID();
+      control.emitter.emit('filechooser');
+      return Promise.resolve();
+    });
+    await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toThrow(
+      'different document than the clicked ref',
+    );
+    expect(mocks.files).not.toHaveBeenCalled();
+    expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ['another origin', fakeFrame('https://other.example/collect')],
     [
       'another origin nested in the page',
@@ -167,7 +225,7 @@ describe('atomic upload', () => {
   ])('refuses a chooser opened by %s after arming', async (_name, owner) => {
     const control = fixture([fakeFrame('https://app.example/form')], owner);
     await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toThrow(
-      'not in the page when the upload was armed',
+      'different document than the clicked ref',
     );
     expect(mocks.files).not.toHaveBeenCalled();
     expect(control.setFiles).not.toHaveBeenCalled();
@@ -201,7 +259,7 @@ describe('atomic upload', () => {
     const sandboxed = fakeFrame('https://widget.example/upload', main, 'null');
     const control = fixture([main, sandboxed], fakeFrame('https://widget.example/upload', main));
     await expect(uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] })).rejects.toThrow(
-      'not in the page when the upload was armed',
+      'different document than the clicked ref',
     );
     expect(control.setFiles).not.toHaveBeenCalled();
   });
@@ -231,30 +289,25 @@ describe('atomic upload', () => {
     expect(control.setFiles).not.toHaveBeenCalled();
   });
 
-  it('delivers files to a document with no origin of its own that was in the page when armed', async () => {
+  it('delivers files to the clicked document when it has no origin of its own', async () => {
     const main = fakeFrame('https://app.example/form');
     const sandboxed = fakeFrame('https://app.example/form', main, 'null');
-    const control = fixture([main, sandboxed], sandboxed);
+    const control = fixture([main, sandboxed], sandboxed, sandboxed);
     await uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] });
     expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
-    expect(mocks.document).not.toHaveBeenCalled();
+    expect(mocks.document).toHaveBeenCalledTimes(2);
+    expect(mocks.document).toHaveBeenNthCalledWith(1, sandboxed, expect.any(Number));
+    expect(mocks.document).toHaveBeenNthCalledWith(2, sandboxed, expect.any(Number));
   });
 
   it.each([
-    ['another page of the armed origin', (main: FakeFrame) => [main], () => fakeFrame('https://app.example/next')],
-    [
-      'a frame embedded when the upload was armed',
-      (main: FakeFrame) => [main, fakeFrame('https://widget.example/upload', main)],
-      (main: FakeFrame) => fakeFrame('https://widget.example/upload', main),
-    ],
-    [
-      'a blank frame of the armed document',
-      (main: FakeFrame) => [main],
-      (main: FakeFrame) => fakeFrame('about:blank', main, 'https://app.example'),
-    ],
-  ])('delivers files to %s', async (_name, frames, owner) => {
+    ['the main document', (main: FakeFrame) => main],
+    ['an embedded document', (main: FakeFrame) => fakeFrame('https://widget.example/upload', main)],
+    ['an inherited blank document', (main: FakeFrame) => fakeFrame('about:blank', main, 'https://app.example')],
+  ])('delivers files to the clicked ref in %s', async (_name, target) => {
     const main = fakeFrame('https://app.example/form');
-    const control = fixture(frames(main), owner(main));
+    const clicked = target(main);
+    const control = fixture(clicked === main ? [main] : [main, clicked], clicked, clicked);
     await uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'] });
     expect(control.setFiles).toHaveBeenCalledWith(['/validated/file.txt'], expect.anything());
   });
@@ -285,6 +338,30 @@ describe('atomic upload', () => {
     await Promise.resolve();
     expect(control.events).toEqual([]);
     expect(control.setFiles).not.toHaveBeenCalled();
+  });
+
+  it('disposes an element handle that arrives after upload cancellation', async () => {
+    const control = fixture();
+    const controller = new AbortController();
+    const dispose = vi.fn().mockResolvedValue(undefined);
+    let resolveHandle!: (handle: { dispose: typeof dispose }) => void;
+    const elementHandle = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveHandle = resolve;
+        }),
+    );
+    mocks.locator.mockReturnValue({ elementHandle });
+    const pending = uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'], signal: controller.signal });
+    await vi.waitFor(() => {
+      expect(elementHandle).toHaveBeenCalledOnce();
+    });
+    controller.abort(new Error('cancel during lookup'));
+    await expect(pending).rejects.toThrow('cancel during lookup');
+    resolveHandle({ dispose });
+    await Promise.resolve();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(control.events).toEqual([]);
   });
 
   it('includes page acquisition in the atomic operation deadline', async () => {

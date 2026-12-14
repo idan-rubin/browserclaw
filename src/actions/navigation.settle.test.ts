@@ -161,24 +161,36 @@ describe('interaction settle', () => {
   });
 
   it("a second invocation's claim keeps the first invocation's requested navigation", async () => {
-    const { page, fence, requested } = fixture();
-    const first = timedSettle(page, () => {
-      requested();
-    });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const second = withPageNavigationRequestGuard({
-      cdpUrl: 'http://localhost:39881',
-      page,
-      ssrfPolicy: permissive,
-      action: () => Promise.resolve('second'),
-    });
-    expect(await second).toBe('second');
-    setTimeout(() => {
+    vi.useFakeTimers();
+    try {
+      const { page, fence, requested } = fixture();
+      let markStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const settled = vi.fn();
+      const first = timedSettle(page, () => {
+        requested();
+        markStarted();
+      });
+      void first.then(settled, settled);
+      await started;
+      const second = withPageNavigationRequestGuard({
+        cdpUrl: 'http://localhost:39881',
+        page,
+        ssrfPolicy: permissive,
+        action: () => Promise.resolve('second'),
+      });
+      expect(await second).toBe('second');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).not.toHaveBeenCalled();
       fence.emit('Page.frameNavigated', { frame: { id: FAKE_MAIN_FRAME_ID, url: 'http://93.184.216.34/next' } });
-    }, 80);
-    const elapsed = await first;
-    expect(elapsed).toBeGreaterThanOrEqual(90);
-    expect(elapsed).toBeLessThan(240);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledOnce();
+      await expect(first).resolves.toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('resolves when the page closes during the action', async () => {

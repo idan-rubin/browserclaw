@@ -6,11 +6,19 @@ import type { Page } from 'playwright-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as ConnectionModule from '../connection.js';
+import { StaleRefError } from '../errors.js';
 import type * as SecurityModule from '../security.js';
 import { DEFAULT_DOWNLOAD_DIR } from '../security.js';
 import type { SsrfPolicy } from '../types.js';
 
-const mocks = vi.hoisted(() => ({ page: vi.fn(), locator: vi.fn(), state: vi.fn(), lookup: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  page: vi.fn(),
+  locator: vi.fn(),
+  pinned: vi.fn(),
+  info: vi.fn(),
+  state: vi.fn(),
+  lookup: vi.fn(),
+}));
 vi.mock('node:dns/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof DnsModule>()),
   lookup: mocks.lookup,
@@ -20,7 +28,14 @@ vi.mock('../connection.js', async (importOriginal) => ({
   getPageForTargetId: mocks.page,
   getRestoredPageForTarget: mocks.page,
   resolveRefLocator: (page: unknown, ref: string) =>
-    Promise.resolve().then(() => ({ locator: mocks.locator(page, ref) as unknown })),
+    Promise.resolve().then(() => {
+      const pinned = mocks.pinned(page, ref) as unknown;
+      return {
+        locator: mocks.locator(page, ref) as unknown,
+        info: mocks.info(page, ref) as unknown,
+        ...(pinned !== undefined ? { pin: () => Promise.resolve(pinned) } : {}),
+      };
+    }),
   ensurePageState: mocks.state,
   tryTerminateExecutionForPage: vi.fn().mockResolvedValue(undefined),
 }));
@@ -28,6 +43,10 @@ vi.mock('../security.js', async (importOriginal) => ({
   ...(await importOriginal<typeof SecurityModule>()),
   resolveStrictExistingPathsWithinRoot: (opts: { requestedPaths: string[] }) =>
     Promise.resolve({ ok: true, paths: opts.requestedPaths }),
+}));
+vi.mock('./frame-origin.js', () => ({
+  frameDocument: () => Promise.resolve({ id: 'document', origin: 'null' }),
+  pageDocuments: () => Promise.resolve({ documents: new Set(['document']), origins: new Set<string>() }),
 }));
 
 import { downloadViaPlaywright, waitForDownloadViaPlaywright } from './download.js';
@@ -51,6 +70,8 @@ import { waitForViaPlaywright } from './wait.js';
 
 beforeEach(() => {
   mocks.lookup.mockReset().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+  mocks.pinned.mockReset().mockReturnValue(undefined);
+  mocks.info.mockReset().mockReturnValue(undefined);
 });
 
 function fixture(
@@ -91,7 +112,12 @@ function fixture(
     waitFor: vi.fn().mockResolvedValue(undefined),
     evaluate: dispatch,
     setInputFiles: dispatch,
-    elementHandle: () => Promise.resolve(null),
+    elementHandle: () =>
+      Promise.resolve({
+        ownerFrame: () => Promise.resolve(frame),
+        evaluate: () => Promise.resolve(true),
+        dispose: () => Promise.resolve(),
+      }),
     click: chooserOnly ? () => Promise.resolve() : dispatch,
     dblclick: dispatch,
     fill: dispatch,
@@ -110,7 +136,102 @@ function fixture(
   return { page, locator, fence, sent, preserved, dispatch };
 }
 
-const options = (ssrfPolicy?: SsrfPolicy) => ({ cdpUrl: 'http://localhost:9222', targetId: 'target', ssrfPolicy });
+const options = (ssrfPolicy?: SsrfPolicy) => ({
+  cdpUrl: 'http://localhost:9222',
+  targetId: 'target',
+  ssrfPolicy,
+});
+
+describe('fallback role click identity', () => {
+  function pinnedTarget() {
+    let current = true;
+    let checked = false;
+    const stale = new StaleRefError('e1', undefined, 'document-replaced');
+    const element = {
+      hover: vi.fn().mockResolvedValue(undefined),
+      click: vi.fn(() => {
+        checked = true;
+        return Promise.resolve();
+      }),
+      dblclick: vi.fn().mockResolvedValue(undefined),
+      evaluate: vi.fn().mockImplementation(() => Promise.resolve(checked ? 'true' : 'false')),
+    };
+    const pinned = {
+      element,
+      assertCurrent: vi.fn(() => (current ? Promise.resolve() : Promise.reject(stale))),
+      dispose: vi.fn().mockResolvedValue(undefined),
+    };
+    mocks.pinned.mockReturnValue(pinned);
+    return {
+      element,
+      pinned,
+      replaceDocument: () => {
+        current = false;
+      },
+    };
+  }
+
+  it('rejects hover navigation before a delayed click reaches the replacement document', async () => {
+    const { locator } = fixture();
+    const target = pinnedTarget();
+    target.element.hover.mockImplementationOnce(() => {
+      target.replaceDocument();
+      return Promise.resolve();
+    });
+    await expect(
+      clickViaPlaywright({
+        ...options({ dangerouslyAllowPrivateNetwork: true }),
+        ref: 'e1',
+        delayMs: 1,
+      }),
+    ).rejects.toMatchObject({ name: 'StaleRefError', reason: 'document-replaced' });
+    expect(target.element.click).not.toHaveBeenCalled();
+    expect(locator.click).not.toHaveBeenCalled();
+    expect(target.pinned.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('converts a navigation during pinned click retries to a stale ref without using the lazy locator', async () => {
+    const { locator } = fixture();
+    const target = pinnedTarget();
+    target.element.click.mockImplementationOnce(() => {
+      target.replaceDocument();
+      return Promise.reject(new Error('element detached during retry'));
+    });
+    await expect(
+      clickViaPlaywright({ ...options({ dangerouslyAllowPrivateNetwork: true }), ref: 'e1' }),
+    ).rejects.toMatchObject({ name: 'StaleRefError', reason: 'document-replaced' });
+    expect(locator.click).not.toHaveBeenCalled();
+    expect(target.pinned.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('keeps stable checkable fallback controls on the pinned element', async () => {
+    const { locator } = fixture();
+    const target = pinnedTarget();
+    mocks.info.mockReturnValue({ role: 'checkbox', name: 'Remember me' });
+    await clickViaPlaywright({ ...options({ dangerouslyAllowPrivateNetwork: true }), ref: 'e1' });
+    expect(target.element.click).toHaveBeenCalledOnce();
+    expect(target.element.evaluate).toHaveBeenCalledTimes(2);
+    expect(locator.click).not.toHaveBeenCalled();
+    expect(locator.evaluate).not.toHaveBeenCalled();
+    expect(target.pinned.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('reports a stale pinned ref before the checkable JavaScript fallback', async () => {
+    const { locator } = fixture();
+    const target = pinnedTarget();
+    mocks.info.mockReturnValue({ role: 'checkbox', name: 'Remember me' });
+    target.element.click.mockResolvedValue(undefined);
+    target.pinned.assertCurrent
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new StaleRefError('e1', undefined, 'document-replaced'));
+    await expect(
+      clickViaPlaywright({ ...options({ dangerouslyAllowPrivateNetwork: true }), ref: 'e1' }),
+    ).rejects.toMatchObject({ name: 'StaleRefError', reason: 'document-replaced' });
+    expect(target.element.evaluate).toHaveBeenCalledTimes(11);
+    expect(locator.evaluate).not.toHaveBeenCalled();
+    expect(target.pinned.dispose).toHaveBeenCalledOnce();
+  });
+});
 
 describe('drag cleanup', () => {
   const drag = () => dragViaPlaywright({ ...options(), startRef: 'e1', endRef: 'e2' });

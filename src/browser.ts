@@ -355,6 +355,7 @@ export class CrawlPage {
    *
    * Unlike `snapshot()`, this returns structured node data rather than
    * an AI-readable text tree. Useful for programmatic accessibility analysis.
+   * Node `axN` IDs are capture-local labels and are not accepted by action methods.
    *
    * @param opts - Options (limit: max nodes to return, default 500)
    * @returns Array of accessibility tree nodes
@@ -865,7 +866,7 @@ export class CrawlPage {
 
   /**
    * Click a ref and complete its file chooser as one operation.
-   * Throws without sending files when the chooser is opened by a document whose origin was not in the page before the click.
+   * Throws without sending files when the chooser is not opened by the exact frame and document containing the clicked ref.
    */
   async upload(ref: string, paths: string[], opts?: UploadOptions): Promise<void> {
     assertKnownOptions('page.upload', ref, paths, opts);
@@ -884,7 +885,8 @@ export class CrawlPage {
    * returns immediately once the arm is registered. The dialog is handled in
    * the background when it fires.
    *
-   * Call this BEFORE triggering the action that opens the dialog.
+   * Call this BEFORE triggering the action that opens the dialog. The arm applies
+   * to the current top-level document unless `frameRef` selects an iframe.
    *
    * @param opts - Dialog options (accept/dismiss, prompt text, timeout)
    *
@@ -900,6 +902,9 @@ export class CrawlPage {
       cdpUrl: this.cdpUrl,
       targetId: this._targetId,
       accept: opts.accept,
+      frameRef: opts.frameRef,
+      expectedMessage: opts.expectedMessage,
+      expectedType: opts.expectedType,
       promptText: opts.promptText,
       timeoutMs: opts.timeoutMs,
       ssrfPolicy: this.ssrfPolicy,
@@ -1801,7 +1806,7 @@ export class CrawlPage {
   /**
    * Set HTTP authentication credentials for one HTTP(S) origin in this browser context.
    *
-   * @param opts - Username and password, optionally with an explicit origin. On a blank tab, supply the origin. Use `{ clear: true }` to remove the context credentials.
+   * @param opts - Username, password, and the explicit HTTP(S) origin allowed to receive them. Use `{ clear: true }` to remove the context credentials.
    */
   async setHttpCredentials(opts: HttpCredentials): Promise<void> {
     assertKnownOptions('page.setHttpCredentials', opts);
@@ -2266,7 +2271,7 @@ export class BrowserClaw {
     const chrome = await launchChrome(opts);
     let releaseConnectionOnLaunchFailure: (() => Promise<boolean>) | undefined;
     try {
-      const cdpUrl = `http://127.0.0.1:${String(chrome.cdpPort)}`;
+      const cdpUrl = chrome.cdpUrl;
       const lease = acquireBrowserConnectionLease(cdpUrl, {});
       releaseConnectionOnLaunchFailure = lease.release;
       // Once the launched browser is gone, its port can belong to any other local process.

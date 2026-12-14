@@ -96,14 +96,13 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
     expect(Date.now() - start).toBeLessThan(1000);
   });
 
-  it('resolves raw ARIA refs and invalidates them on same-URL document replacement', async () => {
+  it('returns capture-local raw ARIA refs that actions reject', async () => {
     await page.setContent('<button>Native</button>');
     const result = await snapshotAria({ cdpUrl: 'test' });
     const node = result.nodes.find((entry) => entry.name === 'Native' && entry.role === 'button');
     expect(node).toBeDefined();
-    expect(await (await locate(node?.ref ?? '')).innerText()).toBe('Native');
-    await page.reload();
-    await expect(locate(node?.ref ?? '')).rejects.toMatchObject({ name: 'StaleRefError', reason: 'document-replaced' });
+    expect(node?.ref).toMatch(/^ax\d+$/);
+    await expect(locate(node?.ref ?? '')).rejects.toMatchObject({ name: 'StaleRefError', reason: 'unknown' });
   });
 
   it('preserves enrichment and applies the final budget to both native and AI output', async () => {

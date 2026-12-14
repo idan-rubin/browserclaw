@@ -10,6 +10,7 @@ interface FrameTreeNode {
 }
 
 export interface LoadedDocument {
+  frameId: string;
   /** The browser's id for this load of the document. A move within the document keeps it. */
   id: string;
   /** `'null'` when the origin is opaque or cannot be read. A frame's URL cannot tell. */
@@ -115,7 +116,11 @@ export async function frameDocument(frame: Frame, timeoutMs: number): Promise<Lo
             returnByValue: true,
           });
           if ((await root.getAttribute(attribute, { timeout: timeoutMs })) === token)
-            return { id: node.frame.loaderId, origin: typeof result.value === 'string' ? result.value : 'null' };
+            return {
+              frameId: node.frame.id,
+              id: node.frame.loaderId,
+              origin: typeof result.value === 'string' ? result.value : 'null',
+            };
         } finally {
           await session.send('Runtime.callFunctionOn', {
             executionContextId,

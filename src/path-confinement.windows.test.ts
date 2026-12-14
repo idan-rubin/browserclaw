@@ -20,6 +20,7 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
 import { pathForWindowsFilesystem } from './file-safety.js';
 import {
   assertSafeOutputPath,
+  resolveConfinedOutputRoot,
   resolveExistingPathsWithinRoot,
   resolvePathWithinRoot,
   resolveStrictExistingPathsWithinRoot,
@@ -203,7 +204,7 @@ describe('assertSafeOutputPath with allowedRoots (platform-mocked)', () => {
 
   beforeEach(() => {
     vi.mocked(lstat).mockImplementation(((value: string) => {
-      if (value === allowedRoot || value === shareRoot) {
+      if (value === allowedRoot || value === shareRoot || value === `${allowedRoot}\\inner`) {
         return Promise.resolve({ isDirectory: () => true, isSymbolicLink: () => false });
       }
       return Promise.reject(Object.assign(new Error('missing'), { code: 'ENOENT' }));
@@ -239,9 +240,92 @@ describe('assertSafeOutputPath with allowedRoots (platform-mocked)', () => {
     await expect(assertSafeOutputPath(`${shareRoot}\\invoice.pdf`, [allowedRoot])).resolves.toBe(shareRoot);
   });
 
-  it('still rejects a local output outside every allowed root (control)', async () => {
+  it('rejects a local output outside every allowed root before probing it', async () => {
     await expect(assertSafeOutputPath('C:\\elsewhere\\invoice.pdf', [allowedRoot])).rejects.toThrow(
       'outside allowed directories',
     );
+    const probed = [...vi.mocked(realpath).mock.calls, ...vi.mocked(lstat).mock.calls].map(([value]) => value);
+    expect(probed.length).toBeGreaterThan(0);
+    expect(probed.every((value) => value === allowedRoot)).toBe(true);
+  });
+
+  it('rejects a local output with no allowed roots before probing it', async () => {
+    await expect(assertSafeOutputPath('C:\\elsewhere\\invoice.pdf', [])).rejects.toThrow('outside allowed directories');
+    expect(realpath).not.toHaveBeenCalled();
+    expect(lstat).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '\\\\203.0.113.5\\share\\out',
+    '\\\\203.0.113.5@SSL\\DavWWWRoot\\out',
+    '\\\\?\\UNC\\203.0.113.5\\share\\out',
+    '\\\\.\\pipe\\out',
+    '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\out',
+  ])('rejects per-call root %s without probing it', async (root) => {
+    await expect(
+      resolveConfinedOutputRoot(`${allowedRoot}\\invoice.pdf`, {
+        outputRoots: [allowedRoot],
+        allowedOutputRoots: [root],
+      }),
+    ).rejects.toThrow('outside allowed directories');
+    const probed = [...vi.mocked(realpath).mock.calls, ...vi.mocked(lstat).mock.calls].map(([value]) => value);
+    expect(probed).not.toContain(win32.resolve(root));
+  });
+
+  it('probes only a matching local per-call root when invalid roots are also supplied', async () => {
+    const innerRoot = `${allowedRoot}\\inner`;
+    const rejectedRoots = [
+      '\\\\203.0.113.5\\share\\out',
+      '\\\\203.0.113.6@SSL\\DavWWWRoot\\out',
+      '\\\\.\\pipe\\out',
+      'C:\\unrelated',
+    ];
+    await expect(
+      resolveConfinedOutputRoot(`${innerRoot}\\invoice.pdf`, {
+        outputRoots: [allowedRoot],
+        allowedOutputRoots: [...rejectedRoots, innerRoot],
+      }),
+    ).resolves.toBe(allowedRoot);
+    const probed = [...vi.mocked(realpath).mock.calls, ...vi.mocked(lstat).mock.calls].map(([value]) => value);
+    for (const root of rejectedRoots) expect(probed).not.toContain(win32.resolve(root));
+    expect(lstat).toHaveBeenCalledWith(innerRoot);
+  });
+
+  it('keeps per-call narrowing on the configured UNC share available (control)', async () => {
+    const innerRoot = `${shareRoot}\\inner`;
+    vi.mocked(lstat).mockImplementation(((value: string) => {
+      if (value === shareRoot || value === innerRoot) {
+        return Promise.resolve({ isDirectory: () => true, isSymbolicLink: () => false });
+      }
+      return Promise.reject(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    }) as typeof lstat);
+    await expect(
+      resolveConfinedOutputRoot(`${innerRoot}\\invoice.pdf`, {
+        outputRoots: [shareRoot],
+        allowedOutputRoots: [innerRoot],
+      }),
+    ).resolves.toBe(shareRoot);
+  });
+
+  it.each([
+    [allowedRoot, shareRoot],
+    [shareRoot, allowedRoot],
+  ])('accepts equivalent configured and canonical spellings for %s narrowed by %s', async (targetRoot, narrowRoot) => {
+    vi.mocked(lstat).mockImplementation(((value: string) => {
+      if ([allowedRoot, shareRoot, `${allowedRoot}\\inner`, `${shareRoot}\\inner`].includes(value)) {
+        return Promise.resolve({ isDirectory: () => true, isSymbolicLink: () => false });
+      }
+      return Promise.reject(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    }) as typeof lstat);
+    vi.mocked(realpath).mockImplementation(((value: string) =>
+      Promise.resolve(
+        value.startsWith(allowedRoot) ? `${shareRoot}${value.slice(allowedRoot.length)}` : value,
+      )) as typeof realpath);
+    await expect(
+      resolveConfinedOutputRoot(`${targetRoot}\\inner\\invoice.pdf`, {
+        outputRoots: [allowedRoot],
+        allowedOutputRoots: [`${narrowRoot}\\inner`],
+      }),
+    ).resolves.toBe(shareRoot);
   });
 });

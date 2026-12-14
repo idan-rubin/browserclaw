@@ -71,7 +71,7 @@ function mockFailingLookup(): LookupFn {
   return (() => Promise.reject(new Error('DNS resolution failed'))) as unknown as LookupFn;
 }
 
-const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'] as const;
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'] as const;
 
 /** Run a callback with all proxy env vars temporarily cleared */
 async function withoutProxyEnv(fn: () => Promise<void>): Promise<void> {
@@ -654,7 +654,7 @@ describe('security.ts', () => {
           assertBrowserNavigationAllowed({
             url: 'https://playwright.dev',
             lookupFn: mockPublicLookup(),
-            ssrfPolicy: { ...STRICT_POLICY, allowedHostnames: ['playwright.dev'] },
+            ssrfPolicy: { ...STRICT_POLICY, hostnameAllowlist: ['playwright.dev'] },
           }),
         ).resolves.toBeUndefined();
       });
@@ -675,21 +675,23 @@ describe('security.ts', () => {
         assertBrowserNavigationAllowed({
           url: 'https://evil.com',
           lookupFn: mockLoopbackLookup(),
-          ssrfPolicy: STRICT_POLICY,
+          ssrfPolicy: { ...STRICT_POLICY, hostnameAllowlist: ['evil.com'] },
         }),
       ).rejects.toThrow(InvalidBrowserNavigationUrlError);
     });
 
     describe('requireAllowlistedHostnames — IP-literal / allow-list gate', () => {
-      it('blocks a plain hostname that is neither IP-literal nor allow-listed', async () => {
+      it('blocks an unlisted hostname before DNS when the gate is enabled', async () => {
         await withoutProxyEnv(async () => {
+          const lookup = vi.fn(mockPublicLookup());
           await expect(
             assertBrowserNavigationAllowed({
               url: 'https://example.com',
-              lookupFn: mockPublicLookup(),
+              lookupFn: lookup as unknown as LookupFn,
               ssrfPolicy: GATED_POLICY,
             }),
           ).rejects.toThrow('requires an IP-literal URL or an allow-listed hostname');
+          expect(lookup).not.toHaveBeenCalled();
         });
       });
 
@@ -784,37 +786,24 @@ describe('security.ts', () => {
         });
       });
 
-      it('does not fire without a policy (default secure-by-default resolve still applies)', async () => {
-        await withoutProxyEnv(async () => {
-          await expect(
-            assertBrowserNavigationAllowed({ url: 'https://example.com', lookupFn: mockPublicLookup() }),
-          ).resolves.toBeUndefined();
-        });
-      });
-
-      it('does not fire under an explicit dangerouslyAllowPrivateNetwork: false without the flag', async () => {
-        await withoutProxyEnv(async () => {
-          await expect(
-            assertBrowserNavigationAllowed({
-              url: 'https://example.com',
-              lookupFn: mockPublicLookup(),
-              ssrfPolicy: STRICT_POLICY,
-            }),
-          ).resolves.toBeUndefined();
-        });
-      });
-
-      it('does not fire when the policy only lists other hostnames', async () => {
-        await withoutProxyEnv(async () => {
-          await expect(
-            assertBrowserNavigationAllowed({
-              url: 'https://example.com',
-              lookupFn: mockPublicLookup(),
-              ssrfPolicy: { allowedHostnames: ['other.com'] },
-            }),
-          ).resolves.toBeUndefined();
-        });
-      });
+      it.each([undefined, STRICT_POLICY, { allowedHostnames: ['other.com'] }, { requireAllowlistedHostnames: false }])(
+        'accepts public DNS and rejects private DNS without the opt-in gate (%j)',
+        async (ssrfPolicy) => {
+          await withoutProxyEnv(async () => {
+            const opts = { url: 'https://example.com', ssrfPolicy };
+            await expect(
+              assertBrowserNavigationAllowed({ ...opts, lookupFn: mockPublicLookup() }),
+            ).resolves.toBeUndefined();
+            await expect(
+              assertBrowserNavigationAllowed({
+                url: 'https://private.example.com',
+                ssrfPolicy,
+                lookupFn: mockPrivateLookup(),
+              }),
+            ).rejects.toThrow('internal/loopback address blocked');
+          });
+        },
+      );
     });
 
     describe('proxy-routed browser fail-close', () => {
@@ -861,7 +850,7 @@ describe('security.ts', () => {
         assertBrowserNavigationAllowed({
           url: 'https://nonexistent.invalid',
           lookupFn: mockFailingLookup(),
-          ssrfPolicy: STRICT_POLICY,
+          ssrfPolicy: { ...STRICT_POLICY, hostnameAllowlist: ['nonexistent.invalid'] },
         }),
       ).rejects.toThrow(InvalidBrowserNavigationUrlError);
     });
@@ -1458,22 +1447,24 @@ describe('security.ts', () => {
     });
 
     it('fails closed for a proxy-routed browser under a strict policy', async () => {
-      const chain = { url: () => 'http://93.184.216.34/final', redirectedFrom: () => null };
-      await expect(
-        assertBrowserNavigationRedirectChainAllowed({
-          request: chain,
-          lookupFn: mockPublicLookup(),
-          ssrfPolicy: STRICT_POLICY,
-        }),
-      ).resolves.toBeUndefined();
-      await expect(
-        assertBrowserNavigationRedirectChainAllowed({
-          request: chain,
-          lookupFn: mockPublicLookup(),
-          ssrfPolicy: STRICT_POLICY,
-          browserProxyMode: 'explicit-browser-proxy',
-        }),
-      ).rejects.toThrow(/proxy-routed/);
+      await withoutProxyEnv(async () => {
+        const chain = { url: () => 'http://93.184.216.34/final', redirectedFrom: () => null };
+        await expect(
+          assertBrowserNavigationRedirectChainAllowed({
+            request: chain,
+            lookupFn: mockPublicLookup(),
+            ssrfPolicy: STRICT_POLICY,
+          }),
+        ).resolves.toBeUndefined();
+        await expect(
+          assertBrowserNavigationRedirectChainAllowed({
+            request: chain,
+            lookupFn: mockPublicLookup(),
+            ssrfPolicy: STRICT_POLICY,
+            browserProxyMode: 'explicit-browser-proxy',
+          }),
+        ).rejects.toThrow(/proxy-routed/);
+      });
     });
 
     it('should block if any URL in redirect chain is private', async () => {
@@ -1707,6 +1698,24 @@ describe('security.ts', () => {
       );
     });
 
+    it('rejects outside paths uniformly regardless of parent and leaf metadata', async () => {
+      const regularPath = join(outsideDir, 'regular.txt');
+      const symlinkPath = join(outsideDir, 'linked.txt');
+      await writeFile(regularPath, 'data');
+      await symlink(regularPath, symlinkPath);
+      const outputRoots = [tempRoot];
+      for (const path of [
+        regularPath,
+        join(outsideDir, 'missing.txt'),
+        join(outsideDir, 'missing-parent', 'file.txt'),
+        symlinkPath,
+      ]) {
+        await expect(resolveConfinedOutputRoot(path, { outputRoots })).rejects.toThrow(
+          /outside allowed directories.*allowedOutputRoots/,
+        );
+      }
+    });
+
     it('allows nothing when the configured list is empty', async () => {
       await expect(resolveConfinedOutputRoot(join(tempRoot, 'file.txt'), { outputRoots: [] })).rejects.toThrow(
         'outside allowed directories',
@@ -1732,6 +1741,38 @@ describe('security.ts', () => {
       await expect(
         resolveConfinedOutputRoot(join(outsideDir, 'file.txt'), { outputRoots, allowedOutputRoots: [outsideDir] }),
       ).rejects.toThrow('outside allowed directories');
+    });
+
+    it('continues to a valid narrowing root after rejecting a symlink root', async () => {
+      const inner = join(tempRoot, 'inner');
+      const alias = join(tempRoot, 'alias');
+      await mkdir(inner);
+      await symlink(inner, alias);
+      await expect(
+        resolveConfinedOutputRoot(join(alias, 'file.txt'), {
+          outputRoots: [tempRoot],
+          allowedOutputRoots: [alias, tempRoot],
+        }),
+      ).resolves.toBe(tempRoot);
+    });
+
+    it('accepts narrowing through either spelling of a configured root with an aliased parent', async () => {
+      const physical = join(tempRoot, 'physical');
+      const physicalRoot = join(physical, 'out');
+      const alias = join(tempRoot, 'alias');
+      const aliasedRoot = join(alias, 'out');
+      await mkdir(join(physicalRoot, 'inner'), { recursive: true });
+      await symlink(physical, alias);
+      for (const targetRoot of [physicalRoot, aliasedRoot]) {
+        for (const narrowingRoot of [physicalRoot, aliasedRoot]) {
+          await expect(
+            resolveConfinedOutputRoot(join(targetRoot, 'inner', 'file.txt'), {
+              outputRoots: [aliasedRoot],
+              allowedOutputRoots: [join(narrowingRoot, 'inner')],
+            }),
+          ).resolves.toBe(physicalRoot);
+        }
+      }
     });
 
     it('rejects a path that leaves the root through a symlinked directory', async () => {

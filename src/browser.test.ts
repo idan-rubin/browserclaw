@@ -8,6 +8,7 @@ import type * as ScreenshotModule from './capture/screenshot.js';
 import type * as ChromeModule from './chrome-launcher.js';
 import type * as ConnectionModule from './connection.js';
 import { BrowserTabNotFoundError } from './errors.js';
+import type { HttpCredentials } from './types.js';
 
 const {
   mockCloseAdapter,
@@ -80,18 +81,18 @@ vi.mock('./chrome-launcher.js', async (importOriginal) => ({
 
 const { CrawlPage, BrowserClaw } = await import('./browser.js');
 
-it('installs HTTP credentials for the selected web origin and accepts an explicit origin on a blank tab', async () => {
-  let currentUrl = 'https://example.test:8443/settings?view=summary';
+it('requires an explicit HTTP credential origin and never derives it from the selected page', async () => {
   const setHTTPCredentials = vi.fn().mockResolvedValue(undefined);
-  const page = { on: vi.fn(), url: () => currentUrl, context: () => ({ setHTTPCredentials }) } as unknown as Page;
+  const page = { on: vi.fn(), context: () => ({ setHTTPCredentials }) } as unknown as Page;
   mockGetPageForTargetId.mockResolvedValue(page);
   const handle = new CrawlPage('http://localhost:9222', 'T1');
-  const credentials = { username: 'test', password: 'fixture' };
+  const credentials = { username: 'test', password: 'fixture', origin: 'https://example.test:8443' };
 
   await handle.setHttpCredentials(credentials);
-  expect(setHTTPCredentials).toHaveBeenLastCalledWith({ ...credentials, origin: 'https://example.test:8443' });
-  currentUrl = 'about:blank';
-  await expect(handle.setHttpCredentials(credentials)).rejects.toThrow('HTTP(S) origin');
+  expect(setHTTPCredentials).toHaveBeenLastCalledWith(credentials);
+  await expect(
+    handle.setHttpCredentials({ username: 'test', password: 'fixture' } as unknown as HttpCredentials),
+  ).rejects.toThrow('explicit HTTP(S) origin');
   for (const origin of ['', 'file:///tmp/example', 'https://user@example.test', 'https://example.test/private']) {
     await expect(handle.setHttpCredentials({ ...credentials, origin })).rejects.toThrow('HTTP(S) origin');
   }
@@ -148,7 +149,12 @@ it('preserves a permissive handle policy through storage, activity, and emulatio
 });
 
 function launchedChrome(exitCode: number | null = null) {
-  return { cdpPort: 9222, launchMs: 1, proc: Object.assign(new EventEmitter(), { exitCode, signalCode: null }) };
+  return {
+    cdpPort: 9222,
+    cdpUrl: 'http://127.0.0.1:9222/capability',
+    launchMs: 1,
+    proc: Object.assign(new EventEmitter(), { exitCode, signalCode: null }),
+  };
 }
 
 it('stops owned Chrome even when closing its adapter fails', async () => {

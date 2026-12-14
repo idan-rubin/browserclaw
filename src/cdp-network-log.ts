@@ -2,17 +2,67 @@ import type { Browser } from 'playwright-core';
 
 import type { FrameTree } from './cdp-history.js';
 import { observe, PageSources, SessionSources, type Observation } from './observation-source.js';
+import { RESPONSE_BODY_MAX_BYTES, ResponseBodyDecoder } from './response-body.js';
 import type { ActionPopup, NetworkRequest, PageState } from './types.js';
 import { truncateUtf16Safe } from './utf16.js';
+
+type SendCdpCommand = (
+  method: string,
+  params: Record<string, unknown>,
+  sessionId: string,
+  signal?: AbortSignal,
+) => Promise<Record<string, unknown>>;
+
+interface ResponseBodyCaptureOptions {
+  maxChars?: number;
+  matches: (request: { method: string; url: string }) => boolean;
+}
+
+interface PendingBodyCapture {
+  decoder: ResponseBodyDecoder;
+  log: TargetLog;
+  matches: ResponseBodyCaptureOptions['matches'];
+  reject: (error: Error) => void;
+  resolve: (result: { body: string; truncated: boolean }) => void;
+  settled: boolean;
+  stream?: ResponseBodyStream;
+  request?: InFlightRequest;
+}
+
+interface ResponseBodyStream {
+  captures: Set<PendingBodyCapture>;
+  controller: AbortController;
+  completedBodyAllowed: boolean;
+  completedBeforeStreaming: boolean;
+  finished: boolean;
+  queued: string[];
+  queuedChars: number;
+  queuedTruncated: boolean;
+  ready: boolean;
+  readingCompletedBody: boolean;
+  request: InFlightRequest;
+  requestId: string;
+  sessionId: string;
+}
+
+export interface ResponseBodyCapture {
+  result: Promise<{ body: string; truncated: boolean }>;
+  matchesResponse: (identity: object | undefined) => boolean;
+  cancel: () => void;
+}
 
 interface InFlightRequest {
   method: string;
   url: string;
   resourceType: string;
+  preflight: boolean;
   sessionId: string;
   frameId?: string;
   loaderId?: string;
   startedAt: number;
+  servedFromCache?: boolean;
+  receivedBytes: number | undefined;
+  sawDecodedBytes: boolean;
 }
 
 interface PopupRecord extends ActionPopup {
@@ -45,15 +95,66 @@ interface TargetLog {
   pendingOpens: PendingPopup[];
   dispositions: PendingPopup[];
   possibleOpeners?: { targetId: string; intent: PendingPopup }[];
+  responseBodyCaptures: Set<PendingBodyCapture>;
+  responseBodyStreams: Map<InFlightRequest, ResponseBodyStream>;
+  send?: SendCdpCommand;
 }
 
 const MAX_IN_FLIGHT = 1000;
 const MAX_POPUPS = 20;
+const MAX_QUEUED_BASE64_CHARS = Math.ceil(RESPONSE_BODY_MAX_BYTES / 3) * 4;
 // A popup's attach trails its windowOpen by a few milliseconds; anything older is not that popup.
 const POPUP_PAIRING_WINDOW_MS = 1000;
 
 const pendingByState = new WeakMap<PageState, Map<string, NetworkRequest>>();
 const logByState = new WeakMap<PageState, { log: TargetLog; isOpen: (targetId: string) => boolean }>();
+
+function settleBodyCapture(
+  capture: PendingBodyCapture,
+  result?: { body: string; truncated: boolean },
+  error?: Error,
+): void {
+  if (capture.settled) return;
+  capture.settled = true;
+  capture.log.responseBodyCaptures.delete(capture);
+  capture.stream?.captures.delete(capture);
+  if (error) capture.reject(error);
+  else if (result) capture.resolve(result);
+}
+
+export function streamResponseBodyForState(
+  state: PageState,
+  opts: ResponseBodyCaptureOptions,
+): ResponseBodyCapture | undefined {
+  const log = logByState.get(state)?.log;
+  if (!log?.send) return undefined;
+  let resolve!: (result: { body: string; truncated: boolean }) => void;
+  let reject!: (error: Error) => void;
+  const result = new Promise<{ body: string; truncated: boolean }>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  void result.catch(() => undefined);
+  const capture: PendingBodyCapture = {
+    decoder: new ResponseBodyDecoder(opts.maxChars),
+    log,
+    matches: opts.matches,
+    reject,
+    resolve,
+    settled: false,
+  };
+  log.responseBodyCaptures.add(capture);
+  return {
+    result,
+    matchesResponse: (identity) => identity !== undefined && capture.request === identity,
+    cancel: () => {
+      settleBodyCapture(capture, undefined, new Error('Response body capture cancelled.'));
+      const stream = capture.stream;
+      if (stream?.captures.size === 0 && log.responseBodyStreams.get(stream.request) === stream)
+        releaseResponseBodyStream(log, stream);
+    },
+  };
+}
 
 export function documentReader(state: PageState | undefined):
   | {
@@ -211,6 +312,219 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
+function releaseResponseBodyStream(log: TargetLog, stream: ResponseBodyStream): void {
+  if (log.responseBodyStreams.get(stream.request) === stream) log.responseBodyStreams.delete(stream.request);
+  stream.queued.length = 0;
+  stream.queuedChars = 0;
+  stream.controller.abort();
+}
+
+function failResponseBodyStream(log: TargetLog, stream: ResponseBodyStream, error: Error): void {
+  releaseResponseBodyStream(log, stream);
+  for (const capture of [...stream.captures]) settleBodyCapture(capture, undefined, error);
+}
+
+function readCompletedResponseBody(log: TargetLog, stream: ResponseBodyStream): void {
+  if (!stream.finished || !stream.completedBeforeStreaming || stream.readingCompletedBody) return;
+  const send = log.send;
+  const bytes = stream.request.receivedBytes;
+  if (!send || !stream.completedBodyAllowed || !stream.request.sawDecodedBytes || bytes === undefined) {
+    failResponseBodyStream(log, stream, new Error('Completed response body has no verifiable decoded size.'));
+    return;
+  }
+  for (const capture of [...stream.captures])
+    if (bytes > capture.decoder.maxBytes)
+      settleBodyCapture(capture, undefined, new Error('Completed response body exceeds the capture byte limit.'));
+  if (stream.captures.size === 0) {
+    releaseResponseBodyStream(log, stream);
+    return;
+  }
+  stream.readingCompletedBody = true;
+  // A disk hit can have zero transferred bytes, so only use measured decoded bytes.
+  void send('Network.getResponseBody', { requestId: stream.requestId }, stream.sessionId, stream.controller.signal)
+    .then((reply) => {
+      if (log.responseBodyStreams.get(stream.request) !== stream) return;
+      if (
+        typeof reply.body !== 'string' ||
+        typeof reply.base64Encoded !== 'boolean' ||
+        Buffer.byteLength(reply.body, reply.base64Encoded ? 'base64' : 'utf8') !== bytes
+      ) {
+        failResponseBodyStream(log, stream, new Error('Completed response body disagrees with its measured size.'));
+        return;
+      }
+      releaseResponseBodyStream(log, stream);
+      for (const capture of [...stream.captures]) {
+        if (reply.base64Encoded) {
+          capture.decoder.writeBase64(reply.body);
+          settleBodyCapture(capture, capture.decoder.finish());
+        } else {
+          const body = truncateUtf16Safe(reply.body, capture.decoder.maxChars);
+          settleBodyCapture(capture, { body, truncated: body.length < reply.body.length });
+        }
+      }
+    })
+    .catch((error: unknown) => {
+      if (log.responseBodyStreams.get(stream.request) !== stream) return;
+      failResponseBodyStream(
+        log,
+        stream,
+        error instanceof Error ? error : new Error('Could not read completed response body.'),
+      );
+    });
+}
+
+function finishResponseBodyStream(log: TargetLog, stream: ResponseBodyStream): void {
+  if (!stream.ready) {
+    stream.finished = true;
+    readCompletedResponseBody(log, stream);
+    return;
+  }
+  releaseResponseBodyStream(log, stream);
+  for (const capture of [...stream.captures]) settleBodyCapture(capture, capture.decoder.finish());
+}
+
+function writeResponseBodyData(log: TargetLog, stream: ResponseBodyStream, data: unknown): void {
+  if (typeof data !== 'string') {
+    if (stream.ready)
+      failResponseBodyStream(log, stream, new Error('Chromium omitted data from a streamed response body.'));
+    return;
+  }
+  if (stream.ready) {
+    for (const capture of stream.captures) capture.decoder.writeBase64(data);
+    return;
+  }
+  const remaining = MAX_QUEUED_BASE64_CHARS - stream.queuedChars;
+  if (remaining <= 0) {
+    stream.queuedTruncated = true;
+    return;
+  }
+  const accepted = data.slice(0, remaining - (remaining % 4));
+  if (accepted.length > 0) {
+    stream.queued.push(accepted);
+    stream.queuedChars += accepted.length;
+  }
+  if (accepted.length < data.length) stream.queuedTruncated = true;
+}
+
+function startResponseBodyStream(
+  log: TargetLog,
+  request: InFlightRequest,
+  requestId: string,
+  responseSessionId: string,
+  response: Record<string, unknown> | undefined,
+  captures: PendingBodyCapture[],
+): void {
+  const send = log.send;
+  if (!send) {
+    for (const capture of captures)
+      settleBodyCapture(capture, undefined, new Error('CDP response streaming is unavailable.'));
+    return;
+  }
+  let stream = log.responseBodyStreams.get(request);
+  if (!stream) {
+    stream = {
+      captures: new Set(),
+      controller: new AbortController(),
+      completedBodyAllowed:
+        /^https?:\/\//.test(request.url) &&
+        request.servedFromCache !== true &&
+        (response?.fromDiskCache === false ||
+          (response?.fromDiskCache === true && request.method === 'GET' && response.status === 200)) &&
+        response.fromPrefetchCache === false &&
+        response.fromServiceWorker === false &&
+        response.cacheStorageCacheName === undefined &&
+        response.serviceWorkerResponseSource === undefined &&
+        response.serviceWorkerRouterInfo === undefined,
+      completedBeforeStreaming: false,
+      finished: false,
+      queued: [],
+      queuedChars: 0,
+      queuedTruncated: false,
+      ready: false,
+      readingCompletedBody: false,
+      request,
+      requestId,
+      sessionId: responseSessionId,
+    };
+    log.responseBodyStreams.set(request, stream);
+    const current = stream;
+    void send('Network.streamResourceContent', { requestId }, responseSessionId, current.controller.signal)
+      .then((reply) => {
+        if (log.responseBodyStreams.get(request) !== current) return;
+        const bufferedData = reply.bufferedData;
+        if (bufferedData !== undefined && typeof bufferedData !== 'string') {
+          failResponseBodyStream(log, current, new Error('Chromium returned an invalid streamed response body.'));
+          return;
+        }
+        for (const capture of current.captures)
+          if (typeof bufferedData === 'string') capture.decoder.writeBase64(bufferedData);
+        current.ready = true;
+        for (const data of current.queued) for (const capture of current.captures) capture.decoder.writeBase64(data);
+        if (current.queuedTruncated) for (const capture of current.captures) capture.decoder.truncate();
+        current.queued.length = 0;
+        current.queuedChars = 0;
+        if (current.finished) finishResponseBodyStream(log, current);
+      })
+      .catch((error: unknown) => {
+        if (log.responseBodyStreams.get(request) !== current) return;
+        if (error instanceof Error && error.message === 'Request with the provided ID has already finished loading') {
+          current.completedBeforeStreaming = true;
+          readCompletedResponseBody(log, current);
+          return;
+        }
+        failResponseBodyStream(
+          log,
+          current,
+          error instanceof Error ? error : new Error('Could not stream the response body.'),
+        );
+      });
+  }
+  for (const capture of captures) {
+    log.responseBodyCaptures.delete(capture);
+    capture.stream = stream;
+    stream.captures.add(capture);
+  }
+}
+
+function matchResponseBodyCaptures(
+  log: TargetLog,
+  request: InFlightRequest | undefined,
+  requestId: string,
+  responseSessionId: string,
+  empty: boolean,
+  response?: Record<string, unknown>,
+): void {
+  // Playwright does not emit a page response for Chromium's CORS preflight.
+  if (!request || request.preflight || log.responseBodyCaptures.size === 0) return;
+  const captures: PendingBodyCapture[] = [];
+  for (const capture of [...log.responseBodyCaptures]) {
+    try {
+      if (capture.matches(request)) {
+        capture.request = request;
+        captures.push(capture);
+      }
+    } catch (error) {
+      settleBodyCapture(
+        capture,
+        undefined,
+        error instanceof Error ? error : new Error('Response body matcher failed.'),
+      );
+    }
+  }
+  if (empty) {
+    for (const capture of captures) settleBodyCapture(capture, { body: '', truncated: false });
+  } else if (captures.length > 0) {
+    startResponseBodyStream(log, request, requestId, responseSessionId, response, captures);
+  }
+}
+
+function failResponseBodies(log: TargetLog, error: Error, sessionId?: string): void {
+  if (sessionId === undefined || sessionId === log.sessionId)
+    for (const capture of [...log.responseBodyCaptures]) settleBodyCapture(capture, undefined, error);
+  for (const stream of [...log.responseBodyStreams.values()])
+    if (sessionId === undefined || stream.sessionId === sessionId) failResponseBodyStream(log, stream, error);
+}
+
 function setResponse(request: NetworkRequest | undefined, response: unknown): void {
   const status = record(response)?.status;
   if (request && typeof status === 'number') {
@@ -224,6 +538,8 @@ const OBSERVED_METHODS = new Set([
   'Target.detachedFromTarget',
   'Network.requestWillBeSent',
   'Network.responseReceived',
+  'Network.requestServedFromCache',
+  'Network.dataReceived',
   'Network.loadingFailed',
   'Network.loadingFinished',
   'Page.frameStartedNavigating',
@@ -237,7 +553,7 @@ const OBSERVED_METHODS = new Set([
 ]);
 
 /** Observe Chromium's existing Playwright sessions without creating remote request handles. */
-export function createCdpNetworkLog(readTree?: ReadFrameTree) {
+export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpCommand) {
   const targets = new Map<string, TargetLog>();
   const frameTargets = new Map<string, TargetLog>();
   const sessions = new Map<string, { log: TargetLog; sources: SessionSources; parent?: string; targetId: string }>();
@@ -247,6 +563,8 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
     let dropped = false;
     for (const [id, request] of log.inFlight)
       if (drop(request)) {
+        const stream = log.responseBodyStreams.get(request);
+        if (stream) failResponseBodyStream(log, stream, new Error('Request ended before its response body completed.'));
         log.inFlight.delete(id);
         dropped = true;
       }
@@ -295,6 +613,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
   function detach(sessionId: string): void {
     const session = sessions.get(sessionId);
     if (!session) return;
+    failResponseBodies(session.log, new Error('CDP target detached while streaming a response body.'), sessionId);
     sessions.delete(sessionId);
     dropInFlight(session.log, (request) => request.sessionId === sessionId);
     if (session.log.sessionId === sessionId) {
@@ -331,6 +650,9 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
         popups: [],
         pendingOpens: [],
         dispositions: [],
+        responseBodyCaptures: new Set(),
+        responseBodyStreams: new Map(),
+        send,
       };
       targets.set(targetId, log);
       sessions.set(id, { log, targetId, sources: new SessionSources(log.sources) });
@@ -451,9 +773,40 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
       const id = params.requestId;
       if (typeof id !== 'string' || !id) return;
       const previous = log.pending.get(id);
+      const inFlight = log.inFlight.get(id);
+      if (observation && (method === 'Network.responseReceived' || params.redirectResponse !== undefined))
+        observation.responseIdentity = inFlight;
+      if (method === 'Network.requestServedFromCache') {
+        if (inFlight) {
+          inFlight.servedFromCache = true;
+          const stream = log.responseBodyStreams.get(inFlight);
+          if (stream) stream.completedBodyAllowed = false;
+        }
+        return observation;
+      }
+      if (method === 'Network.dataReceived') {
+        const stream = inFlight === undefined ? undefined : log.responseBodyStreams.get(inFlight);
+        if (inFlight) {
+          const size = params.dataLength;
+          if (
+            inFlight.receivedBytes !== undefined &&
+            typeof size === 'number' &&
+            Number.isSafeInteger(size) &&
+            size >= 0 &&
+            size <= RESPONSE_BODY_MAX_BYTES - inFlight.receivedBytes
+          ) {
+            inFlight.receivedBytes += size;
+            if (size > 0) inFlight.sawDecodedBytes = true;
+          } else inFlight.receivedBytes = undefined;
+        }
+        if (stream && (params.dataLength !== 0 || typeof params.data === 'string'))
+          writeResponseBodyData(log, stream, params.data);
+        return observation;
+      }
       if (method === 'Network.requestWillBeSent') {
         const request = record(params.request);
         if (params.type === 'Document') matchFirstDocument(log, params.frameId, request?.url);
+        if (params.redirectResponse !== undefined) matchResponseBodyCaptures(log, inFlight, id, sessionId, true);
         if (
           typeof request?.url !== 'string' ||
           !request.url ||
@@ -474,6 +827,9 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
         log.pending.set(id, row);
         log.requestKeys.set(row, id);
         log.lastActivityAt = Date.now();
+        for (const stream of [...log.responseBodyStreams.values()])
+          if (stream.requestId === id)
+            failResponseBodyStream(log, stream, new Error('Request changed before its response body completed.'));
         log.inFlight.delete(id);
         log.inFlight.set(
           id,
@@ -482,17 +838,30 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
               method: row.method,
               url: row.url,
               resourceType: row.resourceType,
+              preflight: params.type === 'Preflight' || record(params.initiator)?.type === 'preflight',
               sessionId,
               frameId: optionalString(params.frameId),
               loaderId: optionalString(params.loaderId),
               startedAt: Date.now(),
+              receivedBytes: 0,
+              sawDecodedBytes: false,
             },
             observation?.source,
           ),
         );
         if (log.inFlight.size > MAX_IN_FLIGHT) {
           const oldest = log.inFlight.keys().next().value;
-          if (oldest !== undefined) log.inFlight.delete(oldest);
+          if (oldest !== undefined) {
+            const request = log.inFlight.get(oldest);
+            const stream = request === undefined ? undefined : log.responseBodyStreams.get(request);
+            if (stream)
+              failResponseBodyStream(
+                log,
+                stream,
+                new Error('Request tracking limit reached while streaming a response body.'),
+              );
+            log.inFlight.delete(oldest);
+          }
         }
         if (log.state.requests.length > 550) {
           for (const evicted of log.state.requests.splice(0, 50)) {
@@ -501,8 +870,20 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
           }
         }
       } else if (method === 'Network.responseReceived') {
+        const response = record(params.response);
+        const status = response?.status;
+        const empty = inFlight?.method === 'HEAD' || status === 204 || status === 205 || status === 304;
+        matchResponseBodyCaptures(log, inFlight, id, sessionId, empty, response);
         setResponse(previous, params.response);
       } else {
+        const stream = inFlight === undefined ? undefined : log.responseBodyStreams.get(inFlight);
+        if (stream) {
+          if (method === 'Network.loadingFinished') finishResponseBodyStream(log, stream);
+          else {
+            const detail = typeof params.errorText === 'string' ? `: ${params.errorText}` : '';
+            failResponseBodyStream(log, stream, new Error(`Response body stream failed${detail}`));
+          }
+        }
         // A 204 navigation completes successfully even when Chromium reports its load as aborted.
         if (method === 'Network.loadingFailed' && previous && previous.status !== 204) {
           const failure =
@@ -530,6 +911,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree) {
       for (const log of targets.values()) {
         log.revision++;
         delete log.committed;
+        failResponseBodies(log, new Error('CDP transport closed while streaming a response body.'));
         log.pending.clear();
         log.inFlight.clear();
       }

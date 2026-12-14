@@ -1,28 +1,19 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { chromium } from 'playwright-core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { WebSocket } from 'ws';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { launchScratchBrowser } from './actions/real-browser.test-support.js';
 import { BrowserClaw } from './browser.js';
+import * as cdpNetwork from './cdp-network.js';
+import * as gateway from './chrome-pipe-proxy.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   (candidate) => candidate !== '' && existsSync(candidate),
 );
-
-async function closeBrowserFromOutside(cdpUrl: string): Promise<void> {
-  const version = (await (await fetch(`${cdpUrl}/json/version`)).json()) as { webSocketDebuggerUrl: string };
-  const socket = new WebSocket(version.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    socket.once('open', resolve);
-    socket.once('error', reject);
-  });
-  socket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
-  await new Promise((resolve) => socket.once('close', resolve));
-}
 
 describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)', () => {
   let userDataDir: string;
@@ -61,13 +52,16 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
     expect(await launched.tabs()).not.toHaveLength(0);
   });
 
-  it('keeps its endpoint file when a second launch on the same profile fails', async () => {
-    const portFile = path.join(userDataDir, 'DevToolsActivePort');
-    const written = readFileSync(portFile, 'utf8');
+  it('rejects discovery that knows the gateway port but not its capability', async () => {
+    const origin = new URL(launched.url).origin;
+    expect((await fetch(`${origin}/json/version`)).status).toBe(404);
+    expect((await fetch(`${launched.url}/json/version`)).status).toBe(200);
+  });
+
+  it('keeps the first browser usable when a second launch on the same profile fails', async () => {
     await expect(
       BrowserClaw.launch({ headless: true, userDataDir, noSandbox: process.platform === 'linux', executablePath }),
     ).rejects.toThrow('Failed to start Chrome CDP');
-    expect(readFileSync(portFile, 'utf8')).toBe(written);
     expect(await launched.tabs()).not.toHaveLength(0);
   }, 60_000);
 
@@ -79,7 +73,8 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
       res.writeHead(404).end();
     });
     try {
-      await closeBrowserFromOutside(launched.url);
+      const owned = launched as unknown as { chrome: { proc: { kill: (signal: string) => boolean } } };
+      owned.chrome.proc.kill('SIGKILL');
       const outcome = (): Promise<string> =>
         launched.tabs().then(
           () => 'listed',
@@ -100,3 +95,27 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
     }
   }, 60_000);
 });
+
+it.skipIf(executablePath === undefined)(
+  'delivers a local snapshot through the gateway without a WebSocket round trip',
+  async () => {
+    const connect = vi.spyOn(gateway, 'connectLocalChromePipe');
+    const openSocket = vi.spyOn(cdpNetwork, 'openPinnedCdpSocket');
+    const { browser, stop } = await launchScratchBrowser();
+    try {
+      const page = await browser.currentPage();
+      await page.evaluate(
+        `() => { document.body.innerHTML = '<button>Run</button>' + '<iframe srcdoc="Offer"></iframe>'.repeat(40); }`,
+      );
+      expect(await page.evaluate('() => frames.length')).toBe(40);
+      expect((await page.snapshot()).snapshot).toContain('Run');
+      expect(connect.mock.calls.some(([url]) => url === browser.url)).toBe(true);
+      expect(openSocket.mock.calls.some(([, options]) => options.playwrightDefaults === true)).toBe(false);
+    } finally {
+      connect.mockRestore();
+      openSocket.mockRestore();
+      await stop();
+    }
+  },
+  30_000,
+);

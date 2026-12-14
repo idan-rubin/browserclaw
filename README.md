@@ -125,6 +125,8 @@ It prints the page the way your model reads it. These are the lines for the to-d
     - textbox "What needs to be done?" [active] [ref=e6]
 ```
 
+For a browser limited to trusted sites, set `ssrfPolicy.requireAllowlistedHostnames` to `true` and list the public hosts in `ssrfPolicy.hostnameAllowlist`. See the [navigation policy](docs/api.md#ssrf-policy-navigating-agent-supplied-urls).
+
 Pointing it at your own dev server? Private-network addresses are blocked by default, and `localhost` is one of them. Allow it by name:
 
 ```typescript

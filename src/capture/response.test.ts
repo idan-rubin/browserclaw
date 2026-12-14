@@ -4,14 +4,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as ChromeLauncherModule from '../chrome-launcher.js';
 import { dispatchObservation } from '../observation-source.js';
+import { decodeResponseBody } from '../response-body.js';
 
-const { getPage, proxyRouted } = vi.hoisted(() => ({ getPage: vi.fn(), proxyRouted: vi.fn(() => false) }));
+const { getPage, proxyRouted, streamBody } = vi.hoisted(() => ({
+  getPage: vi.fn(),
+  proxyRouted: vi.fn(() => false),
+  streamBody: vi.fn(),
+}));
 vi.mock('../connection.js', () => ({
   getPageForTargetId: getPage,
-  ensurePageState: vi.fn(),
+  ensurePageState: vi.fn(() => ({})),
   normalizeTimeoutMs: (value: number | undefined, fallback: number) => value ?? fallback,
   truncateUtf16Safe: (value: string, max: number) => value.slice(0, max),
 }));
+vi.mock('../cdp-network-log.js', () => ({ streamResponseBodyForState: streamBody }));
 vi.mock('../chrome-launcher.js', async (importOriginal) => ({
   ...(await importOriginal<typeof ChromeLauncherModule>()),
   hasProxyEnvConfigured: () => false,
@@ -31,6 +37,13 @@ function captureFixture(
   body: () => Promise<Buffer>,
   opts: { url?: string; completion?: string; redirectedFrom?: string; serverAddr?: string; source?: string[] } = {},
 ) {
+  const cancel = vi.fn();
+  const identity = {};
+  streamBody.mockImplementationOnce((_state: unknown, captureOpts: { maxChars?: number }) => {
+    const result = body().then((buffer) => decodeResponseBody(buffer, captureOpts.maxChars));
+    void result.catch(() => undefined);
+    return { result, cancel, matchesResponse: (candidate: object | undefined) => candidate === identity };
+  });
   const url = opts.url ?? 'https://93.184.216.34/data';
   const previous = opts.redirectedFrom;
   const request: RequestFixture = {
@@ -53,8 +66,9 @@ function captureFixture(
   const page = Object.assign(events, {
     waitForResponse: vi.fn((predicate: (value: typeof response) => boolean) => {
       if (
-        !dispatchObservation({ kind: 'response', source: opts.source ?? ['https://93.184.216.34'] }, () =>
-          predicate(response),
+        !dispatchObservation(
+          { kind: 'response', source: opts.source ?? ['https://93.184.216.34'], responseIdentity: identity },
+          () => predicate(response),
         )
       )
         return Promise.reject(new Error('Response did not match'));
@@ -63,7 +77,7 @@ function captureFixture(
     }),
   });
   getPage.mockResolvedValue(page);
-  return { page, response };
+  return { cancel, page, response, identity };
 }
 
 describe('response body completion budget', () => {
@@ -77,7 +91,7 @@ describe('response body completion budget', () => {
   it.each([responseBodyViaPlaywright, waitForRequestViaPlaywright])(
     'times out after headers when a body read stalls',
     async (capture) => {
-      const { page, response } = fixture(
+      const { cancel, page, response } = fixture(
         () =>
           new Promise(() => {
             /* deliberately stalled */
@@ -87,18 +101,21 @@ describe('response body completion budget', () => {
       const rejected = expect(result).rejects.toThrow('Response body timed out after 50ms');
       await vi.advanceTimersByTimeAsync(50);
       await rejected;
-      expect(response.body).toHaveBeenCalledOnce();
+      expect(response.body).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledOnce();
       expect(page.listenerCount('close')).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
     },
   );
 
   it('uses the original deadline after a late match and never reads a stream that finishes after timeout', async () => {
-    const { page, response } = fixture(() => Promise.resolve(Buffer.from('late')));
+    const { cancel, page, response, identity } = fixture(() => Promise.resolve(Buffer.from('late')));
     page.waitForResponse.mockImplementation(async (predicate) => {
       await new Promise((resolve) => setTimeout(resolve, 30));
       expect(
-        dispatchObservation({ kind: 'response', source: ['https://93.184.216.34'] }, () => predicate(response)),
+        dispatchObservation({ kind: 'response', source: ['https://93.184.216.34'], responseIdentity: identity }, () =>
+          predicate(response),
+        ),
       ).toBe(true);
       return response;
     });
@@ -111,6 +128,7 @@ describe('response body completion budget', () => {
     page.emit('requestfinished', response.request());
     await vi.advanceTimersByTimeAsync(1);
     expect(response.body).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
     expect(page.listenerCount('close')).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -147,12 +165,14 @@ describe('response body completion budget', () => {
   it.each([responseBodyViaPlaywright, waitForRequestViaPlaywright])(
     'uses the bounded matcher for capture subscriptions',
     async (capture) => {
-      const { page, response } = fixture(() => Promise.resolve(Buffer.from('ready')));
+      const { page, response, identity } = fixture(() => Promise.resolve(Buffer.from('ready')));
       const responseUrl = 'https://93.184.216.34/api/nested/items';
       Object.assign(response, { url: () => responseUrl });
       page.waitForResponse.mockImplementation((predicate: (value: typeof response) => boolean) => {
         expect(
-          dispatchObservation({ kind: 'response', source: ['https://93.184.216.34'] }, () => predicate(response)),
+          dispatchObservation({ kind: 'response', source: ['https://93.184.216.34'], responseIdentity: identity }, () =>
+            predicate(response),
+          ),
         ).toBe(true);
         expect(predicate({ ...response, url: () => responseUrl + '/suffix' })).toBe(false);
         page.emit('requestfinished', response.request());
@@ -164,6 +184,24 @@ describe('response body completion budget', () => {
       });
     },
   );
+
+  it('ignores a different response with the same URL until the captured response arrives', async () => {
+    const { page, response, identity } = fixture(() => Promise.resolve(Buffer.from('correct body')));
+    page.waitForResponse.mockImplementation((predicate: (value: typeof response) => boolean) => {
+      const source = ['https://93.184.216.34'];
+      expect(dispatchObservation({ kind: 'response', source, responseIdentity: {} }, () => predicate(response))).toBe(
+        false,
+      );
+      expect(
+        dispatchObservation({ kind: 'response', source, responseIdentity: identity }, () => predicate(response)),
+      ).toBe(true);
+      page.emit('requestfinished', response.request());
+      return Promise.resolve(response);
+    });
+    await expect(responseBodyViaPlaywright({ cdpUrl: 'http://localhost:9222', url: '/data' })).resolves.toMatchObject({
+      body: 'correct body',
+    });
+  });
 
   it('rejects page closure while consuming the body', async () => {
     const { page } = fixture(

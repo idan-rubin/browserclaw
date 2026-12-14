@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   clearNetworkRequests,
@@ -12,12 +12,21 @@ import {
   pendingRequestsForState,
   popupMarkForState,
   popupsForState,
+  streamResponseBodyForState,
   watchFrameHistory,
 } from './cdp-network-log.js';
 import { ensurePageState } from './page-utils.js';
+import { RESPONSE_BODY_MAX_BYTES } from './response-body.js';
 
-function fixture() {
-  const log = createCdpNetworkLog();
+function fixture(
+  send?: (
+    method: string,
+    params: Record<string, unknown>,
+    sessionId: string,
+    signal?: AbortSignal,
+  ) => Promise<Record<string, unknown>>,
+) {
+  const log = createCdpNetworkLog(undefined, send);
   const state = ensurePageState(new EventEmitter() as unknown as Page);
   const attach = (sessionId: string, type: string, targetId: string, parent?: string) => {
     log.receive({
@@ -27,20 +36,449 @@ function fixture() {
     });
   };
   const request = (sessionId: string, requestId: string, url: string, redirectResponse?: { status: number }) => {
-    log.receive({
+    return log.receive({
       method: 'Network.requestWillBeSent',
       sessionId,
       params: { requestId, request: { method: 'GET', url }, type: 'XHR', redirectResponse },
     });
   };
   const event = (method: string, sessionId: string, requestId: string, detail: Record<string, unknown>) => {
-    log.receive({ method, sessionId, params: { requestId, ...detail } });
+    return log.receive({ method, sessionId, params: { requestId, ...detail } });
   };
   attach('main', 'page', 'tab');
   return { log, state, attach, request, event };
 }
 
+function pendingCdpReply() {
+  let resolve!: (reply: Record<string, unknown>) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<Record<string, unknown>>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+const freshResponse = { status: 200, fromDiskCache: false, fromPrefetchCache: false, fromServiceWorker: false };
+const diskResponse = { ...freshResponse, fromDiskCache: true, encodedDataLength: 0 };
+const finishedStreamingError = 'Request with the provided ID has already finished loading';
+const flushEvents = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function completedBodyFixture(maxChars = 16, url = 'https://example.test/completed') {
+  const streaming = pendingCdpReply();
+  const body = pendingCdpReply();
+  const send = vi.fn((method: string) => {
+    if (method === 'Network.streamResourceContent') return streaming.promise;
+    if (method === 'Network.getResponseBody') return body.promise;
+    return Promise.reject(new Error(`Unexpected body command: ${method}`));
+  });
+  const control = fixture(send);
+  control.log.bind('tab', control.state);
+  const capture = streamResponseBodyForState(control.state, { maxChars, matches: () => true });
+  if (!capture) throw new Error('Response body capture was not registered.');
+  control.request('main', 'completed', url);
+  return {
+    ...control,
+    body,
+    capture,
+    send,
+    streaming,
+    respond: (response: Record<string, unknown> = freshResponse) =>
+      control.event('Network.responseReceived', 'main', 'completed', { response }),
+    data: (detail: Record<string, unknown>) => control.event('Network.dataReceived', 'main', 'completed', detail),
+    finish: (encodedDataLength = 1) =>
+      control.event('Network.loadingFinished', 'main', 'completed', { encodedDataLength }),
+  };
+}
+
+describe('bounded fallback for responses completed before streaming starts', () => {
+  it.each(['error first', 'completion first'] as const)('requires both completion signals when %s', async (order) => {
+    const control = completedBodyFixture();
+    control.respond();
+    control.data({ dataLength: 2 });
+    control.data({ dataLength: 3 });
+    const settled = vi.fn();
+    void control.capture.result.then(settled, settled);
+    if (order === 'error first') control.streaming.reject(new Error(finishedStreamingError));
+    else control.finish();
+    await flushEvents();
+    expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+    expect(settled).not.toHaveBeenCalled();
+    if (order === 'error first') control.finish();
+    else control.streaming.reject(new Error(finishedStreamingError));
+    await flushEvents();
+    expect(control.send).toHaveBeenLastCalledWith(
+      'Network.getResponseBody',
+      { requestId: 'completed' },
+      'main',
+      expect.any(AbortSignal),
+    );
+    control.body.resolve({ body: 'ready', base64Encoded: false });
+    await expect(control.capture.result).resolves.toEqual({ body: 'ready', truncated: false });
+  });
+
+  it('counts decoded bytes received before the response and preserves the character bound', async () => {
+    const control = completedBodyFixture(2);
+    control.data({ dataLength: 4 });
+    control.respond();
+    control.data({ dataLength: 4 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    control.body.resolve({ body: Buffer.from('abcdefgh').toString('base64'), base64Encoded: true });
+    await expect(control.capture.result).resolves.toEqual({ body: 'ab', truncated: true });
+  });
+
+  it('verifies UTF-8 bytes before truncating a plain-text fallback without splitting a surrogate pair', async () => {
+    const control = completedBodyFixture(2);
+    control.respond();
+    control.data({ dataLength: Buffer.byteLength('é🙂', 'utf8') });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    control.body.resolve({ body: 'é🙂', base64Encoded: false });
+    await expect(control.capture.result).resolves.toEqual({ body: 'é', truncated: true });
+  });
+
+  it.each([
+    { name: 'absent counts', chunks: [] },
+    { name: 'missing count', chunks: [{}] },
+    { name: 'only zero counts', chunks: [{ dataLength: 0 }] },
+    { name: 'negative count', chunks: [{ dataLength: -1 }] },
+    { name: 'fractional count', chunks: [{ dataLength: 0.5 }] },
+    { name: 'non-finite count', chunks: [{ dataLength: Number.POSITIVE_INFINITY }] },
+    { name: 'NaN count', chunks: [{ dataLength: Number.NaN }] },
+    { name: 'unsafe integer count', chunks: [{ dataLength: Number.MAX_SAFE_INTEGER + 1 }] },
+    { name: 'string count', chunks: [{ dataLength: '5' }] },
+    { name: 'global byte limit', chunks: [{ dataLength: RESPONSE_BODY_MAX_BYTES }, { dataLength: 1 }] },
+    { name: 'invalid count followed by valid count', chunks: [{ dataLength: -1 }, { dataLength: 5 }] },
+  ])('refuses $name without fetching a bulk body', async ({ chunks }) => {
+    const control = completedBodyFixture();
+    control.respond();
+    for (const chunk of chunks) control.data(chunk);
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    await expect(control.capture.result).rejects.toThrow('no verifiable decoded size');
+    expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+  });
+
+  it('refuses decoded counts beyond the individual capture budget before fetching a bulk body', async () => {
+    const control = completedBodyFixture(2);
+    control.respond();
+    control.data({ dataLength: 4 });
+    control.data({ dataLength: 5 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    await expect(control.capture.result).rejects.toThrow('exceeds the capture byte limit');
+    expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+  });
+
+  it('uses the decoded count for a disk hit with no transferred bytes', async () => {
+    const control = completedBodyFixture(2);
+    control.respond(diskResponse);
+    control.data({ dataLength: 8, encodedDataLength: 0 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish(0);
+    control.body.resolve({ body: 'abcdefgh', base64Encoded: false });
+    await expect(control.capture.result).resolves.toEqual({ body: 'ab', truncated: true });
+  });
+
+  it.each([0, 9, RESPONSE_BODY_MAX_BYTES + 1])(
+    'does not read a disk hit with %i decoded bytes outside the budget',
+    async (dataLength) => {
+      const control = completedBodyFixture(2);
+      control.respond(diskResponse);
+      control.data({ dataLength, encodedDataLength: 0 });
+      control.streaming.reject(new Error(finishedStreamingError));
+      control.finish(0);
+      await expect(control.capture.result).rejects.toThrow(/no verifiable decoded size|exceeds the capture byte limit/);
+      expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+    },
+  );
+
+  it.each([
+    { name: 'partial disk hit', response: { ...diskResponse, status: 206 } },
+    { name: 'prefetched disk hit', response: { ...diskResponse, fromPrefetchCache: true } },
+    { name: 'service-worker disk hit', response: { ...diskResponse, fromServiceWorker: true } },
+    { name: 'prefetch cache', response: { ...freshResponse, fromPrefetchCache: true } },
+    { name: 'service worker', response: { ...freshResponse, fromServiceWorker: true } },
+    { name: 'cache storage', response: { ...freshResponse, cacheStorageCacheName: 'cached' } },
+    { name: 'service-worker source', response: { ...freshResponse, serviceWorkerResponseSource: 'network' } },
+    { name: 'service-worker router', response: { ...freshResponse, serviceWorkerRouterInfo: {} } },
+    { name: 'missing provenance', response: { status: 200 } },
+    { name: 'missing cache flag', response: { ...freshResponse, fromDiskCache: undefined } },
+    { name: 'invalid cache flag', response: { ...freshResponse, fromPrefetchCache: 'false' } },
+  ])('refuses $name provenance without fetching a bulk body', async ({ response }) => {
+    const control = completedBodyFixture();
+    control.respond(response);
+    control.data({ dataLength: 5 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    await expect(control.capture.result).rejects.toThrow('no verifiable decoded size');
+    expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+  });
+
+  it.each(['before response', 'after response'] as const)('refuses a cache event %s', async (when) => {
+    const control = completedBodyFixture();
+    if (when === 'before response') control.event('Network.requestServedFromCache', 'main', 'completed', {});
+    control.respond();
+    if (when === 'after response') control.event('Network.requestServedFromCache', 'main', 'completed', {});
+    control.data({ dataLength: 5 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    await expect(control.capture.result).rejects.toThrow('no verifiable decoded size');
+    expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+  });
+
+  it('refuses a non-HTTP resource even when its decoded count is known', async () => {
+    const control = completedBodyFixture(16, 'blob:https://example.test/completed');
+    control.respond();
+    control.data({ dataLength: 5 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    await expect(control.capture.result).rejects.toThrow('no verifiable decoded size');
+    expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+  });
+
+  it.each([new Error('Streaming is unsupported'), finishedStreamingError])(
+    'does not use the completed fallback for another streaming failure: %s',
+    async (error) => {
+      const control = completedBodyFixture();
+      control.respond();
+      control.data({ dataLength: 5 });
+      control.finish();
+      control.streaming.reject(error);
+      await expect(control.capture.result).rejects.toThrow();
+      expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+    },
+  );
+
+  it('discards a completed body reply after its request ID is reused', async () => {
+    const control = completedBodyFixture();
+    control.respond();
+    control.data({ dataLength: 5 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    await flushEvents();
+    expect(control.send.mock.calls.map(([method]) => method)).toEqual([
+      'Network.streamResourceContent',
+      'Network.getResponseBody',
+    ]);
+    const next = streamResponseBodyForState(control.state, { matches: () => true });
+    if (!next) throw new Error('Replacement body capture was not registered.');
+    control.request('main', 'completed', 'https://example.test/replacement');
+    control.send.mockImplementationOnce(() => Promise.resolve({ bufferedData: Buffer.from('new').toString('base64') }));
+    const replacement = control.respond();
+    expect(control.capture.matchesResponse(replacement?.responseIdentity)).toBe(false);
+    expect(next.matchesResponse(replacement?.responseIdentity)).toBe(true);
+    control.finish();
+    await expect(control.capture.result).rejects.toThrow('Request changed before its response body completed');
+    control.body.resolve({ body: 'ready', base64Encoded: false });
+    await expect(next.result).resolves.toEqual({ body: 'new', truncated: false });
+  });
+
+  it.each([
+    { name: 'missing body', reply: { base64Encoded: false } },
+    { name: 'non-string body', reply: { body: 5, base64Encoded: false } },
+    { name: 'missing encoding flag', reply: { body: 'ready' } },
+    { name: 'invalid encoding flag', reply: { body: 'ready', base64Encoded: 'false' } },
+    { name: 'incomplete text', reply: { body: 'four', base64Encoded: false } },
+    { name: 'oversized text', reply: { body: 'longer', base64Encoded: false } },
+    { name: 'oversized base64', reply: { body: Buffer.from('longer').toString('base64'), base64Encoded: true } },
+  ])('rejects a $name fallback reply', async ({ reply }) => {
+    const control = completedBodyFixture();
+    control.respond();
+    control.data({ dataLength: 5 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish();
+    control.body.resolve(reply);
+    await expect(control.capture.result).rejects.toThrow('disagrees with its measured size');
+  });
+});
+
 describe('network metadata from the existing CDP transport', () => {
+  it('binds a streamed body to its exact response when requests share a URL', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('first').toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/same') });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'first', 'https://example.test/same');
+    request('main', 'second', 'https://example.test/same');
+    const first = event('Network.responseReceived', 'main', 'first', { response: { status: 200 } });
+    const second = event('Network.responseReceived', 'main', 'second', { response: { status: 200 } });
+    expect(capture.matchesResponse(first?.responseIdentity)).toBe(true);
+    expect(capture.matchesResponse(second?.responseIdentity)).toBe(false);
+    expect(capture.matchesResponse(undefined)).toBe(false);
+    event('Network.loadingFinished', 'main', 'first', {});
+    await expect(capture.result).resolves.toEqual({ body: 'first', truncated: false });
+  });
+
+  it('does not reuse redirect-hop identity for the final response', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: '' }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/redirect') });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'hop', 'https://example.test/redirect');
+    const redirect = request('main', 'hop', 'https://example.test/final', { status: 302 });
+    const final = event('Network.responseReceived', 'main', 'hop', { response: { status: 200 } });
+    expect(capture.matchesResponse(redirect?.responseIdentity)).toBe(true);
+    expect(capture.matchesResponse(final?.responseIdentity)).toBe(false);
+    await expect(capture.result).resolves.toEqual({ body: '', truncated: false });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('streams buffered and future response bytes without a bulk body command', async () => {
+    const bytes = Buffer.from('A🙂B');
+    const send = vi.fn(() => Promise.resolve({ bufferedData: bytes.subarray(0, 2).toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, {
+      maxChars: 10,
+      matches: ({ url }) => url === 'https://example.test/data',
+    });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'body', 'https://example.test/data');
+    event('Network.responseReceived', 'main', 'body', { response: { status: 200 } });
+    await vi.waitFor(() => {
+      expect(send).toHaveBeenCalledWith(
+        'Network.streamResourceContent',
+        { requestId: 'body' },
+        'main',
+        expect.any(AbortSignal),
+      );
+    });
+    event('Network.dataReceived', 'main', 'body', { data: bytes.subarray(2).toString('base64') });
+    event('Network.loadingFinished', 'main', 'body', {});
+    await expect(capture.result).resolves.toEqual({ body: 'A🙂B', truncated: false });
+    expect(send).not.toHaveBeenCalledWith('Network.getResponseBody', expect.anything(), expect.anything());
+  });
+
+  it('ignores empty decoded-data bookkeeping events after streaming becomes ready', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('ready').toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: () => true });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'empty-event', 'https://example.test/empty-event');
+    event('Network.responseReceived', 'main', 'empty-event', { response: freshResponse });
+    await flushEvents();
+    event('Network.dataReceived', 'main', 'empty-event', { dataLength: 0, encodedDataLength: 1 });
+    event('Network.loadingFinished', 'main', 'empty-event', {});
+    await expect(capture.result).resolves.toEqual({ body: 'ready', truncated: false });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['main', 'child', 'main'],
+    ['child', 'main', 'child'],
+    ['main', 'main', 'child'],
+  ])(
+    'streams a request from %s with its response on %s and completion on %s',
+    async (requestSession, responseSession, completionSession) => {
+      const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('prefix-').toString('base64') }));
+      const { log, state, attach, request, event } = fixture(send);
+      attach('child', 'iframe', 'inner', 'main');
+      attach('other', 'page', 'other-tab');
+      log.bind('tab', state);
+      const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/moved') });
+      if (!capture) throw new Error('Response body capture was not registered.');
+      request(requestSession, 'moved', 'https://example.test/moved');
+      const response = event('Network.responseReceived', responseSession, 'moved', { response: { status: 200 } });
+      expect(capture.matchesResponse(response?.responseIdentity)).toBe(true);
+      expect(send).toHaveBeenCalledWith(
+        'Network.streamResourceContent',
+        { requestId: 'moved' },
+        responseSession,
+        expect.any(AbortSignal),
+      );
+      request('other', 'moved', 'https://example.test/moved');
+      event('Network.responseReceived', 'other', 'moved', { response: { status: 200 } });
+      event('Network.dataReceived', 'other', 'moved', { data: Buffer.from('unrelated').toString('base64') });
+      event('Network.loadingFinished', 'other', 'moved', {});
+      event('Network.dataReceived', completionSession, 'moved', { data: Buffer.from('tail').toString('base64') });
+      event('Network.loadingFinished', completionSession, 'moved', {});
+      await expect(capture.result).resolves.toEqual({ body: 'prefix-tail', truncated: false });
+    },
+  );
+
+  it('rejects a cross-session loading failure instead of returning a partial body', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('partial').toString('base64') }));
+    const { log, state, attach, request, event } = fixture(send);
+    attach('child', 'iframe', 'inner', 'main');
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: () => true });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'failed', 'https://example.test/failed');
+    event('Network.responseReceived', 'main', 'failed', { response: { status: 200 } });
+    event('Network.loadingFailed', 'child', 'failed', { errorText: 'net::ERR_FAILED' });
+    await expect(capture.result).rejects.toThrow('Response body stream failed: net::ERR_FAILED');
+  });
+
+  it('rejects a replaced request identity before later bytes can enter its body', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('partial').toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: () => true });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'reused', 'https://example.test/first');
+    event('Network.responseReceived', 'main', 'reused', { response: { status: 200 } });
+    request('main', 'reused', 'https://example.test/second');
+    const replacement = event('Network.responseReceived', 'main', 'reused', { response: { status: 200 } });
+    expect(capture.matchesResponse(replacement?.responseIdentity)).toBe(false);
+    event('Network.dataReceived', 'main', 'reused', { data: Buffer.from('unrelated').toString('base64') });
+    event('Network.loadingFinished', 'main', 'reused', {});
+    await expect(capture.result).rejects.toThrow('Request changed before its response body completed.');
+  });
+
+  it('aborts a stalled streaming command when its capture is cancelled', async () => {
+    let commandSignal: AbortSignal | undefined;
+    const { log, state, request, event } = fixture((_method, _params, _sessionId, signal) => {
+      commandSignal = signal;
+      return Promise.race([]);
+    });
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: () => true });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'stalled', 'https://example.test/stalled');
+    event('Network.responseReceived', 'main', 'stalled', { response: { status: 200 } });
+    event('Network.dataReceived', 'main', 'stalled', { data: Buffer.from('queued').toString('base64') });
+    expect(commandSignal?.aborted).toBe(false);
+    capture.cancel();
+    await expect(capture.result).rejects.toThrow('Response body capture cancelled.');
+    expect(commandSignal?.aborted).toBe(true);
+  });
+
+  it('discards streamed bytes beyond the character-derived input budget', async () => {
+    const send = vi.fn(() => Promise.resolve({ bufferedData: Buffer.from('prefix').toString('base64') }));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, {
+      maxChars: 3,
+      matches: ({ method, url }) => method === 'GET' && url.endsWith('/large'),
+    });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'large', 'https://example.test/large');
+    event('Network.responseReceived', 'main', 'large', { response: { status: 200 } });
+    await vi.waitFor(() => {
+      expect(send).toHaveBeenCalledOnce();
+    });
+    event('Network.dataReceived', 'main', 'large', { data: Buffer.from('ignored-tail').toString('base64') });
+    event('Network.loadingFinished', 'main', 'large', {});
+    await expect(capture.result).resolves.toEqual({ body: 'pre', truncated: true });
+  });
+
+  it('preserves empty successful responses without opening a body stream', async () => {
+    const send = vi.fn(() => Promise.resolve({}));
+    const { log, state, request, event } = fixture(send);
+    log.bind('tab', state);
+    const capture = streamResponseBodyForState(state, { matches: ({ url }) => url.endsWith('/empty') });
+    if (!capture) throw new Error('Response body capture was not registered.');
+    request('main', 'empty', 'https://example.test/empty');
+    event('Network.responseReceived', 'main', 'empty', { response: { status: 204 } });
+    await expect(capture.result).resolves.toEqual({ body: '', truncated: false });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('only finishes frame history for the matching history load', () => {
     const { log, state, event } = fixture();
     log.bind('tab', state);

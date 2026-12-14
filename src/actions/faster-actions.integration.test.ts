@@ -106,6 +106,21 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
       '/frame-opener',
       fixed(html(`<button id="frame-open" onclick="window.open('ORIGIN/next')">Frame open</button>`)),
     );
+    site.page(
+      '/dialog-frames',
+      html(
+        `<button id="main" onclick="document.title = String(prompt('Name?'))">Main</button>
+         <iframe id="selected" src="/dialog-frame"></iframe>
+         <iframe id="sibling" src="/dialog-frame"></iframe>`,
+      ),
+    );
+    site.page(
+      '/dialog-frame',
+      html(
+        `<button onclick="parent.document.title = String(prompt('Name?'))"></button>
+         <script>document.querySelector('button').textContent = frameElement.id</script>`,
+      ),
+    );
     ({ browser, stop, cdpUrl } = await launchScratchBrowser());
     page = await browser.open(`${site.origin}/`);
   }, 60_000);
@@ -244,7 +259,28 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     await page.clickBySelector('#loaded');
   });
 
-  it('reports popups, dialogs and unarmed file choosers in the receipt', async () => {
+  it('clicks a fallback checkbox once when it replaces itself with a checked copy', async () => {
+    site.page(
+      '/checkbox',
+      html(
+        `<button id="toggle" role="checkbox" aria-checked="false" style="pointer-events:none" onclick="
+          document.title += 'click';
+          const copy = this.cloneNode(true);
+          copy.setAttribute('aria-checked', 'true');
+          this.replaceWith(copy);
+        ">Toggle</button>`,
+      ),
+    );
+    await page.goto(`${site.origin}/checkbox`);
+    const { refs } = await page.snapshot({ interactive: true });
+    const ref = Object.entries(refs).find(([, info]) => info.name === 'Toggle')?.[0] ?? '';
+    await page.evaluate('() => { document.querySelector("#toggle").style.pointerEvents = "auto"; }');
+    await page.click(ref);
+    expect(await page.title()).toBe('click');
+    expect(await page.evaluate('() => document.querySelector("#toggle").getAttribute("aria-checked")')).toBe('true');
+  });
+
+  it('reports new-tab and window.open popups in their action receipts', async () => {
     await page.goto(`${site.origin}/popups`);
     const blank = await page.clickBySelector('#blank');
     expect(blank.popups).toHaveLength(1);
@@ -253,15 +289,97 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     const opened = await page.clickBySelector('#open');
     expect(opened.popups?.[0]?.url).toBe(`${site.origin}/next`);
     await browser.close(opened.popups?.[0]?.targetId ?? '');
+  });
+
+  it('reports default dialog dismissal in the action receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     const dialog = await page.clickBySelector('#alert');
     expect(dialog.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'dismissed', by: 'default' }]);
+  });
+
+  it('reports an armed dialog acceptance in the action receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     await page.armDialog({ accept: true });
     const armed = await page.clickBySelector('#alert');
     expect(armed.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'accepted', by: 'armDialog' }]);
+  });
+
+  async function dialogFrameRefs() {
+    await page.goto(`${site.origin}/dialog-frames`);
+    await page.waitFor({ loadState: 'load' });
+    const { refs } = await page.snapshot();
+    const entries = Object.entries(refs);
+    return {
+      selected: entries.find(([, info]) => info.name === 'selected')?.[0] ?? '',
+      sibling: entries.find(([, info]) => info.name === 'sibling')?.[0] ?? '',
+      frame: entries.find(([, info]) => info.role === 'iframe')?.[0] ?? '',
+    };
+  }
+
+  it('keeps dialog handling on the top-level document unless a frame is selected', async () => {
+    const { selected } = await dialogFrameRefs();
+    await page.armDialog({ accept: true, promptText: 'top' });
+    await page.click(selected);
+    expect(await page.title()).toBe('null');
+    await page.clickBySelector('#main');
+    expect(await page.title()).toBe('top');
+  });
+
+  it.each(['selected', 'frame'] as const)('arms only the dialog frame identified by the %s ref', async (key) => {
+    const refs = await dialogFrameRefs();
+    await page.armDialog({ accept: true, frameRef: refs[key], expectedMessage: 'Name?', promptText: 'answer' });
+    await page.click(refs.sibling);
+    expect(await page.title()).toBe('null');
+    await page.clickBySelector('#main');
+    expect(await page.title()).toBe('null');
+    await page.click(refs.selected);
+    expect(await page.title()).toBe('answer');
+  });
+
+  it('retires a frame dialog arm when the frame reloads at the same URL', async () => {
+    const { selected } = await dialogFrameRefs();
+    await page.armDialog({ accept: true, frameRef: selected, promptText: 'answer' });
+    await page.evaluate(`() => new Promise(resolve => {
+      const iframe = document.querySelector('#selected');
+      iframe.onload = () => resolve(true);
+      iframe.contentWindow.location.reload();
+    })`);
+    const { refs } = await page.snapshot();
+    const next = Object.entries(refs).find(([, info]) => info.name === 'selected')?.[0] ?? '';
+    await page.click(next);
+    expect(await page.title()).toBe('null');
+    await expect(page.armDialog({ accept: true, frameRef: selected })).rejects.toMatchObject({ name: 'StaleRefError' });
+  });
+
+  it('arms a dialog from a selected inline frame', async () => {
+    site.page(
+      '/dialog-inline',
+      html(
+        `<iframe srcdoc="<button onclick=&quot;parent.document.title = String(confirm('Continue?'))&quot;>Ask</button>"></iframe>`,
+      ),
+    );
+    await page.goto(`${site.origin}/dialog-inline`);
+    await page.waitFor({ loadState: 'load' });
+    const { refs } = await page.snapshot();
+    const frameRef = Object.entries(refs).find(([, info]) => info.name === 'Ask')?.[0] ?? '';
+    await page.armDialog({ accept: true, frameRef, expectedType: 'confirm', expectedMessage: 'Continue?' });
+    await page.click(frameRef);
+    expect(await page.title()).toBe('true');
+  });
+
+  it('reports a persistent dialog handler in the action receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     await page.onDialog((event) => event.dismiss());
-    const handled = await page.clickBySelector('#alert');
-    expect(handled.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'dismissed', by: 'onDialog' }]);
-    await page.onDialog(null);
+    try {
+      const handled = await page.clickBySelector('#alert');
+      expect(handled.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'dismissed', by: 'onDialog' }]);
+    } finally {
+      await page.onDialog(null);
+    }
+  });
+
+  it('reports unarmed file choosers without repeating earlier popups in the receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     const chooser = await page.clickBySelector('#file');
     expect(chooser.fileChoosers).toEqual([{ multiple: false }]);
     expect(await page.clickBySelector('#alert').then((receipt) => receipt.popups)).toBeUndefined();
@@ -377,10 +495,14 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     });
   });
 
-  it('drives the wheel, the mouse buttons and held keys', async () => {
+  it('scrolls the element under the wheel coordinates', async () => {
     await page.goto(`${site.origin}/input`);
     await page.mouseWheel(0, 500, { x: 100, y: 100 });
     expect(await page.evaluate('() => document.getElementById("scroller").scrollTop')).toBeGreaterThan(0);
+  });
+
+  it('holds a key across a mouse drag until it is released', async () => {
+    await page.goto(`${site.origin}/input`);
     await page.keyDown('Shift');
     await page.mouseMove(320, 100);
     await page.mouseDown();
@@ -392,6 +514,10 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     expect(events).toContain('pointerdown:320:true');
     expect(events).toContain('pointerup:500:true');
     expect(events.at(-1)).toBe('keyup:Shift');
+  });
+
+  it('returns successful batch results for wheel, mouse buttons and keys', async () => {
+    await page.goto(`${site.origin}/input`);
     const batch = await page.batch([
       { kind: 'mouseMove', x: 350, y: 50 },
       { kind: 'mouseDown' },

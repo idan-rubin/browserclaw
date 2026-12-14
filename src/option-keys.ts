@@ -258,7 +258,16 @@ export const OPTION_SPECS = {
   'page.upload': { call: 'page.upload(ref, paths, options?)', args: [null, null, { keys: UPLOAD_KEYS }] },
   'page.armDialog': {
     call: 'page.armDialog(options)',
-    args: [keys<DialogOptions>({ accept: '', promptText: '?', timeoutMs: '?' })],
+    args: [
+      keys<DialogOptions>({
+        accept: '',
+        frameRef: '?',
+        expectedMessage: '?',
+        expectedType: '?',
+        promptText: '?',
+        timeoutMs: '?',
+      }),
+    ],
   },
   'page.armFileUpload': { call: 'page.armFileUpload(paths?, options?)', args: [null, { keys: UPLOAD_KEYS }] },
   'page.batch': {
@@ -386,7 +395,9 @@ export const OPTION_SPECS = {
   },
   'page.setHttpCredentials': {
     call: 'page.setHttpCredentials(options)',
-    args: [keys<HttpCredentials>({ username: '?', password: '?', origin: '?', clear: '?' })],
+    args: [
+      keys<Pick<HttpCredentials, keyof HttpCredentials>>({ username: '?', password: '?', origin: '?', clear: '?' }),
+    ],
   },
   'page.setGeolocation': {
     call: 'page.setGeolocation(options)',

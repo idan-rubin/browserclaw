@@ -48,7 +48,15 @@ export function generateApiReference(root: string): ApiReference {
 
   const objectProperties = (type: ts.Type): ts.Symbol[] | undefined => {
     const t = checker.getNonNullableType(type);
-    if ((t.flags & ts.TypeFlags.Object) === 0 || checker.isArrayType(t) || t.getCallSignatures().length > 0)
+    const variants = t.isUnion() ? t.types : [t];
+    if (
+      variants.some(
+        (variant) =>
+          (variant.flags & ts.TypeFlags.Object) === 0 ||
+          checker.isArrayType(variant) ||
+          variant.getCallSignatures().length > 0,
+      )
+    )
       return undefined;
     const props = checker.getPropertiesOfType(t);
     return props.length === 0 ? undefined : props;
@@ -58,7 +66,8 @@ export function generateApiReference(root: string): ApiReference {
     props.map((p) => {
       const decl = p.valueDeclaration ?? p.declarations?.[0];
       const propType = decl === undefined ? checker.getTypeOfSymbol(p) : checker.getTypeOfSymbolAtLocation(p, decl);
-      const node = decl !== undefined && ts.isPropertySignature(decl) ? decl.type : undefined;
+      const node =
+        p.declarations?.length === 1 && decl !== undefined && ts.isPropertySignature(decl) ? decl.type : undefined;
       const out: ApiProperty = {
         name: p.getName(),
         type: typeText(node, () => checker.getNonNullableType(propType)),

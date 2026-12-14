@@ -130,6 +130,11 @@ export interface BatchActionOk {
 /** Result of a single action within a batch. */
 export type BatchActionResult = BatchActionOk | { ok: false; error: string };
 
+interface BatchBoundary {
+  navigated: boolean;
+  observed: Map<Page, (frame: Frame) => void>;
+}
+
 function stepResult(receipt: ActionReceipt): BatchActionOk {
   return isNonEmptyReceipt(receipt) ? { ok: true, receipt } : { ok: true };
 }
@@ -145,6 +150,19 @@ export async function executeSingleAction(
   depth = 0,
   ssrfPolicy?: SsrfPolicy,
   signal?: AbortSignal,
+): Promise<BatchActionOk> {
+  return await executeSingleActionWithBoundary(action, cdpUrl, targetId, evaluateEnabled, depth, ssrfPolicy, signal);
+}
+
+async function executeSingleActionWithBoundary(
+  action: BatchAction,
+  cdpUrl: string,
+  targetId: string | undefined,
+  evaluateEnabled: boolean,
+  depth = 0,
+  ssrfPolicy?: SsrfPolicy,
+  signal?: AbortSignal,
+  boundary?: BatchBoundary,
 ): Promise<BatchActionOk> {
   if (depth > MAX_BATCH_DEPTH) throw new Error(`Batch nesting depth exceeds maximum of ${String(MAX_BATCH_DEPTH)}`);
   const effectiveTargetId = action.targetId ?? targetId;
@@ -332,7 +350,7 @@ export async function executeSingleAction(
       });
       return { ok: true };
     case 'batch': {
-      const nested = await batchViaPlaywright({
+      const nestedOptions = {
         signal: effectiveSignal,
         cdpUrl,
         targetId: effectiveTargetId,
@@ -341,7 +359,10 @@ export async function executeSingleAction(
         evaluateEnabled,
         depth: depth + 1,
         ssrfPolicy,
-      });
+      };
+      const nested = boundary
+        ? await executeBatchWithBoundary(nestedOptions, boundary)
+        : await batchViaPlaywright(nestedOptions);
       const failure = nested.results.find((result) => !result.ok);
       if (failure?.ok === false) throw new Error(failure.error);
       return { ok: true, result: nested };
@@ -401,6 +422,28 @@ export async function executeSingleAction(
   }
 }
 
+function hasCrossedBatchBoundary(boundary: BatchBoundary): boolean {
+  return boundary.navigated || [...boundary.observed.keys()].some((page) => page.isClosed());
+}
+
+function appendBoundaryError(results: BatchActionResult[]): void {
+  results.push({ ok: false, error: 'Batch stopped before this action because a target navigated or closed.' });
+}
+
+async function observeBatchTarget(
+  opts: Parameters<typeof batchViaPlaywright>[0],
+  boundary: BatchBoundary,
+  targetId: string | undefined,
+): Promise<void> {
+  const page = await getPageForTargetId({ ...opts, targetId });
+  if (boundary.observed.has(page)) return;
+  const onNavigated = (frame: Frame) => {
+    if (frame === page.mainFrame()) boundary.navigated = true;
+  };
+  boundary.observed.set(page, onNavigated);
+  page.on('framenavigated', onNavigated);
+}
+
 /**
  * Execute multiple browser actions in sequence.
  * Stops after a target navigates or closes; the first skipped action receives an error result.
@@ -420,6 +463,18 @@ export async function batchViaPlaywright(opts: {
   ssrfPolicy?: SsrfPolicy;
   signal?: AbortSignal;
 }): Promise<{ results: BatchActionResult[] }> {
+  const boundary: BatchBoundary = { navigated: false, observed: new Map() };
+  try {
+    return await executeBatchWithBoundary(opts, boundary);
+  } finally {
+    for (const [page, onNavigated] of boundary.observed) page.off('framenavigated', onNavigated);
+  }
+}
+
+async function executeBatchWithBoundary(
+  opts: Parameters<typeof batchViaPlaywright>[0],
+  boundary: BatchBoundary,
+): Promise<{ results: BatchActionResult[] }> {
   const depth = opts.depth ?? 0;
   if (depth > MAX_BATCH_DEPTH) throw new Error(`Batch nesting depth exceeds maximum of ${String(MAX_BATCH_DEPTH)}`);
   if (opts.actions.length > MAX_BATCH_ACTIONS)
@@ -428,62 +483,56 @@ export async function batchViaPlaywright(opts: {
   const results: BatchActionResult[] = [];
   const evaluateEnabled = opts.evaluateEnabled !== false;
   const deadline = Date.now() + MAX_BATCH_TIMEOUT_MS;
-  const observed = new Map<Page, (frame: Frame) => void>();
-  const boundary = { navigated: false };
-  const hasClosedPage = () => [...observed.keys()].some((page) => page.isClosed());
-  const crossedBoundary = () => {
-    if (!boundary.navigated && !hasClosedPage()) return false;
-    results.push({ ok: false, error: 'Batch stopped before this action because a target navigated or closed.' });
-    return true;
-  };
-  const observeTarget = async (targetId: string | undefined) => {
-    const page = await getPageForTargetId({ ...opts, targetId });
-    if (observed.has(page)) return;
-    const onNavigated = (frame: Frame) => {
-      if (frame === page.mainFrame()) boundary.navigated = true;
-    };
-    observed.set(page, onNavigated);
-    page.on('framenavigated', onNavigated);
-  };
 
-  try {
-    for (const action of opts.actions) {
-      opts.signal?.throwIfAborted();
-      if (crossedBoundary()) break;
-      if (Date.now() > deadline) {
-        results.push({ ok: false, error: 'Batch timeout exceeded' });
+  for (const [index, action] of opts.actions.entries()) {
+    opts.signal?.throwIfAborted();
+    if (hasCrossedBatchBoundary(boundary)) {
+      appendBoundaryError(results);
+      break;
+    }
+    if (Date.now() > deadline) {
+      results.push({ ok: false, error: 'Batch timeout exceeded' });
+      break;
+    }
+    try {
+      try {
+        await observeBatchTarget(opts, boundary, action.targetId ?? opts.targetId);
+      } catch (error) {
+        // Closing an already missing explicit target remains idempotent.
+        if (action.kind !== 'close' || !(error instanceof BrowserTabNotFoundError)) throw error;
+      }
+      if (hasCrossedBatchBoundary(boundary)) {
+        appendBoundaryError(results);
         break;
       }
-      try {
-        try {
-          await observeTarget(action.targetId ?? opts.targetId);
-        } catch (error) {
-          // Closing an already missing explicit target remains idempotent.
-          if (action.kind !== 'close' || !(error instanceof BrowserTabNotFoundError)) throw error;
-        }
-        if (crossedBoundary()) break;
-        results.push(
-          await executeSingleAction(
-            action,
-            opts.cdpUrl,
-            opts.targetId,
-            evaluateEnabled,
-            depth,
-            opts.ssrfPolicy,
-            opts.signal,
-          ),
-        );
-      } catch (err) {
-        if (err instanceof InvalidBrowserNavigationUrlError) throw err;
-        const message = err instanceof Error ? err.message : String(err);
-        results.push({ ok: false, error: message });
-        // Always stop on page-destroying errors regardless of stopOnError setting
-        if (err instanceof BrowserTabNotFoundError || err instanceof BlockedBrowserTargetError) break;
-        if (opts.stopOnError !== false) break;
+      results.push(
+        await executeSingleActionWithBoundary(
+          action,
+          opts.cdpUrl,
+          opts.targetId,
+          evaluateEnabled,
+          depth,
+          opts.ssrfPolicy,
+          opts.signal,
+          boundary,
+        ),
+      );
+      if (hasCrossedBatchBoundary(boundary)) {
+        if (index + 1 < opts.actions.length) appendBoundaryError(results);
+        break;
+      }
+    } catch (err) {
+      if (err instanceof InvalidBrowserNavigationUrlError) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      results.push({ ok: false, error: message });
+      // Always stop on page-destroying errors regardless of stopOnError setting
+      if (err instanceof BrowserTabNotFoundError || err instanceof BlockedBrowserTargetError) break;
+      if (opts.stopOnError !== false) break;
+      if (hasCrossedBatchBoundary(boundary)) {
+        if (index + 1 < opts.actions.length) appendBoundaryError(results);
+        break;
       }
     }
-    return { results };
-  } finally {
-    for (const [page, onNavigated] of observed) page.off('framenavigated', onNavigated);
   }
+  return { results };
 }
