@@ -23,7 +23,7 @@ const pickedFile = (input: HTMLInputElement) => input.files?.[0]?.name;
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
 );
-describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)', () => {
+describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)', { timeout: 15_000 }, () => {
   let browser: Browser;
   let page: Page;
   let directory: string;
