@@ -24,7 +24,16 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="./docs/api.md">API reference</a> ·
   <a href="./examples">Examples</a> ·
-  <a href="./PATTERNS.md">Agent patterns</a>
+  <a href="./PATTERNS.md">Agent patterns</a> ·
+  <a href="#security">Security</a>
+</p>
+
+<p align="center">
+  We review changes with
+  <a href="https://github.com/anthropics/claude-plugins-official/tree/main/plugins/security-guidance"><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/light/claude-color.png" width="18" height="18" align="absmiddle" alt="" />&nbsp;<b>Claude&nbsp;Code</b></a>
+  and monitor commits with
+  <a href="https://help.openai.com/en/articles/20001107-codex-security"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/dark/openai.png" /><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/light/openai.png" width="18" height="18" align="absmiddle" alt="" /></picture>&nbsp;<b>OpenAI&nbsp;Daybreak</b></a>.<br />
+  <sub>Daybreak reported no findings for the <a href="https://github.com/idan-rubin/browserclaw/commit/a1c85db1fb3ba8d8ac51827d2cb91ac1d9aed78c">v0.22.0&nbsp;commit</a>.</sub>
 </p>
 
 ```typescript
@@ -306,9 +315,6 @@ For recurring agent problems such as keeping credentials out of the model's hist
 We use [Claude Code’s Security Guidance plugin](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/security-guidance)
 to review changes during development. [OpenAI Daybreak Defense Factory](https://help.openai.com/en/articles/20001107-codex-security)
 automatically scans new commits to `main`.
-
-Daybreak reported no findings in its scan of the
-[v0.22.0 release commit](https://github.com/idan-rubin/browserclaw/commit/a1c85db1fb3ba8d8ac51827d2cb91ac1d9aed78c).
 
 To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 
