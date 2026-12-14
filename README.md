@@ -29,11 +29,9 @@
 </p>
 
 <p align="center">
-  We review changes with
-  <a href="https://github.com/anthropics/claude-plugins-official/tree/main/plugins/security-guidance"><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/light/claude-color.png" width="18" height="18" align="absmiddle" alt="" />&nbsp;<b>Claude&nbsp;Code</b></a>
-  and monitor commits with
-  <a href="https://help.openai.com/en/articles/20001107-codex-security"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/dark/openai.png" /><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/light/openai.png" width="18" height="18" align="absmiddle" alt="" /></picture>&nbsp;<b>OpenAI&nbsp;Daybreak</b></a>.<br />
-  <sub>Daybreak reported no findings for the <a href="https://github.com/idan-rubin/browserclaw/commit/a1c85db1fb3ba8d8ac51827d2cb91ac1d9aed78c">v0.22.0&nbsp;commit</a>.</sub>
+  <a href="https://github.com/anthropics/claude-plugins-official/tree/main/plugins/security-guidance"><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/light/claude-color.png" width="20" height="20" align="absmiddle" alt="" />&nbsp;<b>Claude&nbsp;Code</b></a> security reviews<br />
+  <a href="https://openai.com/daybreak/defense-factory/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/daybreak-dark.svg" /><img src="assets/daybreak.svg" width="24" height="24" align="absmiddle" alt="" /></picture>&nbsp;<b>OpenAI&nbsp;Daybreak</b></a> commit scans<br />
+  <sub>Daybreak found no issues in the <a href="https://github.com/idan-rubin/browserclaw/commit/a1c85db1fb3ba8d8ac51827d2cb91ac1d9aed78c">v0.22.0&nbsp;commit</a>.</sub>
 </p>
 
 ```typescript
