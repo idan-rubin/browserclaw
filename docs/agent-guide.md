@@ -293,13 +293,15 @@ Stage local files in the directory that `ensureUploadStagingDirectory()` from `b
 To attach to an already-running Chrome and work in the tab that is in front:
 
 ```typescript
-const browser = await BrowserClaw.connect('http://localhost:9222');
+const browser = await BrowserClaw.connect('https://chrome.example.com', {
+  ssrfPolicy: { hostnameAllowlist: ['chrome.example.com', 'demo.playwright.dev'] },
+});
 const page = await browser.currentPage(); // prefers the focused content tab
 await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
 ```
 
 Always call `stop()` when finished: it closes a Chrome you launched, even if connected handles remain, and leaves one you only connected to running.
-Loopback CDP connections work by default. An explicit hostname filter also applies to the CDP endpoint. For a private remote Chrome, pass its exact hostname in `connect`’s `ssrfPolicy.allowedHostnames`.
+By default, `launch()` checks the IP address Chrome will connect to. With `connect()`, list trusted website and asset hosts in `ssrfPolicy.hostnameAllowlist` because Chrome controls DNS. Pass an explicit CDP URL when using `authToken`. Loopback CDP connections work by default. An explicit hostname filter also applies to the CDP endpoint. For a private remote Chrome, pass its exact hostname in `connect`’s `ssrfPolicy.allowedHostnames`.
 
 Navigation to private and loopback addresses is blocked by default. When the user asks for local access, allow only that host: `launch({ ssrfPolicy: { allowedHostnames: ['localhost'] } })` (list the exact host you navigate to, for example `127.0.0.1`). Use `dangerouslyAllowPrivateNetwork: true` only when the user asks for the whole private network. To limit browsing to trusted sites, set `ssrfPolicy.requireAllowlistedHostnames` to `true` and list public names in `hostnameAllowlist`. This filter grants no private-network access.
 

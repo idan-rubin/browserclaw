@@ -1,3 +1,5 @@
+import type { Download } from 'playwright-core';
+
 import type { LaunchOptions } from './types.js';
 
 type Limits = Pick<LaunchOptions, 'maxDownloadBytes' | 'maxTotalDownloadBytes'>;
@@ -27,6 +29,31 @@ export function createDownloadBudget({
 }
 
 export type DownloadBudget = ReturnType<typeof createDownloadBudget>;
+
+const claimed = new WeakSet();
+
+export function claimDownload(download: Download): void {
+  claimed.add(download);
+}
+
+export function discardUnclaimedDownload(download: Download): void {
+  // The page and context receive the same event during one dispatch.
+  queueMicrotask(() => {
+    if (!claimed.has(download)) discardDownload(download);
+  });
+}
+
+export function discardDownload(download: Download): void {
+  void download
+    .cancel()
+    .catch((error: unknown) => {
+      console.warn('[browserclaw] could not cancel unclaimed download', error);
+    })
+    .then(() => download.delete())
+    .catch((error: unknown) => {
+      console.warn('[browserclaw] could not remove unclaimed download', error);
+    });
+}
 
 export class DownloadProgress {
   private bytes = 0;

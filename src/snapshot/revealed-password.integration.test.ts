@@ -145,6 +145,53 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     for (const text of [heading, button, total]) expect(nodes.some((node) => node.name === text)).toBe(true);
   });
 
+  it('keeps an OTP entered before the first snapshot masked', async () => {
+    await page.setContent(
+      `<input autocomplete="one-time-code" oninput="this.removeAttribute('autocomplete'); this.removeAttribute('data-bc-password')">`,
+    );
+    await typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET });
+    expect(await page.locator('input').inputValue()).toBe(SECRET);
+    for (const capture of Object.values(captures)) expect(await capture()).not.toContain(SECRET);
+  });
+
+  it.each(['input', 'textarea'])('remembers a sensitive %s after autocomplete and marker removal', async (tag) => {
+    await page.setContent(`<${tag} autocomplete="section-a one-time-code"></${tag}><button>Continue</button>`);
+    const field = page.locator(tag);
+    await snapshotAi({ cdpUrl: 'test' });
+    await field.fill(SECRET);
+    await field.evaluate((el) => {
+      el.removeAttribute('autocomplete');
+      el.removeAttribute('data-bc-password');
+    });
+    for (const capture of Object.values(captures)) {
+      const result = await capture();
+      expect(result).not.toContain(SECRET);
+      expect(result).toContain('Continue');
+    }
+  });
+
+  it.each(
+    [
+      ['7', '3', '7', '9'],
+      ['7', '3', '7', '9', '3', '1'],
+      ['1234', '4321', '1234', '7890'],
+    ].map((parts) => ({ parts })),
+  )('masks segmented codes in ordinary metadata for $parts', async ({ parts }) => {
+    const code = parts.join('');
+    await page.setContent(
+      parts.map((value) => `<input autocomplete="one-time-code" value="${value}">`).join('') +
+        `<button aria-label="Verify ${code}" data-key="key-${code}" id="id-${code}">Continue</button>`,
+    );
+    for (const result of [
+      await snapshotAi({ cdpUrl: 'test', options: { locators: true } }),
+      await snapshotRole({ cdpUrl: 'test' }),
+      await snapshotAria({ cdpUrl: 'test' }),
+    ]) {
+      expect(JSON.stringify(result)).not.toContain(code);
+      expect(JSON.stringify(result)).toContain('[redacted]');
+    }
+  });
+
   const captures = {
     ai: async () => (await snapshotAi({ cdpUrl: 'test' })).snapshot,
     'aria refs': async () => (await snapshotRole({ cdpUrl: 'test', refsMode: 'aria' })).snapshot,

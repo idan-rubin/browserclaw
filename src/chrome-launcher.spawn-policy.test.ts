@@ -125,6 +125,16 @@ describe('Chrome spawn policy', () => {
     expect(process.env.MALLOC_CONF).toBe('background_thread:true');
   });
 
+  it.each(['--no-proxy-server', '--proxy-server=http://proxy.test', '--proxy-bypass-list=*'])(
+    'refuses %s before spawning a browser with managed DNS',
+    async (arg) => {
+      await expect(launchChrome({ executablePath, userDataDir, chromeArgs: [arg] }, {})).rejects.toThrow(
+        'cannot bypass the browser network policy',
+      );
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
   it('strips child proxy environment while preserving the parent, unrelated env and explicit proxy args', async () => {
     const keys = [
       'HTTP_PROXY',

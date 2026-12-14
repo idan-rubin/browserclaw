@@ -2267,7 +2267,13 @@ export class BrowserClaw {
     const outputRoots = opts.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts.stealth === true;
-    const chrome = await launchChrome(opts);
+    const ssrfPolicy = structuredClone(
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
+      opts.allowInternal === true
+        ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true }
+        : (opts.ssrfPolicy ?? {}),
+    );
+    const chrome = await launchChrome(opts, ssrfPolicy);
     let releaseConnectionOnLaunchFailure: (() => Promise<boolean>) | undefined;
     try {
       const cdpUrl = chrome.cdpUrl;
@@ -2280,10 +2286,6 @@ export class BrowserClaw {
       chrome.proc.once('exit', releaseOnExit);
       if (chrome.proc.exitCode !== null || chrome.proc.signalCode !== null)
         throw new Error(LAUNCHED_BROWSER_EXITED_MESSAGE);
-      /* eslint-disable @typescript-eslint/no-deprecated -- backward-compat bridge for allowInternal */
-      const ssrfPolicy =
-        opts.allowInternal === true ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true } : opts.ssrfPolicy;
-      /* eslint-enable @typescript-eslint/no-deprecated */
       const connected = await connectBrowser(cdpUrl, undefined, undefined, { stealth }, undefined, 'own');
       lease.bind(connected.browser);
       const telemetry: RunTelemetry = {
@@ -2345,8 +2347,10 @@ export class BrowserClaw {
    *
    * @example
    * ```ts
-   * // Chrome started with: chrome --remote-debugging-port=9222
-   * const browser = await BrowserClaw.connect('http://localhost:9222');
+   * // Include the CDP gateway and the sites Chrome will visit.
+   * const browser = await BrowserClaw.connect('https://chrome.example.com', {
+   *   ssrfPolicy: { hostnameAllowlist: ['chrome.example.com', 'demo.playwright.dev'] },
+   * });
    * const page = await browser.currentPage(); // the tab in front
    * await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
    * ```
@@ -2359,7 +2363,8 @@ export class BrowserClaw {
     const stealth = opts?.stealth === true;
     const connectT0 = Date.now();
     let resolvedUrl = cdpUrl;
-    if (resolvedUrl === undefined || resolvedUrl === '') {
+    if (resolvedUrl === undefined || resolvedUrl.trim() === '') {
+      if (opts?.authToken !== undefined) throw new Error('authToken requires an explicit CDP URL.');
       const discovered = await discoverChromeCdpUrl();
       if (discovered === null) {
         throw new Error(
@@ -2370,7 +2375,9 @@ export class BrowserClaw {
     }
     /* eslint-disable @typescript-eslint/no-deprecated -- backward-compat bridge for allowInternal */
     const ssrfPolicy =
-      opts?.allowInternal === true ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true } : opts?.ssrfPolicy;
+      opts?.allowInternal === true
+        ? { ...opts.ssrfPolicy, dangerouslyAllowPrivateNetwork: true }
+        : { ...opts?.ssrfPolicy, requireAllowlistedHostnames: opts?.ssrfPolicy?.requireAllowlistedHostnames ?? true };
     /* eslint-enable @typescript-eslint/no-deprecated */
     const lease = acquireBrowserConnectionLease(resolvedUrl, { authToken: opts?.authToken });
     try {

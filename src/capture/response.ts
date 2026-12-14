@@ -1,6 +1,7 @@
 import type { Request, Response } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
+import { browserEgress } from '../browser-egress.js';
 import { streamResponseBodyForState } from '../cdp-network-log.js';
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import { getPageForTargetId, ensurePageState, normalizeTimeoutMs } from '../connection.js';
@@ -39,6 +40,7 @@ async function assertResponseAllowed(response: Response, opts: CaptureOptions, s
   const url = networkUrl(response.url());
   if (url === undefined) return;
   const server = await raceWithAbort(response.serverAddr(), signal);
+  if (server?.ipAddress === '127.0.0.1' && server.port === browserEgress(opts.cdpUrl)?.port) return;
   if (server) assertBrowserServerAddressAllowed({ url, address: server.ipAddress, ssrfPolicy: opts.ssrfPolicy });
 }
 

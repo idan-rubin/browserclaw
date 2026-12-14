@@ -22,6 +22,14 @@ it.skipIf(realBrowserExecutable === undefined)(
         'content-type': 'application/octet-stream',
         'content-disposition': 'attachment; filename="report.txt"',
       };
+      let stopped = false;
+      site.route('/unclaimed', (_request, response) => {
+        response.on('close', () => {
+          stopped = true;
+        });
+        response.writeHead(200, headers);
+        response.write(Buffer.alloc(64 * 1024));
+      });
       site.route('/slow', (_request, response) => {
         response.writeHead(200, headers);
         response.write(Buffer.alloc(64 * 1024));
@@ -38,6 +46,14 @@ it.skipIf(realBrowserExecutable === undefined)(
         if (ref === undefined) throw new Error('Missing download link');
         return page.download(ref, join(root, path), { timeoutMs: 6000 });
       };
+      const page = await browser.open(site.origin + '/');
+      await page.evaluate(`() => {
+        const link = document.createElement('a');
+        link.href = '/unclaimed';
+        link.download = '';
+        link.click();
+      }`);
+      await expect.poll(() => stopped, { timeout: 4000 }).toBe(true);
       await expect(fetchFile('Pending', 'large.txt')).rejects.toThrow('maxDownloadBytes');
       await fetchFile('Report', 'ok.txt');
       expect(await readFile(join(root, 'ok.txt'), 'utf8')).toBe('1234');

@@ -92,6 +92,10 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
       const to = targets.get(url.searchParams.get('to') ?? '') ?? '';
       const quiet = url.searchParams.has('quiet') ? '<meta name="referrer" content="no-referrer">' : '';
       switch (url.pathname) {
+        case '/worker.js':
+          res.writeHead(200, { 'content-type': 'application/javascript' });
+          res.end("self.onmessage = () => postMessage('ready');");
+          return;
         case '/secret':
           hits.secret += 1;
           html(res, '<p id="secret">internal</p>');
@@ -177,6 +181,28 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
   });
 
   const redirectTo = (target: string): string => route(allowed, '/redirect', target);
+
+  it.each([true, false])('restricts worker creation on managed documents (restricted=%s)', async (restricted) => {
+    await navigateViaPlaywright({ cdpUrl, url: allowed, ssrfPolicy: restricted ? strict : permissive });
+    const started = await page.evaluate(async () => {
+      const run = (url: string) =>
+        new Promise<boolean>((resolve) => {
+          const worker = new Worker(url);
+          worker.onmessage = () => {
+            worker.terminate();
+            resolve(true);
+          };
+          worker.onerror = () => {
+            worker.terminate();
+            resolve(false);
+          };
+          worker.postMessage('start');
+        });
+      const blob = URL.createObjectURL(new Blob(["postMessage('ready')"], { type: 'text/javascript' }));
+      return Promise.all([run('/worker.js'), run(blob)]);
+    });
+    expect(started).toEqual([!restricted, !restricted]);
+  });
 
   it('never sends a redirect hop the policy denies', async () => {
     await expect(

@@ -14,7 +14,7 @@ export interface SsrfPolicy {
   /**
    * Allow navigation to private/internal network addresses.
    * Default: `false` — private/internal/loopback addresses are blocked. Set to `true` to allow them.
-   * Hostname navigation stays exposed to browser-side DNS rebinding; see `requireAllowlistedHostnames`.
+   * Enabling this also disables managed DNS pinning for launched browsers.
    */
   dangerouslyAllowPrivateNetwork?: boolean;
   /**
@@ -47,10 +47,10 @@ export interface SsrfPolicy {
   /**
    * Require every navigation to target an IP-literal URL, an exact `allowedHostnames`
    * entry, or a `hostnameAllowlist` pattern. This rejects unlisted DNS hostnames;
-   * listed names must still be trusted because Chrome resolves them independently.
-   * The gate does not pin browser DNS or grant private-address access to a
-   * `hostnameAllowlist` entry.
-   * Default: `false`. Has no effect when `dangerouslyAllowPrivateNetwork` is `true`.
+   * listed names must be trusted when Chrome resolves them independently.
+   * Default: `true` for connect(), `false` for launch() with managed DNS pinning.
+   * Has no effect when private network access is enabled. Setting it to false
+   * on an external browser exposes it to DNS rebinding without network isolation.
    */
   requireAllowlistedHostnames?: boolean;
   /**
@@ -189,7 +189,7 @@ export interface ConnectOptions {
    */
   allowInternal?: boolean;
   /**
-   * Bearer token for authenticating with the CDP endpoint.
+   * Bearer token for authenticating with an explicit CDP endpoint. Cannot be used with auto-discovery.
    * Required when connecting to a browser instance that has auth enabled
    * (e.g. OpenClaw browser control with gateway.auth.token).
    * It is sent with every later request to that endpoint, including reconnects, until `stop()`.

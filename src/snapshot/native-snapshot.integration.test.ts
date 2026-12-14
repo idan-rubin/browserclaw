@@ -240,7 +240,9 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
             await expect(captures[mode]()).rejects.toThrow('Field sensitivity changed');
           }
           expect(advanced).toBe(true);
-          expect(await captures[mode]()).toContain(nextValue);
+          const next = await captures[mode]();
+          expect(next).toContain('[redacted]');
+          expect(next).not.toContain(nextValue);
         },
       );
     });

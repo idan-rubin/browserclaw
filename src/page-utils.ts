@@ -3,6 +3,7 @@ import { stripVTControlCharacters } from 'node:util';
 import type { Page, Frame, BrowserContext, Browser, Dialog } from 'playwright-core';
 
 import { BlockedBrowserTargetError } from './connection.js';
+import { discardUnclaimedDownload } from './download-budget.js';
 import {
   AmbiguousTargetError,
   BrowserTabNotFoundError,
@@ -403,8 +404,10 @@ export async function observeContext(context: BrowserContext, opts?: ObserveOpti
       /* noop — best-effort stealth for new pages */
     });
   };
+  context.on('download', discardUnclaimedDownload);
   context.on('page', onPage);
   context.once('close', () => {
+    context.off('download', discardUnclaimedDownload);
     context.off('page', onPage);
     stealthInitScriptContexts.delete(context);
   });

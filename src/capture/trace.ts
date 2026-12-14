@@ -1,5 +1,5 @@
 import { getPageForTargetId, ensurePageState, ensureContextState } from '../connection.js';
-import { resolveConfinedOutputRoot, writeViaSiblingTempPath } from '../security.js';
+import { resolveConfinedOutputRoot, writeConfinedOutput } from '../security.js';
 import type { SsrfPolicy } from '../types.js';
 
 export async function traceStartViaPlaywright(opts: {
@@ -49,7 +49,7 @@ export async function traceStopViaPlaywright(opts: {
   // trace regardless of whether the file write/rename succeeds. A failed write should not
   // leave traceActive = true (which would block starting a new trace).
   ctxState.traceActive = false;
-  await writeViaSiblingTempPath({
+  await writeConfinedOutput({
     rootDir,
     targetPath: opts.path,
     writeTemp: async (tempPath) => {
