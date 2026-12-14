@@ -24,7 +24,6 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="./docs/api.md">API reference</a> ·
   <a href="./examples">Examples</a> ·
-  <a href="./PATTERNS.md">Agent patterns</a> ·
   <a href="#security">Security</a>
 </p>
 
@@ -309,7 +308,7 @@ Run from the source tree:
 npx tsx examples/basic.ts
 ```
 
-For recurring agent problems such as keeping credentials out of the model's history, see [PATTERNS.md](./PATTERNS.md).
+If your agent needs to sign in, see [Keep credentials out of model history](./docs/credential-handling.md).
 
 ## Security
 
