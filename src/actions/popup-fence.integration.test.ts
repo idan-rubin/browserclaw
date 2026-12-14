@@ -464,7 +464,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     pages.set(
       '/self-closing',
       button(
-        "const a = document.createElement('a'); a.href = '/framehost'; document.body.append(a); a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, metaKey: true })); window.close();",
+        "const a = document.createElement('a'); a.href = '/framehost'; document.body.append(a); a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, metaKey: true })); setTimeout(() => window.close(), 0);",
       ),
     );
     const page = await openTab(button(`window.open('/self-closing')`));
@@ -486,6 +486,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     if (outcome !== undefined) expect(outcome).toBeInstanceOf(Error);
     const opened = await vi.waitFor(
       async () => {
+        expect((await tabIds()).has(popup)).toBe(false);
         const tab = await onlyNewTab(before);
         expect(tab.url).toBe(`${allowed}/framehost`);
         return browser.page(tab.targetId);
