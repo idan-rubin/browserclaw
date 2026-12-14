@@ -301,9 +301,20 @@ npx tsx examples/basic.ts
 
 For recurring agent problems such as keeping credentials out of the model's history, see [PATTERNS.md](./PATTERNS.md).
 
+## Security
+
+We use [Claude Code’s Security Guidance plugin](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/security-guidance)
+to review changes during development. [OpenAI Daybreak Defense Factory](https://help.openai.com/en/articles/20001107-codex-security)
+automatically scans new commits to `main`.
+
+Daybreak reported no findings in its scan of the
+[v0.22.0 release commit](https://github.com/idan-rubin/browserclaw/commit/a1c85db1fb3ba8d8ac51827d2cb91ac1d9aed78c).
+
+To report a vulnerability, see [SECURITY.md](./SECURITY.md).
+
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md). Coding agents working on this repo: [AGENTS.md](./AGENTS.md). To report a vulnerability, see [SECURITY.md](./SECURITY.md).
+See [CONTRIBUTING.md](./CONTRIBUTING.md). Coding agents working on this repo: [AGENTS.md](./AGENTS.md).
 
 ## Acknowledgments
 
