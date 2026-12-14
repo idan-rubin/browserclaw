@@ -461,12 +461,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
   });
 
   it('fences the tab a popup asks for right before it closes itself', async () => {
-    pages.set(
-      '/self-closing',
-      button(
-        "const a = document.createElement('a'); a.href = '/framehost'; document.body.append(a); a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, metaKey: true })); setTimeout(() => window.close(), 0);",
-      ),
-    );
+    pages.set('/self-closing', button("window.open('/framehost'); window.close();"));
     const page = await openTab(button(`window.open('/self-closing')`));
     const first = await tabIds();
     await page.clickBySelector('#t');
