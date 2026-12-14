@@ -6,8 +6,6 @@ Recurring patterns for building reliable agents on top of browserclaw.
 
 ## Credential Indirection
 
-_Inspired by [Felix Mortas](https://github.com/felixmortas)' [email-cons-agent](https://github.com/felixmortas/email-cons-agent), which demonstrated that keeping secrets out of the LLM message history is both straightforward and essential for production deployments._
-
 ### The problem
 
 The most natural way to log into a service with an AI agent looks something like this:
