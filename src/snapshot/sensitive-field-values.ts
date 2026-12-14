@@ -13,7 +13,12 @@ import {
 import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
-import { rememberPasswordFields, SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
+import {
+  remainingFieldsEmpty,
+  rememberPasswordFields,
+  SnapshotFormChangedError,
+  withPageFieldSensitivity,
+} from './sensitivity-guard.js';
 
 export { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR } from './field-descriptor.js';
 
@@ -39,12 +44,14 @@ export function fieldRedactor(values: ReadonlySet<string>): (text: string) => st
     }
   }
   if (!variants.size) return (text) => text;
-  const ordered = [...variants].sort((a, b) => b.length - a.length);
+  const long = [...variants].filter((value) => value.length >= 6).sort((a, b) => b.length - a.length);
   return (text) => {
-    if (text === REDACTED_FIELD_VALUE) return text;
+    if (!text || text === REDACTED_FIELD_VALUE) return text;
     const normalized = normalizePrintedText(text);
-    for (const value of ordered) {
-      if (text.includes(value) || normalized.includes(value)) return REDACTED_FIELD_VALUE;
+    if (variants.has(text) || variants.has(normalized)) return REDACTED_FIELD_VALUE;
+    for (const value of long) {
+      if (text.includes(value)) text = text.replaceAll(value, REDACTED_FIELD_VALUE);
+      else if (normalized.includes(value)) return REDACTED_FIELD_VALUE;
     }
     return text;
   };
@@ -313,6 +320,12 @@ async function unmarkedPasswordFrames(
 ): Promise<Frame[]> {
   const frames = page.frames().filter((frame) => !guarded.has(frame));
   if (frames.length === 0) return [];
+  const until = performance.now() + timeoutMs;
+  if (
+    selector === SENSITIVE_FIELD_SELECTOR &&
+    (await remainingFieldsEmpty(page, guarded.has(page.mainFrame()), timeoutMs))
+  )
+    return [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -325,9 +338,12 @@ async function unmarkedPasswordFrames(
         });
       })(),
       new Promise<Frame[]>((resolve) => {
-        timer = setTimeout(() => {
-          resolve(frames);
-        }, timeoutMs);
+        timer = setTimeout(
+          () => {
+            resolve(frames);
+          },
+          Math.max(1, until - performance.now()),
+        );
       }),
     ]);
   } finally {

@@ -274,6 +274,23 @@ describe('interaction request policy enforcement', () => {
     expect(page.url()).toContain('169.254.169.254');
   });
 
+  it('keeps transport shutdown quiet without suppressing unexpected resource errors', async () => {
+    const { page, fence } = fixture();
+    await withPageNavigationRequestGuard({ cdpUrl: 'http://localhost:39990', page, action: () => Promise.resolve() });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const message of ['CDP transport closed', 'unexpected response']) {
+      fence.failNext('Fetch.failRequest', new Error(message));
+      fence.emit('Fetch.requestPaused', {
+        requestId: message,
+        resourceType: 'Image',
+        request: { url: 'http://127.0.0.1/image', headers: {} },
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('unexpected response'));
+  });
+
   it('pauses every resource type before dispatch', async () => {
     const { page, fence } = fixture();
     await withPageNavigationRequestGuard({

@@ -5,7 +5,11 @@ import { EventEmitter } from 'node:events';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
 
 import { newPageCdpSession } from '../cdp-session.js';
-import { assertBrowserNavigationAllowed, type BrowserNavigationPolicyOptions } from '../security.js';
+import {
+  assertBrowserNavigationAllowed,
+  isPrivateNetworkAllowedByPolicy,
+  type BrowserNavigationPolicyOptions,
+} from '../security.js';
 
 export const NAVIGATION_AUTHORITY_TIMEOUT_MS = 20_000;
 export const MAX_CHECKED_ORIGINS = 256;
@@ -642,7 +646,14 @@ export function createTabFence(
             () => settleInterception(target, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }),
           )
           .catch((error: unknown) => {
-            if (states.has(target)) console.warn('[browserclaw] could not settle a resource request', error);
+            if (
+              !states.has(target) ||
+              owner.isClosed() ||
+              isClosedTargetError(error) ||
+              describeError(error).includes('CDP transport closed')
+            )
+              return;
+            console.warn('[browserclaw] could not settle a resource request: ' + describeError(error));
           });
         return;
       }
@@ -1192,7 +1203,7 @@ export type NavigationAuthorityRelease = ((options?: {
 
 const socketRoutes = new WeakMap<Page, Promise<void>>();
 
-async function tabFenceFor(page: Page): Promise<TabFence> {
+async function tabFenceFor(page: Page, policy: BrowserNavigationPolicyOptions): Promise<TabFence> {
   let fence = tabFences.get(page);
   if (!fence) {
     const registry = popupFenceRegistry(page);
@@ -1215,7 +1226,16 @@ async function tabFenceFor(page: Page): Promise<TabFence> {
       tabFences.set(page, fence);
     }
   }
-  if (typeof page.routeWebSocket === 'function') {
+  const unrestricted = [
+    policy.ssrfPolicy ?? policy.standingSsrfPolicy,
+    policy.standingSsrfPolicy ?? policy.ssrfPolicy,
+  ].every(
+    (destinations) =>
+      isPrivateNetworkAllowedByPolicy(destinations) &&
+      (destinations?.hostnameAllowlist?.length ?? 0) === 0 &&
+      (destinations?.blockedHostnames?.length ?? 0) === 0,
+  );
+  if (!unrestricted && typeof page.routeWebSocket === 'function') {
     let route = socketRoutes.get(page);
     if (!route) {
       route = page.routeWebSocket(/^wss?:/i, async (socket) => {
@@ -1239,7 +1259,7 @@ async function tabFenceFor(page: Page): Promise<TabFence> {
 }
 
 export async function ensureTabFence(page: Page, policy: BrowserNavigationPolicyOptions): Promise<void> {
-  const fence = await tabFenceFor(page);
+  const fence = await tabFenceFor(page, policy);
   fence.standing.set(policy);
   await fence.ready;
 }
@@ -1279,7 +1299,7 @@ export async function installNavigationAuthorityFence(
   onFailure: (error: unknown) => void,
   handleDocument?: FencedDocumentHandler,
 ): Promise<NavigationAuthorityRelease> {
-  const tab = await tabFenceFor(page);
+  const tab = await tabFenceFor(page, policy);
   const { session, states, initialization, invocations, notify } = tab;
   const sinceSeq = tab.requestSeq();
   const inFlight = new Set<Promise<void>>();

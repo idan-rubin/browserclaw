@@ -2189,10 +2189,7 @@ export class CrawlPage {
  * ```ts
  * import { BrowserClaw } from 'browserclaw';
  *
- * const browser = await BrowserClaw.launch({
- *   url: 'https://demo.playwright.dev/todomvc',
- *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
- * });
+ * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
  * const page = await browser.currentPage();
  *
  * const { snapshot, refs } = await page.snapshot();
@@ -2252,23 +2249,15 @@ export class BrowserClaw {
    * @example
    * ```ts
    * // Launch and navigate to a URL
-   * const browser = await BrowserClaw.launch({
-   *   url: 'https://demo.playwright.dev/todomvc',
-   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
-   * });
+   * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
    *
    * // Headless mode
-   * const browser = await BrowserClaw.launch({
-   *   url: 'https://demo.playwright.dev/todomvc',
-   *   headless: true,
-   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
-   * });
+   * const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc', headless: true });
    *
    * // Specific browser
    * const browser = await BrowserClaw.launch({
    *   url: 'https://demo.playwright.dev/todomvc',
    *   executablePath: '/usr/bin/google-chrome',
-   *   ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
    * });
    * ```
    */
@@ -2357,9 +2346,7 @@ export class BrowserClaw {
    * @example
    * ```ts
    * // Chrome started with: chrome --remote-debugging-port=9222
-   * const browser = await BrowserClaw.connect('http://localhost:9222', {
-   *   ssrfPolicy: { allowedHostnames: ['localhost'], hostnameAllowlist: ['localhost', 'demo.playwright.dev'] },
-   * });
+   * const browser = await BrowserClaw.connect('http://localhost:9222');
    * const page = await browser.currentPage(); // the tab in front
    * await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
    * ```
@@ -2587,10 +2574,7 @@ export class BrowserClaw {
    *
    * @example
    * ```ts
-   * const browser = await BrowserClaw.launch({
-   *   url: 'https://example.com',
-   *   ssrfPolicy: { hostnameAllowlist: ['example.com'] },
-   * });
+   * const browser = await BrowserClaw.launch({ url: 'https://example.com' });
    * const page = await browser.currentPage();
    *
    * // ... do work ...

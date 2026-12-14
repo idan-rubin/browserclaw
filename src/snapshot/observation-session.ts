@@ -6,6 +6,7 @@ import { withPlaywrightPageCdpSession } from '../connection.js';
 
 export interface ObservationTopology {
   mainFrame: string;
+  observerContextId?: number;
   roots: { id: number; frame: string; closed: boolean; openHost?: string }[];
   /** The loader of the document each frame shows. */
   documents: Map<string, string>;
@@ -91,6 +92,10 @@ class MainRendererSession {
     this.busy = false;
     if (!this.closed) this.idle = setTimeout(this.close, 10_000).unref();
   }
+}
+
+export function hasFrameTopology(page: Page): boolean {
+  return sessions.get(page)?.cache.topology !== undefined;
 }
 
 export async function withMainFrameTopology<T>(

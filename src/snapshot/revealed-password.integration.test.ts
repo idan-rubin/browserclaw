@@ -94,6 +94,57 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     }
   });
 
+  it('rechecks previously empty fields in nested documents before returning metadata', async () => {
+    await page.setContent('<button>Next</button><iframe srcdoc="<input type=password>"></iframe>');
+    const capture = () => snapshotAi({ cdpUrl: 'test' });
+    await capture();
+    await capture();
+    const field = page.frameLocator('iframe').locator('input');
+    await field.fill(SECRET);
+    await page.locator('button').evaluate((button, text) => {
+      button.setAttribute('data-label', text);
+    }, SECRET);
+    const result = await capture();
+    expect(JSON.stringify(result)).not.toContain(SECRET);
+    expect(result.snapshot).toContain('Next');
+  });
+
+  it('keeps surrounding text and structured labels readable for one-digit code fields', async () => {
+    const heading = 'Enter the code we sent to --1234';
+    const button = 'Resend code in 10s';
+    const total = 'Order #4512 total $19.99';
+    const digits = ['1', '2', '4', '5', '9', '0'];
+    await page.setContent(
+      '<h1>' +
+        heading +
+        '</h1>' +
+        digits
+          .map(
+            (digit, i) =>
+              '<input aria-label="Digit ' + String(i + 1) + '" autocomplete="one-time-code" value="' + digit + '">',
+          )
+          .join('') +
+        '<button>' +
+        button +
+        '</button><p>' +
+        total +
+        '</p>',
+    );
+    for (const result of [await snapshotAi({ cdpUrl: 'test' }), await snapshotRole({ cdpUrl: 'test' })]) {
+      for (const text of [heading, button, total]) expect(result.snapshot).toContain(text);
+      const fields = Object.values(result.refs).filter((info) => info.role === 'textbox');
+      expect(fields.map((field) => field.name)).toEqual(digits.map((_d, i) => 'Digit ' + String(i + 1)));
+      const lines = result.snapshot.split('\n').filter((line) => line.includes('textbox "Digit '));
+      expect(lines).toHaveLength(6);
+      for (const line of lines) expect(line).toContain('[redacted]');
+    }
+    const { nodes } = await snapshotAria({ cdpUrl: 'test' });
+    expect(nodes.filter((node) => node.role === 'textbox').map((node) => node.value)).toEqual(
+      digits.map(() => '[redacted]'),
+    );
+    for (const text of [heading, button, total]) expect(nodes.some((node) => node.name === text)).toBe(true);
+  });
+
   const captures = {
     ai: async () => (await snapshotAi({ cdpUrl: 'test' })).snapshot,
     'aria refs': async () => (await snapshotRole({ cdpUrl: 'test', refsMode: 'aria' })).snapshot,

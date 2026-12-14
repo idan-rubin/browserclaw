@@ -477,32 +477,27 @@ describe('new mutation navigation guard call sites', () => {
   });
 });
 
-const preflightOptions = () => options({ hostnameAllowlist: ['*.preflight.example'] });
-
 const cancellableActions = {
-  click: (signal: AbortSignal) => clickViaPlaywright({ ...preflightOptions(), ref: 'e1', signal }),
-  doubleClick: (signal: AbortSignal) =>
-    clickViaPlaywright({ ...preflightOptions(), ref: 'e1', doubleClick: true, signal }),
-  delayedClick: (signal: AbortSignal) => clickViaPlaywright({ ...preflightOptions(), ref: 'e1', delayMs: 1, signal }),
-  hover: (signal: AbortSignal) => hoverViaPlaywright({ ...preflightOptions(), ref: 'e1', signal }),
-  type: (signal: AbortSignal) => typeViaPlaywright({ ...preflightOptions(), ref: 'e1', text: 'value', signal }),
-  select: (signal: AbortSignal) =>
-    selectOptionViaPlaywright({ ...preflightOptions(), ref: 'e1', values: ['value'], signal }),
-  drag: (signal: AbortSignal) => dragViaPlaywright({ ...preflightOptions(), startRef: 'e1', endRef: 'e2', signal }),
-  scroll: (signal: AbortSignal) => scrollIntoViewViaPlaywright({ ...preflightOptions(), ref: 'e1', signal }),
+  click: (signal: AbortSignal) => clickViaPlaywright({ ...options(), ref: 'e1', signal }),
+  doubleClick: (signal: AbortSignal) => clickViaPlaywright({ ...options(), ref: 'e1', doubleClick: true, signal }),
+  delayedClick: (signal: AbortSignal) => clickViaPlaywright({ ...options(), ref: 'e1', delayMs: 1, signal }),
+  hover: (signal: AbortSignal) => hoverViaPlaywright({ ...options(), ref: 'e1', signal }),
+  type: (signal: AbortSignal) => typeViaPlaywright({ ...options(), ref: 'e1', text: 'value', signal }),
+  select: (signal: AbortSignal) => selectOptionViaPlaywright({ ...options(), ref: 'e1', values: ['value'], signal }),
+  drag: (signal: AbortSignal) => dragViaPlaywright({ ...options(), startRef: 'e1', endRef: 'e2', signal }),
+  scroll: (signal: AbortSignal) => scrollIntoViewViaPlaywright({ ...options(), ref: 'e1', signal }),
   atomicUpload: (signal: AbortSignal) =>
-    uploadViaPlaywright({ ...preflightOptions(), ref: 'e1', paths: ['/validated/file.txt'], signal }),
+    uploadViaPlaywright({ ...options(), ref: 'e1', paths: ['/validated/file.txt'], signal }),
 };
 
 describe('interaction policy preflight cancellation', () => {
   const preflightActions = {
     ...cancellableActions,
     fill: (signal: AbortSignal) =>
-      fillFormViaPlaywright({ ...preflightOptions(), fields: [{ ref: 'e1', type: 'text', value: 'value' }], signal }),
-    mouse: (signal: AbortSignal) => mouseClickViaPlaywright({ ...preflightOptions(), x: 1, y: 2, signal }),
-    evaluate: (signal: AbortSignal) => evaluateViaPlaywright({ ...preflightOptions(), fn: '() => 42', signal }),
-    evaluateRef: (signal: AbortSignal) =>
-      evaluateViaPlaywright({ ...preflightOptions(), ref: 'e1', fn: '() => 42', signal }),
+      fillFormViaPlaywright({ ...options(), fields: [{ ref: 'e1', type: 'text', value: 'value' }], signal }),
+    mouse: (signal: AbortSignal) => mouseClickViaPlaywright({ ...options(), x: 1, y: 2, signal }),
+    evaluate: (signal: AbortSignal) => evaluateViaPlaywright({ ...options(), fn: '() => 42', signal }),
+    evaluateRef: (signal: AbortSignal) => evaluateViaPlaywright({ ...options(), ref: 'e1', fn: '() => 42', signal }),
   };
 
   it.each(Object.keys(preflightActions) as (keyof typeof preflightActions)[])(
@@ -549,7 +544,7 @@ describe('interaction policy preflight cancellation', () => {
     page.url = () => 'https://allowed.preflight.example/';
     mocks.lookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
     const controller = new AbortController();
-    await hoverViaPlaywright({ ...preflightOptions(), ref: 'e1', signal: controller.signal });
+    await hoverViaPlaywright({ ...options(), ref: 'e1', signal: controller.signal });
     expect(mocks.lookup).toHaveBeenCalled();
     expect(sent).toHaveBeenCalled();
   });
@@ -574,7 +569,7 @@ describe('interaction policy preflight cancellation', () => {
     const reason = new Error('cancel second preflight');
     const action = vi.fn().mockResolvedValue(undefined);
     const pending = withPageNavigationRequestGuard({
-      ...preflightOptions(),
+      ...options(),
       page: page as unknown as Page,
       action,
       signal: controller.signal,
@@ -612,7 +607,7 @@ describe('interaction policy preflight cancellation', () => {
     );
     const controller = new AbortController();
     const reason = new Error('cancel evaluator preflight');
-    const pending = evaluateViaPlaywright({ ...preflightOptions(), fn: '() => 42', signal: controller.signal });
+    const pending = evaluateViaPlaywright({ ...options({}), fn: '() => 42', signal: controller.signal });
     const settled = vi.fn();
     void pending.then(settled, settled);
     try {
