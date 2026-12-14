@@ -218,12 +218,12 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     const before = await tabIds();
     await act(page);
     await vi.waitFor(
-      () => {
+      async () => {
         expect(secretHits()).toHaveLength(1);
+        expect(await newTabs(before)).toHaveLength(1);
       },
       { timeout: 5000 },
     );
-    expect(await newTabs(before)).toHaveLength(1);
   };
 
   beforeAll(async () => {
@@ -475,20 +475,26 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
       expect(found).toBeDefined();
       return found?.targetId ?? '';
     });
+    const popupPage = browser.page(popup);
+    await popupPage.waitFor({ loadState: 'load', timeoutMs: 5000 });
     await browser.close(page.id);
     const before = await tabIds();
-    const outcome = await browser
-      .page(popup)
-      .clickBySelector('#t')
-      .then(
-        () => undefined,
-        (failure: unknown) => failure,
-      );
+    const outcome = await popupPage.clickBySelector('#t').then(
+      () => undefined,
+      (failure: unknown) => failure,
+    );
     if (outcome !== undefined) expect(outcome).toBeInstanceOf(Error);
-    await sleep(1500);
-    const opened = await onlyNewTab(before);
-    expect(opened.url).toBe(`${allowed}/framehost`);
-    const { snapshot } = await browser.page(opened.targetId).snapshot();
+    const opened = await vi.waitFor(
+      async () => {
+        const tab = await onlyNewTab(before);
+        expect(tab.url).toBe(`${allowed}/framehost`);
+        return browser.page(tab.targetId);
+      },
+      { timeout: 5000 },
+    );
+    await opened.waitFor({ loadState: 'load', timeoutMs: 5000 });
+    const { snapshot } = await opened.snapshot();
+    expect(snapshot).toContain('host');
     expect(snapshot).not.toContain('internal admin');
     expect(secretHits()).toEqual([]);
   });
