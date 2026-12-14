@@ -4,6 +4,7 @@ import { createPopupFence } from './actions/popup-fence.js';
 import { createHistoryRestore, type FrameTree } from './cdp-history.js';
 import { cdpNetworkLogs, createCdpNetworkLog, type ReadFrameTree } from './cdp-network-log.js';
 import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
+import { connectLocalChromePipe } from './chrome-pipe-proxy.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
 import { dispatchObservation, type Observation } from './observation-source.js';
 import { RESPONSE_BODY_MAX_BYTES } from './response-body.js';
@@ -59,14 +60,21 @@ export async function connectOverPinnedCdp(
 ): Promise<Browser> {
   const deadline = Date.now() + Math.max(1, opts.timeoutMs);
   let redirected = endpoint.discoveryRedirected === true;
-  const socket = await openPinnedCdpSocket(endpoint, {
-    ...opts,
-    playwrightDefaults: true,
-    onRedirect: () => {
-      redirected = true;
-    },
-  });
+  const local =
+    !redirected && Object.keys(opts.headers ?? {}).length === 0
+      ? await connectLocalChromePipe(opts.configuredUrl, endpoint.url)
+      : undefined;
+  const socket = local
+    ? undefined
+    : await openPinnedCdpSocket(endpoint, {
+        ...opts,
+        playwrightDefaults: true,
+        onRedirect: () => {
+          redirected = true;
+        },
+      });
   const directWsl =
+    socket !== undefined &&
     !redirected &&
     isLocalWsl2Browser(opts.configuredUrl ?? endpoint.url, endpoint.advertisedUrl ?? endpoint.url, socket.url);
   let windowsBrowser = directWsl && endpoint.filePathStyle === 'windows';
@@ -95,7 +103,8 @@ export async function connectOverPinnedCdp(
     rejectInternalReplies();
     popupFence.close();
     networkLog.clear();
-    closeCdpSocket(socket);
+    if (socket) closeCdpSocket(socket);
+    else local?.close();
   };
   const notifyClose = (reason: string): void => {
     setImmediate(() => {
@@ -143,6 +152,10 @@ export async function connectOverPinnedCdp(
         : undefined,
     );
   };
+  const send = (message: object): void => {
+    if (local) local.send(message);
+    else socket?.send(JSON.stringify(message));
+  };
   const write = (message: object): void => {
     const command = record(message);
     const id = command?.id;
@@ -150,7 +163,7 @@ export async function connectOverPinnedCdp(
     if (initializing && typeof id === 'number' && id > 0 && typeof sessionId === 'string' && sessionId !== '')
       pendingSessionCommands.set(id, { sessionId, sentAt: Date.now() });
     try {
-      socket.send(JSON.stringify(message));
+      send(message);
     } catch (error) {
       if (typeof id === 'number') pendingSessionCommands.delete(id);
       close();
@@ -168,7 +181,8 @@ export async function connectOverPinnedCdp(
       write(message);
       return;
     }
-    const isClosed = (): boolean => closeReason !== undefined || socket.readyState !== socket.OPEN;
+    const isClosed = (): boolean =>
+      closeReason !== undefined || (socket !== undefined && socket.readyState !== socket.OPEN);
     const next = (queuedSend ?? Promise.resolve())
       .then(async () => {
         if (isClosed()) return;
@@ -234,8 +248,8 @@ export async function connectOverPinnedCdp(
     onReply?: (message: Record<string, unknown>) => void,
   ): number => {
     const id = nextInternalId--;
-    socket.send(JSON.stringify({ id, method, ...(sessionId !== undefined ? { sessionId } : {}), params }));
     if (onReply) internalReplies.set(id, onReply);
+    send({ id, method, ...(sessionId !== undefined ? { sessionId } : {}), params });
     return id;
   };
   const popupFence = createPopupFence({
@@ -322,14 +336,9 @@ export async function connectOverPinnedCdp(
       );
     },
   });
-  socket.on('message', (raw) => {
+  const receive = (message: Record<string, unknown>): void => {
     if (closeReason !== undefined) return;
     try {
-      const message = record(JSON.parse(cdpMessageText(raw)) as unknown);
-      if (!message) {
-        close();
-        return;
-      }
       if (typeof message.id === 'number' && message.id <= -10_000) {
         const reply = internalReplies.get(message.id);
         internalReplies.delete(message.id);
@@ -390,13 +399,30 @@ export async function connectOverPinnedCdp(
       restore.receive(message);
       deliver(message);
     } catch {
+      console.warn('[browserclaw] Could not process CDP transport message.');
+      close();
+    }
+  };
+  const disconnected = (): void => {
+    notifyClose('CDP socket closed');
+  };
+  if (local) {
+    local.onmessage = receive;
+    local.onclose = disconnected;
+  }
+  socket?.on('message', (raw) => {
+    if (closeReason !== undefined) return;
+    try {
+      const message = record(JSON.parse(cdpMessageText(raw)) as unknown);
+      if (!message) throw new Error('Invalid CDP message');
+      receive(message);
+    } catch {
+      console.warn('[browserclaw] Invalid CDP WebSocket message.');
       close();
     }
   });
-  socket.on('close', () => {
-    notifyClose('CDP socket closed');
-  });
-  socket.on('error', (error) => {
+  socket?.on('close', disconnected);
+  socket?.on('error', (error) => {
     notifyClose(error.message);
   });
   try {

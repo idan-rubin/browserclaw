@@ -116,6 +116,65 @@ describe('authenticated Chrome pipe proxy', () => {
     await expect(proxy.probe(500)).resolves.toBe(true);
   });
 
+  it('warns and closes the gateway when a Chrome pipe write throws', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pipe = fixture();
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0);
+    vi.spyOn(pipe.input, 'write').mockImplementationOnce(() => {
+      throw new Error('private command');
+    });
+    await expect(proxy.probe(500)).resolves.toBe(false);
+    expect(pipe.output.destroyed).toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith('[browserclaw] Closing CDP gateway: Chrome pipe write failed.');
+  });
+
+  it.each(['input', 'output'] as const)('warns once when the Chrome %s stream fails', async (stream) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pipe = fixture();
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0);
+    pipe[stream].emit('error', new Error('private stream data'));
+    await expect(proxy.probe(500)).resolves.toBe(false);
+    expect(pipe.input.destroyed).toBe(true);
+    expect(pipe.output.destroyed).toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(`[browserclaw] Closing CDP gateway: Chrome ${stream} stream failed.`);
+  });
+
+  it.each(['throw', 'callback'])('warns and disconnects the affected client on a send %s error', async (kind) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pipe = fixture();
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0);
+    const client = await connect();
+    await call(client, 1, 'Browser.getVersion');
+    const sessionId = pipe.commands.find((command) => command.method === 'Browser.getVersion')?.sessionId;
+    const closed = once(client, 'close');
+    vi.spyOn(WebSocket.prototype, 'send').mockImplementationOnce((_data, callback: unknown) => {
+      const error = new Error('private client data');
+      if (kind === 'throw') throw error;
+      const done = callback as (error: Error) => void;
+      queueMicrotask(() => {
+        done(error);
+      });
+    });
+    pipe.emit({ sessionId, method: 'Page.loadEventFired', params: { timestamp: 1 } });
+    await closed;
+    await expect(proxy.probe(500)).resolves.toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith('[browserclaw] Could not send CDP gateway message to client.');
+  });
+
+  it('warns without logging malformed Chrome output and closes connected clients', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pipe = fixture();
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0);
+    const client = await connect();
+    const closed = once(client, 'close');
+    pipe.output.write('private malformed message\0');
+    await expect(closed).resolves.toMatchObject([1007, Buffer.from('Invalid CDP message')]);
+    await expect(proxy.probe(500)).resolves.toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      '[browserclaw] Invalid CDP message from Chrome. Closing gateway clients.',
+    );
+  });
+
   it('closes and releases a pipe whose aggregate command queue stops draining', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const writes: Buffer[] = [];
@@ -254,6 +313,25 @@ describe('authenticated Chrome pipe proxy', () => {
     });
     expect(pipe.commands.length).toBe(before);
     for (const client of clients) client.terminate();
+  });
+
+  it('forwards child events from a split pipe batch in order without rewriting their payloads', async () => {
+    const pipe = fixture();
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0);
+    const client = await connect();
+    const attached = await call(client, 1, 'Target.attachToTarget', { targetId: 'page-1', flatten: true });
+    const { sessionId } = attached.result as { sessionId: string };
+    const received: string[] = [];
+    client.on('message', (data: Buffer) => received.push(data.toString('utf8')));
+    const messages = [1, 2, 3].map((index) =>
+      JSON.stringify({ method: 'Page.loadEventFired', sessionId, params: { index, label: '🧭' } }, null, 2),
+    );
+    const batch = Buffer.from(messages.join('\0') + '\0');
+    const split = batch.indexOf('🧭') + 1;
+    pipe.output.write(batch.subarray(0, split));
+    pipe.output.write(batch.subarray(split));
+    await expect.poll(() => received).toEqual(messages);
+    client.terminate();
   });
 
   it('provides capability-protected target discovery and an independent recovery session', async () => {

@@ -5,9 +5,27 @@ import type { Duplex, Readable, Writable } from 'node:stream';
 
 import WebSocket, { type RawData, WebSocketServer } from 'ws';
 
-const PIPE_MESSAGE_DELIMITER = Buffer.from([0]);
 const MAX_PIPE_MESSAGE_BYTES = 256 * 1024 * 1024;
 const MAX_PENDING_COMMANDS = 10_000;
+
+export interface LocalChromePipe {
+  send(command: object): void;
+  close(): void;
+  onmessage?: (message: Record<string, unknown>) => void;
+  onclose?: () => void;
+}
+
+type Client = WebSocket | LocalChromePipe;
+
+const localPipes = new Map<string, { webSocketUrl: string; connect: () => Promise<LocalChromePipe> }>();
+
+export function connectLocalChromePipe(
+  configuredUrl: string | undefined,
+  webSocketUrl: string,
+): Promise<LocalChromePipe> | undefined {
+  const pipe = configuredUrl === undefined ? undefined : localPipes.get(configuredUrl);
+  return pipe?.webSocketUrl === webSocketUrl ? pipe.connect() : undefined;
+}
 
 export interface ChromePipeProxy {
   cdpPort: number;
@@ -54,6 +72,7 @@ export async function startChromePipeProxy(
   const rootPath = `/${token}`;
   const versionPath = `${rootPath}/json/version`;
   const socketPath = `${rootPath}/devtools/browser/browserclaw`;
+  let cdpUrl = '';
   let webSocketUrl = '';
   const buffered: Buffer[] = [];
   let bufferedBytes = 0;
@@ -64,9 +83,10 @@ export async function startChromePipeProxy(
   let chromeBackpressured = false;
   let queuedClientBytes = 0;
   const internalCommands = new Map<number, (message?: Record<string, unknown>) => void>();
-  const clients = new Set<WebSocket>();
-  const clientRoots = new Map<WebSocket, string>();
-  const sessionOwners = new Map<string, WebSocket>();
+  const clients = new Set<Client>();
+  const sockets = new Map<WebSocket, Duplex>();
+  const clientRoots = new Map<Client, string>();
+  const sessionOwners = new Map<string, Client>();
   const sessionTargets = new Map<string, string>();
   const targetParents = new Map<string, string>();
   const targetActivity = new Map<string, number>();
@@ -75,7 +95,7 @@ export async function startChromePipeProxy(
   const pendingCommands = new Map<
     number,
     {
-      client: WebSocket;
+      client: Client;
       id: number;
       method?: string;
       requestedSessionId?: string;
@@ -100,10 +120,13 @@ export async function startChromePipeProxy(
     for (const [id, pending] of pendingCommands) if (pending.sessionId === sessionId) pendingCommands.delete(id);
   };
 
-  const closeForLimit = (limit: string): void => {
+  const closeForError = (reason: string): void => {
     if (closed) return;
-    console.warn(`[browserclaw] Closing CDP gateway: ${limit} limit exceeded.`);
+    console.warn(`[browserclaw] Closing CDP gateway: ${reason}.`);
     void close();
+  };
+  const closeForLimit = (limit: string): void => {
+    closeForError(`${limit} limit exceeded`);
   };
 
   const rememberTarget = (info: TargetInfo): void => {
@@ -165,21 +188,40 @@ export async function startChromePipeProxy(
     return infos.sort((a, b) => rank(b) - rank(a));
   };
 
-  const writeToChrome = (message: Buffer | string): boolean => {
-    if (closed || chromeInput.destroyed || !chromeInput.writable) return false;
-    const data = Buffer.from(message);
-    if (data.length + 1 > maxQueuedBytes - chromeInput.writableLength) {
+  let flushScheduled = false;
+  const flushChrome = (): void => {
+    flushScheduled = false;
+    if (closed) return;
+    try {
+      chromeInput.uncork();
+    } catch {
+      closeForError('Chrome pipe write failed');
+    }
+  };
+  const writeToChrome = (message: string, batch = false): boolean => {
+    if (closed) return false;
+    if (chromeInput.destroyed || !chromeInput.writable) {
+      closeForError('Chrome input stream is unavailable');
+      return false;
+    }
+    const data = Buffer.from(message + '\0');
+    if (data.length > maxQueuedBytes - chromeInput.writableLength) {
       closeForLimit('Chrome input queue');
       return false;
     }
     try {
-      if (!chromeInput.write(Buffer.concat([data, PIPE_MESSAGE_DELIMITER]))) {
+      if (batch && !flushScheduled) {
+        chromeInput.cork();
+        flushScheduled = true;
+        queueMicrotask(flushChrome);
+      }
+      if (!chromeInput.write(data)) {
         chromeBackpressured = true;
-        for (const client of clients) client.pause();
+        for (const client of sockets.keys()) client.pause();
       }
       return true;
     } catch {
-      void close();
+      closeForError('Chrome pipe write failed');
       return false;
     }
   };
@@ -261,6 +303,109 @@ export async function startChromePipeProxy(
     });
   });
 
+  const attach = (client: Client): Promise<string> => {
+    clients.add(client);
+    return pipeCommand('Target.attachToBrowserTarget', {}).then((result) => {
+      if (typeof result.sessionId !== 'string' || result.sessionId === '')
+        throw new Error('Chrome did not attach a CDP gateway browser session.');
+      if (!clients.has(client)) {
+        detachRoot(result.sessionId);
+        throw new Error('CDP gateway client closed during attachment.');
+      }
+      clientRoots.set(client, result.sessionId);
+      sessionOwners.set(result.sessionId, client);
+      return result.sessionId;
+    });
+  };
+
+  const disconnect = (client: Client): void => {
+    clients.delete(client);
+    const rootSessionId = clientRoots.get(client);
+    clientRoots.delete(client);
+    for (const [id, pending] of pendingCommands) if (pending.client === client) pendingCommands.delete(id);
+    for (const [sessionId, owner] of sessionOwners) {
+      if (owner !== client) continue;
+      sessionOwners.delete(sessionId);
+      sessionTargets.delete(sessionId);
+    }
+    if (rootSessionId !== undefined) detachRoot(rootSessionId);
+  };
+
+  const forward = (client: Client, rootSessionId: string, command: Record<string, unknown>): void => {
+    if (typeof command.id !== 'number' || !Number.isSafeInteger(command.id) || typeof command.method !== 'string') {
+      client.close(1007, 'CDP command is missing an id');
+      return;
+    }
+    const id = command.id;
+
+    if (!clients.has(client)) return;
+    const sessionId = typeof command.sessionId === 'string' ? command.sessionId : undefined;
+    if (sessionId !== undefined && sessionOwners.get(sessionId) !== client) {
+      sendToClient(client, { id, sessionId, error: { code: -32001, message: 'Unknown CDP session.' } });
+      return;
+    }
+    if (internalCommands.size + pendingCommands.size >= maxPendingCommands) {
+      closeForLimit('pending command');
+      return;
+    }
+    const params =
+      typeof command.params === 'object' && command.params !== null
+        ? (command.params as Record<string, unknown>)
+        : undefined;
+    const requestedSessionId = typeof params?.sessionId === 'string' ? params.sessionId : undefined;
+    if (
+      command.method === 'Target.detachFromTarget' &&
+      requestedSessionId !== undefined &&
+      sessionOwners.get(requestedSessionId) !== client
+    ) {
+      sendToClient(client, {
+        id,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        error: { code: -32001, message: 'Unknown CDP session.' },
+      });
+      return;
+    }
+    const forwardedId = nextForwardedId++;
+    pendingCommands.set(forwardedId, {
+      client,
+      id,
+      sessionId,
+      method: command.method,
+      requestedSessionId,
+      requestedTargetId: typeof params?.targetId === 'string' ? params.targetId : undefined,
+      createsForegroundTarget:
+        command.method === 'Target.createTarget' && params?.background !== true && params?.hidden !== true,
+      requestedAt: activitySequence,
+    });
+
+    if (!writeToChrome(JSON.stringify({ ...command, id: forwardedId, sessionId: sessionId ?? rootSessionId }), true)) {
+      pendingCommands.delete(forwardedId);
+      client.close(1011, 'CDP pipe unavailable');
+    }
+  };
+
+  const connectLocal = async (): Promise<LocalChromePipe> => {
+    let root: string;
+    const client: LocalChromePipe = {
+      send(command) {
+        if (!clients.has(client)) throw new Error('CDP pipe closed');
+        forward(client, root, command as Record<string, unknown>);
+      },
+      close() {
+        if (!clients.has(client)) return;
+        disconnect(client);
+        client.onclose?.();
+      },
+    };
+    try {
+      root = await attach(client);
+      return client;
+    } catch (error) {
+      client.close();
+      throw error;
+    }
+  };
+
   server.on('upgrade', (request, socket, head) => {
     let pathname: string;
     try {
@@ -274,19 +419,9 @@ export async function startChromePipeProxy(
       return;
     }
     webSocketServer.handleUpgrade(request, socket, head, (client) => {
-      clients.add(client);
+      sockets.set(client, socket);
       if (chromeBackpressured) client.pause();
-      const ready = pipeCommand('Target.attachToBrowserTarget', {}).then((result) => {
-        if (typeof result.sessionId !== 'string' || result.sessionId === '')
-          throw new Error('Chrome did not attach a CDP gateway browser session.');
-        if (!clients.has(client)) {
-          detachRoot(result.sessionId);
-          throw new Error('CDP gateway client closed during attachment.');
-        }
-        clientRoots.set(client, result.sessionId);
-        sessionOwners.set(result.sessionId, client);
-        return result.sessionId;
-      });
+      const ready = attach(client);
       void ready.catch(() => {
         client.close(1011, 'CDP pipe unavailable');
       });
@@ -310,59 +445,11 @@ export async function startChromePipeProxy(
           client.close(1007, 'Invalid CDP message');
           return;
         }
-        if (typeof command.id !== 'number' || !Number.isSafeInteger(command.id) || typeof command.method !== 'string') {
-          client.close(1007, 'CDP command is missing an id');
-          return;
-        }
-        const id = command.id;
+
         queuedClientBytes += message.length;
         void ready
           .then((rootSessionId) => {
-            if (!clients.has(client)) return;
-            const sessionId = typeof command.sessionId === 'string' ? command.sessionId : undefined;
-            if (sessionId !== undefined && sessionOwners.get(sessionId) !== client) {
-              sendToClient(client, { id, sessionId, error: { code: -32001, message: 'Unknown CDP session.' } });
-              return;
-            }
-            if (internalCommands.size + pendingCommands.size >= maxPendingCommands) {
-              closeForLimit('pending command');
-              return;
-            }
-            const params =
-              typeof command.params === 'object' && command.params !== null
-                ? (command.params as Record<string, unknown>)
-                : undefined;
-            const requestedSessionId = typeof params?.sessionId === 'string' ? params.sessionId : undefined;
-            if (
-              command.method === 'Target.detachFromTarget' &&
-              requestedSessionId !== undefined &&
-              sessionOwners.get(requestedSessionId) !== client
-            ) {
-              sendToClient(client, {
-                id,
-                ...(sessionId !== undefined ? { sessionId } : {}),
-                error: { code: -32001, message: 'Unknown CDP session.' },
-              });
-              return;
-            }
-            const forwardedId = nextForwardedId++;
-            pendingCommands.set(forwardedId, {
-              client,
-              id,
-              sessionId,
-              ...(typeof command.method === 'string' ? { method: command.method } : {}),
-              ...(requestedSessionId !== undefined ? { requestedSessionId } : {}),
-              ...(typeof params?.targetId === 'string' ? { requestedTargetId: params.targetId } : {}),
-              createsForegroundTarget:
-                command.method === 'Target.createTarget' && params?.background !== true && params?.hidden !== true,
-              requestedAt: activitySequence,
-            });
-            if (
-              !writeToChrome(JSON.stringify({ ...command, id: forwardedId, sessionId: sessionId ?? rootSessionId }))
-            ) {
-              pendingCommands.delete(forwardedId);
-              client.close(1011, 'CDP pipe unavailable');
-            }
+            forward(client, rootSessionId, command);
           })
           .catch(() => {
             client.close(1011, 'CDP pipe unavailable');
@@ -372,41 +459,47 @@ export async function startChromePipeProxy(
           });
       });
       client.once('close', () => {
-        clients.delete(client);
-        const rootSessionId = clientRoots.get(client);
-        clientRoots.delete(client);
-        for (const [id, pending] of pendingCommands) if (pending.client === client) pendingCommands.delete(id);
-        for (const [sessionId, owner] of sessionOwners) {
-          if (owner !== client) continue;
-          sessionOwners.delete(sessionId);
-          sessionTargets.delete(sessionId);
-        }
-        if (rootSessionId !== undefined) detachRoot(rootSessionId);
+        sockets.delete(client);
+        disconnect(client);
       });
       client.once('error', () => {
+        if (!closed) console.warn('[browserclaw] CDP gateway client socket failed.');
         client.terminate();
       });
     });
   });
 
-  const sendToClient = (client: WebSocket, message: Record<string, unknown>): void => {
+  const sendToClient = (client: Client, message: Record<string, unknown>, original?: string): void => {
+    if (!(client instanceof WebSocket)) {
+      client.onmessage?.(message);
+      return;
+    }
     if (client.readyState !== WebSocket.OPEN) return;
-    const data = JSON.stringify(message);
+    const data = original ?? JSON.stringify(message);
     let queuedBytes = 0;
-    for (const connected of clients) queuedBytes += connected.bufferedAmount;
+    for (const connected of sockets.keys()) queuedBytes += connected.bufferedAmount;
     if (Buffer.byteLength(data) > maxQueuedBytes - queuedBytes) {
       closeForLimit('client output queue');
       return;
     }
-    client.send(data, (error) => {
-      if (error) client.terminate();
-    });
+    const sendFailed = (): void => {
+      if (!closed) console.warn('[browserclaw] Could not send CDP gateway message to client.');
+      client.terminate();
+    };
+    try {
+      client.send(data, (error) => {
+        if (error) sendFailed();
+      });
+    } catch {
+      sendFailed();
+    }
   };
 
   const dispatchPipeMessage = (message: Buffer): void => {
+    const text = message.toString('utf8');
     let parsed: Record<string, unknown>;
     try {
-      const value: unknown = JSON.parse(message.toString('utf8'));
+      const value: unknown = JSON.parse(text);
       if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('invalid message');
       parsed = value as Record<string, unknown>;
       if (typeof parsed.id === 'number' && internalCommands.has(parsed.id)) {
@@ -414,6 +507,7 @@ export async function startChromePipeProxy(
         return;
       }
     } catch {
+      console.warn('[browserclaw] Invalid CDP message from Chrome. Closing gateway clients.');
       for (const client of clients) client.close(1007, 'Invalid CDP message');
       return;
     }
@@ -462,10 +556,10 @@ export async function startChromePipeProxy(
         )
           forgetTarget(pending.requestedTargetId);
       }
-      const reply: Record<string, unknown> = { ...parsed, id: pending.id };
-      if (pending.sessionId === undefined) delete reply.sessionId;
-      else reply.sessionId = pending.sessionId;
-      sendToClient(pending.client, reply);
+      parsed.id = pending.id;
+      if (pending.sessionId === undefined) delete parsed.sessionId;
+      else parsed.sessionId = pending.sessionId;
+      sendToClient(pending.client, parsed);
       return;
     }
     const params =
@@ -498,41 +592,57 @@ export async function startChromePipeProxy(
     if (parsed.method === 'Target.detachedFromTarget' && typeof params?.sessionId === 'string') {
       forgetSession(params.sessionId);
     }
-    if (parsed.sessionId === clientRoots.get(owner)) delete parsed.sessionId;
-    sendToClient(owner, parsed);
+    if (parsed.sessionId === clientRoots.get(owner)) {
+      delete parsed.sessionId;
+      sendToClient(owner, parsed);
+    } else sendToClient(owner, parsed, text);
   };
 
-  const onPipeData = (chunk: Buffer | string): void => {
-    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  const readPipe = (incoming: Buffer): void => {
     let start = 0;
     while (start < incoming.length) {
       const delimiter = incoming.indexOf(0, start);
       const part = incoming.subarray(start, delimiter < 0 ? incoming.length : delimiter);
       bufferedBytes += part.length;
-      if (bufferedBytes > MAX_PIPE_MESSAGE_BYTES) {
+      if (bufferedBytes > maxQueuedBytes) {
         closeForLimit('Chrome output message size');
         return;
       }
       if (part.length > 0) buffered.push(part);
       if (delimiter < 0) return;
-      if (bufferedBytes > 0)
-        dispatchPipeMessage(buffered.length === 1 ? buffered[0] : Buffer.concat(buffered, bufferedBytes));
-      if (closed) return;
+      const message = buffered.length === 1 ? buffered[0] : Buffer.concat(buffered, bufferedBytes);
       buffered.length = 0;
       bufferedBytes = 0;
+      if (message.length > 0) dispatchPipeMessage(message);
+      if (closed) return;
       start = delimiter + 1;
+    }
+  };
+  const onPipeData = (chunk: Buffer | string): void => {
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const first = sockets.size === 0 ? -1 : incoming.indexOf(0);
+    if (first < 0 || first === incoming.length - 1) {
+      readPipe(incoming);
+      return;
+    }
+    for (const stream of sockets.values()) stream.cork();
+    try {
+      readPipe(incoming);
+    } finally {
+      for (const stream of sockets.values()) stream.uncork();
     }
   };
   chromeOutput.on('data', onPipeData);
   const onChromeDrain = (): void => {
     chromeBackpressured = false;
-    for (const client of clients) client.resume();
+    for (const client of sockets.keys()) client.resume();
   };
   chromeInput.on('drain', onChromeDrain);
 
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;
     closed = true;
+    localPipes.delete(cdpUrl);
     closePromise = new Promise<void>((resolve) => {
       chromeOutput.off('data', onPipeData);
       chromeInput.off('drain', onChromeDrain);
@@ -548,7 +658,11 @@ export async function startChromePipeProxy(
       targetActivity.clear();
       selectedTabs.clear();
       clientRoots.clear();
-      for (const client of clients) client.terminate();
+      for (const client of clients) {
+        if (client instanceof WebSocket) client.terminate();
+        else client.close();
+      }
+      sockets.clear();
       clients.clear();
       webSocketServer.close();
       server.close(() => {
@@ -560,10 +674,10 @@ export async function startChromePipeProxy(
   };
 
   chromeInput.once('error', () => {
-    void close();
+    closeForError('Chrome input stream failed');
   });
   chromeOutput.once('error', () => {
-    void close();
+    closeForError('Chrome output stream failed');
   });
   chromeOutput.once('close', () => {
     void close();
@@ -589,9 +703,10 @@ export async function startChromePipeProxy(
   }
 
   const cdpPort = (server.address() as AddressInfo).port;
-  const cdpUrl = `http://127.0.0.1:${String(cdpPort)}${rootPath}`;
+  cdpUrl = `http://127.0.0.1:${String(cdpPort)}${rootPath}`;
   webSocketUrl = `ws://127.0.0.1:${String(cdpPort)}${socketPath}`;
 
+  localPipes.set(cdpUrl, { webSocketUrl, connect: connectLocal });
   return {
     cdpPort,
     cdpUrl,

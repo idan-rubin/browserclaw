@@ -4,9 +4,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { chromium } from 'playwright-core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { launchScratchBrowser } from './actions/real-browser.test-support.js';
 import { BrowserClaw } from './browser.js';
+import * as cdpNetwork from './cdp-network.js';
+import * as gateway from './chrome-pipe-proxy.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   (candidate) => candidate !== '' && existsSync(candidate),
@@ -92,3 +95,27 @@ describe.skipIf(executablePath === undefined)('a launched handle (real Chromium)
     }
   }, 60_000);
 });
+
+it.skipIf(executablePath === undefined)(
+  'delivers a local snapshot through the gateway without a WebSocket round trip',
+  async () => {
+    const connect = vi.spyOn(gateway, 'connectLocalChromePipe');
+    const openSocket = vi.spyOn(cdpNetwork, 'openPinnedCdpSocket');
+    const { browser, stop } = await launchScratchBrowser();
+    try {
+      const page = await browser.currentPage();
+      await page.evaluate(
+        `() => { document.body.innerHTML = '<button>Run</button>' + '<iframe srcdoc="Offer"></iframe>'.repeat(40); }`,
+      );
+      expect(await page.evaluate('() => frames.length')).toBe(40);
+      expect((await page.snapshot()).snapshot).toContain('Run');
+      expect(connect.mock.calls.some(([url]) => url === browser.url)).toBe(true);
+      expect(openSocket.mock.calls.some(([, options]) => options.playwrightDefaults === true)).toBe(false);
+    } finally {
+      connect.mockRestore();
+      openSocket.mockRestore();
+      await stop();
+    }
+  },
+  30_000,
+);

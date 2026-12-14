@@ -10,7 +10,10 @@ import { frameDocument } from './frame-origin.js';
 
 vi.mock('./frame-origin.js', () => ({ frameDocument: vi.fn() }));
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const original = {
   id: 'main-frame',
@@ -138,6 +141,7 @@ it('rejects a frame navigation while the initial frame tree reply is pending', a
 });
 
 it('preserves dialog message and origin checks in the selected frame', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   const control = await frameFixture();
   await armPageDialog(control.page, {
     accept: true,
@@ -156,6 +160,10 @@ it('preserves dialog message and origin checks in the selected frame', async () 
   });
   expect(wrongOrigin.dismiss).toHaveBeenCalledOnce();
   expect(wrongMessage.dismiss).toHaveBeenCalledOnce();
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect(warn).toHaveBeenNthCalledWith(1, expect.stringContaining('origin'));
+  expect(warn).toHaveBeenNthCalledWith(2, expect.stringContaining('expectedMessage'));
+  expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Name\?|Other\?|other\.example|answer/);
 });
 
 it('delivers prompt text to the armed top-level document', async () => {
@@ -176,6 +184,7 @@ it('delivers prompt text to the armed top-level document', async () => {
 });
 
 it('dismisses an iframe prompt and preserves the arm for the intended prompt', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   const control = fixture();
   const hostile = fakeDialog('prompt', 'Your name?');
   const intended = fakeDialog('prompt', 'Your name?');
@@ -197,6 +206,38 @@ it('dismisses an iframe prompt and preserves the arm for the intended prompt', a
   await vi.waitFor(() => {
     expect(intended.accept).toHaveBeenCalledExactlyOnceWith('private answer');
   });
+  expect(warn).toHaveBeenCalledExactlyOnceWith(
+    expect.stringMatching(/^\[browserclaw\] armDialog dismissed .*frameRef/),
+  );
+  expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Your name|private answer|attacker\.example|hostile-frame/);
+});
+
+it('keeps an intentional dismissal quiet', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const control = fixture();
+  const expected = fakeDialog('confirm', 'Continue?');
+  await armPageDialog(control.page, { accept: false, expectedType: 'confirm' });
+  open(control, expected.dialog);
+  await vi.waitFor(() => {
+    expect(control.detach).toHaveBeenCalledOnce();
+  });
+  expect(expected.dismiss).toHaveBeenCalledOnce();
+  expect(warn).not.toHaveBeenCalled();
+});
+
+it('warns only once and omits payloads when a mismatched dialog cannot be dismissed', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const control = fixture();
+  const unexpected = fakeDialog('alert', 'Private message');
+  unexpected.dismiss.mockRejectedValueOnce(new Error('Private message'));
+  await armPageDialog(control.page, { accept: true, expectedType: 'confirm' });
+  open(control, unexpected.dialog);
+  await vi.waitFor(() => {
+    expect(warn).toHaveBeenCalledOnce();
+  });
+  control.pageEvents.emit('close');
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('could not dismiss'));
+  expect(JSON.stringify(warn.mock.calls)).not.toContain('Private message');
 });
 
 it('answers an intended dialog without querying its paused renderer again', async () => {
@@ -350,6 +391,7 @@ it('keeps the top-level arm when an unrelated iframe navigates and detaches', as
 });
 
 it('requires prompt type and an expected message before sending prompt text', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   const control = fixture();
   const wrong = fakeDialog('confirm', 'Continue?');
   const intended = fakeDialog('prompt', 'Recovery code');
@@ -368,6 +410,8 @@ it('requires prompt type and an expected message before sending prompt text', as
   await vi.waitFor(() => {
     expect(intended.accept).toHaveBeenCalledExactlyOnceWith('private answer');
   });
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('expectedType'));
+  expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Recovery code|Continue\?|private answer/);
 });
 
 it('bounds session setup and releases a session that arrives after the deadline', async () => {

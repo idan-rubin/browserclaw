@@ -187,34 +187,39 @@ function trackDialogDocument(session: CDPSession, page: Page, onInvalidated: () 
   };
 }
 
-function sourceMatches(
+function dialogMismatch(
   armed: DialogDocument,
   opening: DialogOpening,
   dialog: Dialog,
   opts: Pick<DialogOptions, 'expectedMessage' | 'expectedType' | 'promptText'>,
-): boolean {
+): string | undefined {
+  if (opening.frameId !== armed.frameId)
+    return 'from a different frame. To handle an iframe dialog, set frameRef to the snapshot ref of the iframe or a control inside it.';
+  const sameOrigin =
+    armed.inheritedUrl === undefined ? urlOrigin(opening.url) === armed.origin : opening.url === armed.inheritedUrl;
+  if (!sameOrigin) return 'whose origin did not match the armed document.';
+  if (opening.type !== dialog.type() || opening.message !== dialog.message())
+    return 'whose browser events did not agree.';
   const expectedType = opts.expectedType ?? (opts.promptText === undefined ? undefined : 'prompt');
-  return (
-    opening.frameId === armed.frameId &&
-    (armed.inheritedUrl === undefined ? urlOrigin(opening.url) === armed.origin : opening.url === armed.inheritedUrl) &&
-    opening.type === dialog.type() &&
-    opening.message === dialog.message() &&
-    (expectedType === undefined || opening.type === expectedType) &&
-    (opts.expectedMessage === undefined || opening.message === opts.expectedMessage)
-  );
+  if (expectedType !== undefined && opening.type !== expectedType) return 'that did not match expectedType.';
+  if (opts.expectedMessage !== undefined && opening.message !== opts.expectedMessage)
+    return 'that did not match expectedMessage.';
+  return undefined;
 }
 
 function warnDialogFailure(action: string, error: unknown): void {
   console.warn(`[browserclaw] armDialog ${action}: ${error instanceof Error ? error.message : String(error)}`);
 }
 
-async function dismissDialog(dialog: Dialog): Promise<void> {
+async function dismissDialog(dialog: Dialog, mismatch?: string): Promise<void> {
   markDialogHandled(dialog, 'dismissed');
   try {
     await dialog.dismiss();
-  } catch (error) {
-    warnDialogFailure('could not dismiss an unauthorized dialog', error);
+  } catch {
+    console.warn(`[browserclaw] armDialog could not dismiss a dialog ${mismatch ?? 'without a verified source.'}`);
+    return;
   }
+  if (mismatch !== undefined) console.warn(`[browserclaw] armDialog dismissed a dialog ${mismatch}`);
 }
 
 async function detachDialogSession(session: CDPSession): Promise<void> {
@@ -332,12 +337,12 @@ export async function armPageDialog(page: Page, opts: DialogOptions): Promise<vo
         clearTimeout(pendingDialog.timer);
         clearTimeout(pendingOpening.timer);
         // Chromium flushes document events before dialogs; renderer queries can stall while a dialog is open.
-        if (
-          !isCurrent() ||
-          !trackedDocument.matches(armed) ||
-          !sourceMatches(armed, pendingOpening.opening, pendingDialog.dialog, opts)
-        ) {
-          await dismissDialog(pendingDialog.dialog);
+        const mismatch =
+          isCurrent() && trackedDocument.matches(armed)
+            ? dialogMismatch(armed, pendingOpening.opening, pendingDialog.dialog, opts)
+            : 'from a document that is no longer armed.';
+        if (mismatch !== undefined) {
+          await dismissDialog(pendingDialog.dialog, mismatch);
           continue;
         }
         markDialogHandled(pendingDialog.dialog, opts.accept ? 'accepted' : 'dismissed');
