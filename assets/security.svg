@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="552" height="116" viewBox="0 0 552 116" role="img" aria-labelledby="title description">
-  <title id="title">No findings</title>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="626" height="116" viewBox="0 0 626 116" role="img" aria-labelledby="title description">
+  <title id="title">No findings reported</title>
   <desc id="description">OpenAI Daybreak commit monitoring and Claude Code security reviews.</desc>
   <defs>
     <style>
@@ -22,7 +22,7 @@
     <linearGradient id="rim" x2=".8" y2="1">
       <stop stop-color="#87efc3"/><stop offset=".46" stop-color="#10ae84"/><stop offset="1" stop-color="#006b56"/>
     </linearGradient>
-    <clipPath id="clip"><rect width="552" height="116" rx="16"/></clipPath>
+    <clipPath id="clip"><rect width="626" height="116" rx="16"/></clipPath>
     <ellipse id="loop" rx="51" ry="31" fill="none" stroke="#08785e" stroke-width=".55"/>
     <path id="petal" d="M-6-28Q-4-29-2-31Q0-33 2-31Q4-29 6-28L0-19Z"/>
     <g id="fan">
@@ -34,7 +34,7 @@
       <use xlink:href="#petal" transform="rotate(100)"/>
     </g>
   </defs>
-  <rect x=".5" y=".5" width="551" height="115" rx="16" fill="url(#surface)" stroke="#c6dcd8" class="border"/>
+  <rect x=".5" y=".5" width="625" height="115" rx="16" fill="url(#surface)" stroke="#c6dcd8" class="border"/>
   <g clip-path="url(#clip)">
     <g transform="translate(68 58)">
       <g opacity=".18">
@@ -63,10 +63,10 @@
     </g>
   </g>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" fill="#112537" class="ink">
-    <text x="132" y="67" font-size="28" font-weight="700" letter-spacing="-.8">No findings</text>
-    <path d="M302 18V98" stroke="#c6dcd8" class="border"/>
+    <text x="132" y="66" font-size="24" font-weight="700" letter-spacing="-.8">No findings reported</text>
+    <path d="M376 18V98" stroke="#c6dcd8" class="border"/>
     <!-- OpenAI Daybreak plugin mark -->
-    <g transform="translate(335 16) scale(1.44)" fill="#112537" class="ink">
+    <g transform="translate(409 16) scale(1.44)" fill="#112537" class="ink">
       <path
         d="M17.4811 9.64068C17.817 9.50499 18.2007 9.6691 18.3366 10.0049C18.4719 10.3407 18.309 10.7226 17.9733 10.8585L16.4294 11.4835C16.0934 11.6194 15.7099 11.4571 15.5739 11.1211C15.4384 10.7853 15.6005 10.4016 15.9362 10.2657L17.4811 9.64068ZM1.72819 9.8692C1.86961 9.53549 2.25581 9.37914 2.58952 9.52056L4.1237 10.171C4.45703 10.3125 4.61262 10.6978 4.47135 11.0313C4.32985 11.3647 3.94456 11.5212 3.611 11.3799L2.07682 10.7305C1.7433 10.5892 1.58717 10.2028 1.72819 9.8692ZM12.6481 5.45025C12.7895 5.11668 13.1748 4.96039 13.5085 5.10162C13.8418 5.2431 13.9982 5.62845 13.8571 5.96197L13.2067 7.49713C13.0652 7.83032 12.6798 7.98582 12.3464 7.84478C12.0126 7.70336 11.8563 7.31716 11.9977 6.98345L12.6481 5.45025ZM6.6276 5.04791C6.96346 4.91198 7.34698 5.07448 7.48307 5.41021L8.10807 6.95513C8.24403 7.29108 8.0817 7.67462 7.74577 7.8106C7.40987 7.94654 7.02634 7.78412 6.8903 7.4483L6.2653 5.90338C6.12938 5.56743 6.29167 5.18387 6.6276 5.04791Z"
       />
@@ -81,13 +81,13 @@
         rx="0.625"
       />
     </g>
-    <text x="375" y="29" font-size="16" font-weight="650" letter-spacing="-.35">OpenAI Daybreak</text>
-    <text x="375" y="46" font-size="13" fill="#415b67" class="muted">Commit monitoring</text>
-    <g transform="translate(337 66) scale(1.02)">
+    <text x="449" y="29" font-size="16" font-weight="650" letter-spacing="-.35">OpenAI Daybreak</text>
+    <text x="449" y="46" font-size="13" fill="#415b67" class="muted">Commit monitoring</text>
+    <g transform="translate(411 66) scale(1.02)">
       <path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z" fill="#D97757" fill-rule="nonzero"/>
     </g>
-    <text x="375" y="77" font-size="16" font-weight="650" letter-spacing="-.35">Claude Code</text>
-    <text x="375" y="94" font-size="13" fill="#415b67" class="muted">Security reviews</text>
+    <text x="449" y="77" font-size="16" font-weight="650" letter-spacing="-.35">Claude Code</text>
+    <text x="449" y="94" font-size="13" fill="#415b67" class="muted">Security reviews</text>
   </g>
   <!-- Claude starburst from Lobe Icons
 MIT License

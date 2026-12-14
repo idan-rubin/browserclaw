@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="336" height="150" viewBox="0 0 336 150" role="img" aria-labelledby="title description">
-  <title id="title">No findings</title>
+  <title id="title">No findings reported</title>
   <desc id="description">OpenAI Daybreak commit monitoring and Claude Code security reviews.</desc>
   <defs>
     <style>
@@ -36,7 +36,7 @@
   </defs>
   <rect x=".5" y=".5" width="335" height="149" rx="16" fill="url(#surface)" stroke="#c6dcd8" class="border"/>
   <g clip-path="url(#clip)">
-    <g transform="translate(78 39) scale(0.72)">
+    <g transform="translate(53 39) scale(0.72)">
       <g opacity=".18">
         <use xlink:href="#loop" transform="rotate(0)"/>
         <use xlink:href="#loop" transform="rotate(15)"/>
@@ -63,7 +63,7 @@
     </g>
   </g>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" fill="#112537" class="ink">
-    <text x="128" y="48" font-size="27" font-weight="700" letter-spacing="-.8">No findings</text>
+    <text x="103" y="46" font-size="21" font-weight="700" letter-spacing="-.8">No findings reported</text>
     <path d="M18 78H318 M178 93V135" stroke="#c6dcd8" class="border"/>
     <!-- OpenAI Daybreak plugin mark -->
     <g transform="translate(12 94) scale(1.12)" fill="#112537" class="ink">
