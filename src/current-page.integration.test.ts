@@ -68,8 +68,13 @@ describe.skipIf(executablePath === undefined)('currentPage returns the tab in fr
 
   // What Chrome does when the person at the browser clicks a tab.
   const bringToFrontOutsideThisHandle = async (page: CrawlPage): Promise<void> => {
-    const response = await fetch(`${browser.url}/json/activate/${page.id}`);
-    expect(response.ok).toBe(true);
+    const connection = await connectBrowser(browser.url);
+    const cdp = await connection.browser.newBrowserCDPSession();
+    try {
+      await cdp.send('Target.activateTarget', { targetId: page.id });
+    } finally {
+      await cdp.detach();
+    }
   };
 
   aroundAll(async (runSuite) => {

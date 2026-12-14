@@ -52,7 +52,9 @@ interface AuthProxy {
 
 // Stands in for a browser endpoint that requires a bearer token on every request, with a second endpoint under a path.
 // `openDiscovery` leaves the HTTP endpoints public and checks the token on socket upgrades only.
-async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolean } = {}): Promise<AuthProxy> {
+async function startAuthProxy(chromeCdpUrl: string, opts: { openDiscovery?: boolean } = {}): Promise<AuthProxy> {
+  const chromeHttpBase = chromeCdpUrl.replace(/\/$/, '');
+  const chromeSocketBase = chromeHttpBase.replace(/^http/, 'ws');
   const refused: string[] = [];
   const closers = new Set<() => void>();
   let dials = 0;
@@ -82,12 +84,9 @@ async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolea
       res.writeHead(upstreamPath === undefined ? 404 : 401).end();
       return;
     }
-    fetch(`http://127.0.0.1:${String(chromePort)}${upstreamPath}`)
+    fetch(`${chromeHttpBase}${upstreamPath}`)
       .then(async (upstream) => {
-        const body = (await upstream.text()).replaceAll(
-          `127.0.0.1:${String(chromePort)}`,
-          `127.0.0.1:${String(port)}${prefix}`,
-        );
+        const body = (await upstream.text()).replaceAll(chromeSocketBase, `ws://127.0.0.1:${String(port)}${prefix}`);
         res.writeHead(upstream.status, { 'content-type': 'application/json' }).end(body);
       })
       .catch((err: unknown) => {
@@ -105,7 +104,7 @@ async function startAuthProxy(chromePort: number, opts: { openDiscovery?: boolea
     }
     dials += 1;
     sockets.handleUpgrade(req, socket, head, (client) => {
-      const upstream = new WebSocket(`ws://127.0.0.1:${String(chromePort)}${socketPath}`);
+      const upstream = new WebSocket(`${chromeSocketBase}${socketPath}`);
       const queued: string[] = [];
       const close = (): void => {
         closers.delete(close);
@@ -191,7 +190,7 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
   });
 
   async function connect(): Promise<{ browser: BrowserClaw; proxy: AuthProxy }> {
-    const proxy = await startAuthProxy(chromePort);
+    const proxy = await startAuthProxy(chrome.url);
     proxies.push(proxy);
     const browser = await BrowserClaw.connect(proxy.url, { authToken: TOKEN });
     connected.push(browser);
@@ -311,7 +310,7 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
   }, 60_000);
 
   it('rejects conflicting credentials before the first concurrent connect finishes probing', async () => {
-    const proxy = await startAuthProxy(chromePort);
+    const proxy = await startAuthProxy(chrome.url);
     proxies.push(proxy);
     const first = BrowserClaw.connect(proxy.url, { authToken: TOKEN });
     await expect(BrowserClaw.connect(proxy.url, { authToken: NEXT_TOKEN })).rejects.toThrow('different credentials');
@@ -338,7 +337,7 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
   }, 60_000);
 
   it('makes a new client authenticate for itself where only the socket checks the token', async () => {
-    const proxy = await startAuthProxy(chromePort, { openDiscovery: true });
+    const proxy = await startAuthProxy(chrome.url, { openDiscovery: true });
     proxies.push(proxy);
     const first = await BrowserClaw.connect(proxy.url, { authToken: TOKEN });
     connected.push(first);

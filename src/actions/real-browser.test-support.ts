@@ -90,7 +90,7 @@ export async function launchScratchBrowser(): Promise<ScratchBrowser> {
       });
       return {
         browser,
-        cdpUrl: `http://127.0.0.1:${String(cdpPort)}`,
+        cdpUrl: browser.url,
         stop: async () => {
           await browser.stop();
           await rm(userDataDir, { recursive: true, force: true });

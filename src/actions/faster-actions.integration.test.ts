@@ -244,7 +244,7 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     await page.clickBySelector('#loaded');
   });
 
-  it('reports popups, dialogs and unarmed file choosers in the receipt', async () => {
+  it('reports new-tab and window.open popups in their action receipts', async () => {
     await page.goto(`${site.origin}/popups`);
     const blank = await page.clickBySelector('#blank');
     expect(blank.popups).toHaveLength(1);
@@ -253,15 +253,34 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     const opened = await page.clickBySelector('#open');
     expect(opened.popups?.[0]?.url).toBe(`${site.origin}/next`);
     await browser.close(opened.popups?.[0]?.targetId ?? '');
+  });
+
+  it('reports default dialog dismissal in the action receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     const dialog = await page.clickBySelector('#alert');
     expect(dialog.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'dismissed', by: 'default' }]);
+  });
+
+  it('reports an armed dialog acceptance in the action receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     await page.armDialog({ accept: true });
     const armed = await page.clickBySelector('#alert');
     expect(armed.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'accepted', by: 'armDialog' }]);
+  });
+
+  it('reports a persistent dialog handler in the action receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     await page.onDialog((event) => event.dismiss());
-    const handled = await page.clickBySelector('#alert');
-    expect(handled.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'dismissed', by: 'onDialog' }]);
-    await page.onDialog(null);
+    try {
+      const handled = await page.clickBySelector('#alert');
+      expect(handled.dialogs).toEqual([{ type: 'alert', message: 'Saved', handled: 'dismissed', by: 'onDialog' }]);
+    } finally {
+      await page.onDialog(null);
+    }
+  });
+
+  it('reports unarmed file choosers without repeating earlier popups in the receipt', async () => {
+    await page.goto(`${site.origin}/popups`);
     const chooser = await page.clickBySelector('#file');
     expect(chooser.fileChoosers).toEqual([{ multiple: false }]);
     expect(await page.clickBySelector('#alert').then((receipt) => receipt.popups)).toBeUndefined();
@@ -377,10 +396,14 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     });
   });
 
-  it('drives the wheel, the mouse buttons and held keys', async () => {
+  it('scrolls the element under the wheel coordinates', async () => {
     await page.goto(`${site.origin}/input`);
     await page.mouseWheel(0, 500, { x: 100, y: 100 });
     expect(await page.evaluate('() => document.getElementById("scroller").scrollTop')).toBeGreaterThan(0);
+  });
+
+  it('holds a key across a mouse drag until it is released', async () => {
+    await page.goto(`${site.origin}/input`);
     await page.keyDown('Shift');
     await page.mouseMove(320, 100);
     await page.mouseDown();
@@ -392,6 +415,10 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
     expect(events).toContain('pointerdown:320:true');
     expect(events).toContain('pointerup:500:true');
     expect(events.at(-1)).toBe('keyup:Shift');
+  });
+
+  it('returns successful batch results for wheel, mouse buttons and keys', async () => {
+    await page.goto(`${site.origin}/input`);
     const batch = await page.batch([
       { kind: 'mouseMove', x: 350, y: 50 },
       { kind: 'mouseDown' },

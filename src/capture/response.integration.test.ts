@@ -5,8 +5,7 @@ import type { Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
 
 import { launchScratchBrowser, realBrowserExecutable, startTestSite } from '../actions/real-browser.test-support.js';
-import { connectBrowser } from '../connection.js';
-import type * as Connection from '../connection.js';
+import { connectBrowser, pageTargetId } from '../connection.js';
 
 import {
   getConsoleMessagesViaPlaywright,
@@ -15,37 +14,59 @@ import {
 } from './activity.js';
 import { responseBodyViaPlaywright, waitForRequestViaPlaywright } from './response.js';
 
-const { getPage } = vi.hoisted(() => ({ getPage: vi.fn<() => Promise<Page>>() }));
-vi.mock('../connection.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof Connection>()),
-  getPageForTargetId: getPage,
-}));
-
 async function launch() {
   const { browser, stop } = await launchScratchBrowser();
-  const connection = await connectBrowser(browser.url);
-  const page = connection.browser.contexts()[0].pages()[0];
-  getPage.mockResolvedValue(page);
-  return { page, stop };
+  try {
+    const connection = await connectBrowser(browser.url);
+    const page = connection.browser.contexts()[0].pages()[0];
+    const targetId = await pageTargetId(page);
+    if (targetId === null || targetId === '') throw new Error('Missing fixture tab id');
+    return { page, stop, cdpUrl: browser.url, targetId };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+async function captureNavigation<T>(page: Page, url: string, count: number, capture: () => Promise<T>): Promise<T> {
+  const waiting = vi.spyOn(page, 'waitForResponse');
+  const result = capture();
+  try {
+    await Promise.race([
+      result,
+      vi.waitFor(
+        () => {
+          expect(waiting).toHaveBeenCalledTimes(count);
+        },
+        { timeout: 3000 },
+      ),
+    ]);
+    await page.goto(url);
+    return await result;
+  } finally {
+    waiting.mockRestore();
+  }
 }
 
 it.skipIf(realBrowserExecutable === undefined)(
   'captures an immediately completed response through both APIs in Chromium',
   async () => {
-    const { page, stop } = await launch();
+    const { page, stop, cdpUrl, targetId } = await launch();
+    const site = await startTestSite();
     try {
-      const url = 'https://93.184.216.34/data';
-      await page.route(url, (route) => route.fulfill({ contentType: 'text/plain', body: 'ready' }));
-      const options = { cdpUrl: 'test', url, timeoutMs: 3000 };
-      const [request, response] = await Promise.all([
-        waitForRequestViaPlaywright({ ...options, method: 'GET' }),
-        responseBodyViaPlaywright(options),
-        page.goto(url),
-      ]);
+      const url = `${site.origin}/data`;
+      site.route('/data', (_request, response) => {
+        response.writeHead(200, { 'content-type': 'text/plain' }).end('ready');
+      });
+      const options = { cdpUrl, targetId, url, timeoutMs: 3000, ssrfPolicy: { dangerouslyAllowPrivateNetwork: true } };
+      const [request, response] = await captureNavigation(page, url, 2, () =>
+        Promise.all([waitForRequestViaPlaywright({ ...options, method: 'GET' }), responseBodyViaPlaywright(options)]),
+      );
       expect(request).toMatchObject({ responseBody: 'ready', status: 200 });
       expect(response).toMatchObject({ body: 'ready', status: 200 });
     } finally {
       await stop();
+      await site.close();
     }
   },
 );
@@ -58,22 +79,20 @@ it.skipIf(realBrowserExecutable === undefined)(
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const url = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/data`;
-    const { page, stop } = await launch();
+    const { page, stop, cdpUrl, targetId } = await launch();
     try {
-      const options = { cdpUrl: 'test', url, timeoutMs: 3000 };
-      const [refused] = await Promise.all([
+      const options = { cdpUrl, targetId, url, timeoutMs: 3000 };
+      const refused = await captureNavigation(page, url, 1, () =>
         responseBodyViaPlaywright(options).then(
           () => 'captured',
           (err: unknown) => (err instanceof Error ? err.message : String(err)),
         ),
-        page.goto(url),
-      ]);
+      );
       expect(refused).toContain('internal/loopback address blocked');
 
-      const [allowed] = await Promise.all([
+      const allowed = await captureNavigation(page, url, 1, () =>
         responseBodyViaPlaywright({ ...options, ssrfPolicy: { dangerouslyAllowPrivateNetwork: true } }),
-        page.goto(url),
-      ]);
+      );
       expect(allowed).toMatchObject({ body: 'internal', status: 200 });
     } finally {
       await stop();
@@ -83,7 +102,7 @@ it.skipIf(realBrowserExecutable === undefined)(
 );
 
 it.skipIf(realBrowserExecutable === undefined)('filters the producing frame after it disappears', async () => {
-  const { page, stop } = await launch();
+  const { page, stop, cdpUrl, targetId } = await launch();
   const site = await startTestSite();
   try {
     site.page(
@@ -96,7 +115,7 @@ it.skipIf(realBrowserExecutable === undefined)('filters the producing frame afte
       node.remove();
     });
     const read = async (blockedHostnames: string[]) => {
-      const opts = { cdpUrl: 'test', ssrfPolicy: { dangerouslyAllowPrivateNetwork: true, blockedHostnames } };
+      const opts = { cdpUrl, targetId, ssrfPolicy: { dangerouslyAllowPrivateNetwork: true, blockedHostnames } };
       return JSON.stringify(
         await Promise.all([
           getConsoleMessagesViaPlaywright(opts),
