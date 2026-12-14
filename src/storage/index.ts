@@ -153,17 +153,7 @@ export async function storageSetViaPlaywright(opts: {
 }): Promise<void> {
   const key = opts.key;
   if (key === '') throw new Error('key is required');
-  const page = await getPageForTargetId(opts);
-  ensurePageState(page);
-  await raceDeadline(
-    page.evaluate(
-      ({ kind, key: k, value }: { kind: string; key: string; value: string }) => {
-        (kind === 'session' ? window.sessionStorage : window.localStorage).setItem(k, value);
-      },
-      { kind: opts.kind, key, value: opts.value },
-    ),
-    interactionDeadline(opts.timeoutMs),
-  );
+  return mutateStorage(opts, { key, value: opts.value });
 }
 
 export async function storageClearViaPlaywright(opts: {
@@ -173,15 +163,51 @@ export async function storageClearViaPlaywright(opts: {
   timeoutMs?: number;
   ssrfPolicy?: SsrfPolicy;
 }): Promise<void> {
-  const page = await getPageForTargetId(opts);
+  return mutateStorage(opts);
+}
+
+async function mutateStorage(
+  opts: {
+    cdpUrl: string;
+    targetId?: string;
+    kind: StorageKind;
+    timeoutMs?: number;
+    ssrfPolicy?: SsrfPolicy;
+  },
+  entry?: { key: string; value: string },
+): Promise<void> {
+  const page = await getPageForTargetId({ ...opts, bindDocument: true });
   ensurePageState(page);
-  await raceDeadline(
-    page.evaluate(
-      ({ kind }: { kind: string }) => {
-        (kind === 'session' ? window.sessionStorage : window.localStorage).clear();
-      },
-      { kind: opts.kind },
-    ),
-    interactionDeadline(opts.timeoutMs),
-  );
+  const controller = new AbortController();
+  try {
+    await raceDeadline(
+      withPageDocumentRead({
+        ...opts,
+        page,
+        timeoutMs: undefined,
+        signal: controller.signal,
+        run: async (assertCurrent, signal) => {
+          const doc = await page.evaluateHandle(() => document);
+          try {
+            signal.throwIfAborted();
+            assertCurrent();
+            await doc.evaluate(
+              (original, { kind, entry }) => {
+                if (original !== document) throw new Error('Storage document changed.');
+                const store = kind === 'session' ? window.sessionStorage : window.localStorage;
+                if (entry) store.setItem(entry.key, entry.value);
+                else store.clear();
+              },
+              { kind: opts.kind, entry },
+            );
+          } finally {
+            await doc.dispose();
+          }
+        },
+      }),
+      interactionDeadline(opts.timeoutMs),
+    );
+  } finally {
+    controller.abort();
+  }
 }

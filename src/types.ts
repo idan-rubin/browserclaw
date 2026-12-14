@@ -169,6 +169,10 @@ export interface LaunchOptions {
    * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
    */
   allowedOutputRoots?: string[];
+  /** Maximum bytes per saved download. Defaults to 100 MiB. */
+  maxDownloadBytes?: number;
+  /** Cumulative byte budget across this browser handle's tabs. Defaults to 512 MiB. */
+  maxTotalDownloadBytes?: number;
 }
 
 /** Options for connecting to an existing browser instance. */
@@ -205,6 +209,10 @@ export interface ConnectOptions {
    * An empty list allows none. Default: the managed downloads directory (`DEFAULT_DOWNLOAD_DIR`).
    */
   allowedOutputRoots?: string[];
+  /** Maximum bytes per saved download. Defaults to 100 MiB. */
+  maxDownloadBytes?: number;
+  /** Cumulative byte budget across this browser handle's tabs. Defaults to 512 MiB. */
+  maxTotalDownloadBytes?: number;
 }
 
 // ── Snapshot ──

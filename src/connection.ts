@@ -43,6 +43,7 @@ import {
   assertBrowserNavigationResultAllowed,
   withBrowserNavigationPolicy,
 } from './security.js';
+import { withSnapshotFrameGuard } from './snapshot/capture-guard.js';
 import type { DialogHandler, SsrfPolicy } from './types.js';
 
 export { pageTargetId } from './page-target.js';
@@ -822,9 +823,8 @@ export async function connectBrowser(
   signal?.throwIfAborted();
   const normalized = normalizeCdpUrl(cdpUrl);
   const ownToken = authToken !== undefined && authToken !== '' ? authToken : undefined;
-  // A caller that brings its own credentials is a new client; any other call is made for a handle that is already open.
-  const bringsCredentials = credentials === 'own' || ownToken !== undefined;
-  const owner = bringsCredentials ? undefined : connectionOwner(normalized);
+  const owner = credentials === 'saved' && ownToken === undefined ? connectionOwner(normalized) : undefined;
+  const bringsCredentials = owner === undefined;
   const ownerSignal = owner?.signal;
   if (ownerSignal) {
     signal = signal ? AbortSignal.any([ownerSignal, signal]) : ownerSignal;
@@ -1326,6 +1326,7 @@ interface PageSelectionOptions {
 }
 
 interface PageLookupOptions extends PageSelectionOptions {
+  bindDocument?: boolean;
   cdpPolicy?: SsrfPolicy;
 }
 
@@ -1356,6 +1357,12 @@ async function waitForAttachingPage(
   return undefined;
 }
 
+async function admitSelectedPage(opts: PageLookupOptions, page: Page): Promise<void> {
+  const run = () => assertSelectedPageAllowed({ ...opts, page });
+  if (opts.bindDocument !== true) return run();
+  await withSnapshotFrameGuard({ page, frame: page.mainFrame(), signal: opts.signal, run });
+}
+
 async function getPageForTargetIdOnce(opts: PageLookupOptions) {
   opts.signal?.throwIfAborted();
   if (
@@ -1381,7 +1388,7 @@ async function getPageForTargetIdOnce(opts: PageLookupOptions) {
   const first = accessible[0];
   if (opts.targetId === undefined || opts.targetId === '') {
     await guardHeadlessContext(first.context());
-    await assertSelectedPageAllowed({ ...opts, page: first });
+    await admitSelectedPage(opts, first);
     return first;
   }
   const identities = await Promise.all(
@@ -1415,7 +1422,7 @@ async function getPageForTargetIdOnce(opts: PageLookupOptions) {
   const foundTargetId = await pageTargetId(found).catch(() => null);
   if (foundTargetId !== null && foundTargetId !== '' && isBlockedTarget(opts.cdpUrl, foundTargetId, opts.ssrfPolicy))
     throw new BlockedBrowserTargetError();
-  await assertSelectedPageAllowed({ ...opts, page: found });
+  await admitSelectedPage(opts, found);
   return found;
 }
 

@@ -9,7 +9,9 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CrawlPage } from '../browser.js';
+import { bindConnectionOwner } from '../connection-operation.js';
 import type * as Connection from '../connection.js';
+import { createDownloadBudget } from '../download-budget.js';
 import { DEFAULT_BROWSER_TMP_DIR, DEFAULT_DOWNLOAD_DIR } from '../security.js';
 import { ensureBrowserStagingDirectory } from '../staging-directory.js';
 import type { SsrfPolicy } from '../types.js';
@@ -76,6 +78,20 @@ describe.skipIf(executablePath === undefined)('output paths (real Chromium)', ()
     await new Promise((resolve) => server.close(resolve));
     await rm(managed, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
+  });
+
+  it('rejects a stream one byte over the cap without publishing it', async () => {
+    await page.goto(origin);
+    const target = new CrawlPage('test', 'target', policy);
+    bindConnectionOwner(target, {
+      endpoint: 'test',
+      cdpPolicy: {},
+      signal: new AbortController().signal,
+      downloads: createDownloadBudget({ maxDownloadBytes: Buffer.byteLength(PAYLOAD) - 1 }),
+    });
+    const path = join(managed, 'over.txt');
+    await expect(target.download(await linkRef(target, 'Report'), path)).rejects.toThrow('maxDownloadBytes');
+    expect(existsSync(path)).toBe(false);
   });
 
   it('saves a clicked download under the managed directory and refuses a path outside it', async () => {

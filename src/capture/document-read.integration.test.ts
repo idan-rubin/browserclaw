@@ -3,11 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 
-import { launchScratchBrowser, realBrowserExecutable } from '../actions/real-browser.test-support.js';
+import { launchScratchBrowser, realBrowserExecutable, startTestSite } from '../actions/real-browser.test-support.js';
 import { CrawlPage } from '../browser.js';
 import { connectBrowser, pageTargetId } from '../connection.js';
+import { NavigationRaceError } from '../errors.js';
+import * as security from '../security.js';
 
 it.skipIf(realBrowserExecutable === undefined)(
   'reads existing file and Chrome tabs without admitting new navigations to them',
@@ -37,4 +39,49 @@ it.skipIf(realBrowserExecutable === undefined)(
     }
   },
   20000,
+);
+
+it.skipIf(realBrowserExecutable === undefined)(
+  'binds metadata and storage writes to the document selected before policy admission',
+  async () => {
+    const site = await startTestSite();
+    const { browser, stop } = await launchScratchBrowser();
+    try {
+      site.page('/', '<title>Sample</title>');
+      const page = await browser.open(site.origin + '/');
+      const connection = await connectBrowser(browser.url);
+      const tab = connection.browser
+        .contexts()[0]
+        .pages()
+        .find((p) => p.url() === site.origin + '/');
+      if (!tab) throw new Error('Missing test page');
+      await page.storageSet('local', 'key', 'kept');
+      expect(await page.title()).toBe('Sample');
+      expect(await page.url()).toBe(site.origin + '/');
+      const allow = security.assertBrowserNavigationResultAllowed;
+      for (const operation of [
+        () => page.title(),
+        () => page.url(),
+        () => page.storageSet('local', 'key', 'changed'),
+        () => page.storageClear('local'),
+      ]) {
+        const admission = vi
+          .spyOn(security, 'assertBrowserNavigationResultAllowed')
+          .mockImplementationOnce(async (opts) => {
+            await tab.reload();
+            await allow(opts);
+          });
+        try {
+          await expect(operation()).rejects.toBeInstanceOf(NavigationRaceError);
+        } finally {
+          admission.mockRestore();
+        }
+        expect(await tab.evaluate(() => localStorage.getItem('key'))).toBe('kept');
+      }
+    } finally {
+      await stop();
+      await site.close();
+    }
+  },
+  30000,
 );

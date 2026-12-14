@@ -13,7 +13,12 @@ import {
 import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
-import { rememberPasswordFields, SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
+import {
+  remainingFieldsEmpty,
+  rememberPasswordFields,
+  SnapshotFormChangedError,
+  withPageFieldSensitivity,
+} from './sensitivity-guard.js';
 
 export { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR } from './field-descriptor.js';
 
@@ -27,6 +32,39 @@ function normalizePrintedText(text: string): string {
     .replace(/[\u200b\u00ad]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function fieldRedactor(values: ReadonlySet<string>): (text: string) => string {
+  const variants = new Set<string>();
+  for (const value of values) {
+    for (const form of [value, normalizePrintedText(value)]) {
+      if (!form) continue;
+      variants.add(form);
+      variants.add(JSON.stringify(form).slice(1, -1));
+    }
+  }
+  if (!variants.size) return (text) => text;
+  const long = [...variants].filter((value) => value.length >= 6).sort((a, b) => b.length - a.length);
+  return (text) => {
+    if (!text || text === REDACTED_FIELD_VALUE) return text;
+    const normalized = normalizePrintedText(text);
+    if (variants.has(text) || variants.has(normalized)) return REDACTED_FIELD_VALUE;
+    for (const value of long) {
+      if (text.includes(value)) text = text.replaceAll(value, REDACTED_FIELD_VALUE);
+      else if (normalized.includes(value)) return REDACTED_FIELD_VALUE;
+    }
+    return text;
+  };
+}
+
+export function scrubAXMetadata(nodes: AXNode[], values: ReadonlySet<string>): void {
+  if (!values.size) return;
+  const redact = fieldRedactor(values);
+  for (const node of nodes) {
+    for (const attr of [node.name, node.description, node.value]) {
+      if (attr && typeof attr.value === 'string') attr.value = redact(attr.value);
+    }
+  }
 }
 
 function repeatsPrintedText(name: string, printed: ReadonlySet<string>): boolean {
@@ -276,23 +314,23 @@ async function ordinaryFieldCount(
 
 async function unmarkedPasswordFrames(
   page: Page,
-  aiSnapshot: string,
   guarded: ReadonlySet<Frame>,
   timeoutMs: number,
+  selector: string,
 ): Promise<Frame[]> {
   const frames = page.frames().filter((frame) => !guarded.has(frame));
+  if (frames.length === 0) return [];
+  const until = performance.now() + timeoutMs;
   if (
-    frames.length === 0 ||
-    !aiSnapshot.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''))
+    selector === SENSITIVE_FIELD_SELECTOR &&
+    (await remainingFieldsEmpty(page, guarded.has(page.mainFrame()), timeoutMs))
   )
     return [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       (async () => {
-        const counts = await Promise.allSettled(
-          frames.map(async (frame) => await frame.locator(UNMARKED_PASSWORD_FIELD_SELECTOR).count()),
-        );
+        const counts = await Promise.allSettled(frames.map(async (frame) => await frame.locator(selector).count()));
         // A frame that cannot be read may hold one.
         return frames.filter((_frame, index) => {
           const count = counts[index];
@@ -300,9 +338,12 @@ async function unmarkedPasswordFrames(
         });
       })(),
       new Promise<Frame[]>((resolve) => {
-        timer = setTimeout(() => {
-          resolve(frames);
-        }, timeoutMs);
+        timer = setTimeout(
+          () => {
+            resolve(frames);
+          },
+          Math.max(1, until - performance.now()),
+        );
       }),
     ]);
   } finally {
@@ -313,13 +354,12 @@ async function unmarkedPasswordFrames(
 export async function takeRedactedAiSnapshotText(
   page: Page,
   timeoutMs: number,
-  opts: { boxes?: boolean; signal?: AbortSignal; fieldWatch?: FieldWatchHandover } = {},
+  opts: { boxes?: boolean; signal?: AbortSignal; fieldWatch?: FieldWatchHandover; sensitiveValues?: Set<string> } = {},
 ): Promise<string> {
   const deadline = performance.now() + timeoutMs;
   const until = Date.now() + timeoutMs;
   const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
   let warned = false;
-  let shown = '';
   const sample = async (guarded: ReadonlySet<Frame>): Promise<{ text: string; printed?: Set<Frame> }> => {
     const covered = guarded.size > 0 && page.frames().every((frame) => guarded.has(frame)) ? undefined : guarded;
     const mainDocumentOnly = covered?.size === 1 && covered.has(page.mainFrame());
@@ -328,7 +368,6 @@ export async function takeRedactedAiSnapshotText(
     const capture = async (): Promise<string> => {
       printed.clear();
       raw = await takeAiSnapshotText(page, remaining(), opts);
-      shown = raw;
       if (opts.fieldWatch && mainDocumentOnly) opts.signal?.throwIfAborted();
       return await redactAiSnapshotFieldValues(raw, async (ref) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -359,7 +398,8 @@ export async function takeRedactedAiSnapshotText(
       });
     };
     if (guarded.size === 0) return { text: await capture(), printed };
-    const arm = (run: () => Promise<string>) => withPageFieldSensitivity(page, remaining(), run, covered);
+    const arm = (run: () => Promise<string>) =>
+      withPageFieldSensitivity(page, remaining(), run, covered, opts.sensitiveValues);
     try {
       const text = await (opts.fieldWatch
         ? opts.fieldWatch.capture(page, arm, capture, mainDocumentOnly, until)
@@ -367,7 +407,12 @@ export async function takeRedactedAiSnapshotText(
       return { text, printed };
     } catch (error) {
       opts.signal?.throwIfAborted();
-      if (raw === undefined || !(error instanceof SnapshotFormChangedError)) throw error;
+      if (
+        raw === undefined ||
+        !(error instanceof SnapshotFormChangedError) ||
+        (opts.sensitiveValues && !error.valuesCollected)
+      )
+        throw error;
       console.warn('[browserclaw] masked form values because their capture could not be verified');
       return { text: await redactAiSnapshotFieldValues(raw, () => Promise.resolve(true)) };
     }
@@ -376,12 +421,23 @@ export async function takeRedactedAiSnapshotText(
   const guarded = new Set(known?.url === page.url() ? page.frames().filter((frame) => known.frames.has(frame)) : []);
   // A guarded frame's guard keeps its password fields.
   const marked = async (text: string): Promise<string> => {
+    if (
+      !opts.sensitiveValues &&
+      !text.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''))
+    )
+      return text;
     const frames = new Set<Frame>();
-    for (const frame of await unmarkedPasswordFrames(page, shown, guarded, remaining()))
+    for (const frame of await unmarkedPasswordFrames(
+      page,
+      guarded,
+      remaining(),
+      opts.sensitiveValues ? SENSITIVE_FIELD_SELECTOR : UNMARKED_PASSWORD_FIELD_SELECTOR,
+    ))
       for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) frames.add(owner);
     if (frames.size > 0)
-      await rememberPasswordFields(page, remaining(), frames).catch((error: unknown) => {
+      await rememberPasswordFields(page, remaining(), frames, opts.sensitiveValues).catch((error: unknown) => {
         opts.signal?.throwIfAborted();
+        if (opts.sensitiveValues) throw error;
         console.warn(
           `[browserclaw] could not keep a password field masked for later snapshots (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
         );

@@ -2,14 +2,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as cdpNetwork from './cdp-network.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
+import { bindConnectionOwner, scopeConnectionOperations } from './connection-operation.js';
 import {
   acquireBrowserConnectionLease,
   closePlaywrightBrowserConnection,
   connectBrowser,
   disconnectBrowser,
+  getRestoredPageForTarget,
+  resolveActiveTargetId,
   hasCachedPlaywrightBrowserConnection,
   tryTerminateExecutionViaCdp,
 } from './connection.js';
+import { normalizeCdpUrl } from './ref-resolver.js';
 import * as security from './security.js';
 
 const BEARER = 'Bearer tok3n';
@@ -22,6 +26,40 @@ describe('CDP bearer token after the first connect', () => {
 
   const asNewClient = (cdpUrl: string, authToken?: string) =>
     connectBrowser(cdpUrl, authToken, undefined, undefined, undefined, 'own');
+
+  function redialAsOwner(cdpUrl: string) {
+    const handle = {
+      async redial() {
+        return connectBrowser(cdpUrl);
+      },
+    };
+    bindConnectionOwner(handle, {
+      endpoint: normalizeCdpUrl(cdpUrl),
+      cdpPolicy: { dangerouslyAllowPrivateNetwork: true },
+      signal: new AbortController().signal,
+    });
+    scopeConnectionOperations(handle);
+    return handle.redial();
+  }
+
+  it('refuses URL-only helpers on authenticated connections, including after a drop', async () => {
+    const cdp = await startConnectionCdpServer();
+    try {
+      const { browser } = await connectBrowser(cdp.httpUrl, 'tok3n');
+      const check = async () => {
+        const before = cdp.authSeen.length;
+        await expect(getRestoredPageForTarget({ cdpUrl: cdp.httpUrl })).rejects.toThrow(/different credentials/);
+        await expect(resolveActiveTargetId(cdp.httpUrl)).rejects.toThrow(/different credentials/);
+        expect(cdp.authSeen).toHaveLength(before);
+      };
+      await check();
+      await dropConnection(cdp.httpUrl, browser);
+      await check();
+      expect((await redialAsOwner(cdp.httpUrl)).browser.isConnected()).toBe(true);
+    } finally {
+      await cdp.close();
+    }
+  });
 
   // Holds the next endpoint resolution, which a re-dial awaits before it registers itself.
   function holdNextEndpointResolution(): { release: () => void; isHeld: () => boolean } {
@@ -57,7 +95,7 @@ describe('CDP bearer token after the first connect', () => {
         expect(hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(false);
       });
 
-      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
+      expect((await redialAsOwner(cdp.httpUrl)).browser.isConnected()).toBe(true);
 
       expect(cdp.connections).toBe(2);
       expect(cdp.authSeen.every((auth) => auth === BEARER)).toBe(true);
@@ -159,7 +197,7 @@ describe('CDP bearer token after the first connect', () => {
         expect(hasCachedPlaywrightBrowserConnection(cdp.httpUrl)).toBe(false);
       });
 
-      await connectBrowser(cdp.httpUrl);
+      await redialAsOwner(cdp.httpUrl);
 
       expect(elsewhere.authSeen).toEqual(['']);
     } finally {
@@ -209,7 +247,7 @@ describe('CDP bearer token after the first connect', () => {
       await dropConnection(cdp.httpUrl, browser);
       cdp.requireSocketAuthorization('Bearer n3w');
       const handshakes = cdp.handshakes;
-      const stale = connectBrowser(cdp.httpUrl).then(
+      const stale = redialAsOwner(cdp.httpUrl).then(
         () => 'connected',
         () => 'failed',
       );
@@ -240,7 +278,7 @@ describe('CDP bearer token after the first connect', () => {
 
       expect(cdp.handshakes).toBe(handshakes);
       await dropConnection(cdp.httpUrl, browser);
-      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
+      expect((await redialAsOwner(cdp.httpUrl)).browser.isConnected()).toBe(true);
     } finally {
       await cdp.close();
     }
@@ -252,7 +290,7 @@ describe('CDP bearer token after the first connect', () => {
     try {
       await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
       const handshakes = cdp.handshakes;
-      const redial = connectBrowser(cdp.httpUrl);
+      const redial = redialAsOwner(cdp.httpUrl);
       await vi.waitFor(() => {
         expect(cdp.handshakes).toBe(handshakes + 1);
       });
@@ -276,7 +314,7 @@ describe('CDP bearer token after the first connect', () => {
 
       expect(cdp.handshakes).toBe(handshakes);
       const seen = cdp.authSeen.length;
-      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
+      expect((await redialAsOwner(cdp.httpUrl)).browser.isConnected()).toBe(true);
       expect(cdp.authSeen.slice(seen).every((auth) => auth === BEARER)).toBe(true);
     } finally {
       await cdp.close();
@@ -293,7 +331,7 @@ describe('CDP bearer token after the first connect', () => {
 
       expect(cdp.handshakes).toBe(handshakes);
       const seen = cdp.authSeen.length;
-      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
+      expect((await redialAsOwner(cdp.httpUrl)).browser.isConnected()).toBe(true);
       expect(cdp.authSeen.slice(seen).every((auth) => auth === '')).toBe(true);
     } finally {
       await cdp.close();
@@ -306,7 +344,7 @@ describe('CDP bearer token after the first connect', () => {
     try {
       await dropConnection(cdp.httpUrl, (await connectBrowser(cdp.httpUrl, 'tok3n')).browser);
       const handshakes = cdp.handshakes;
-      const redial = connectBrowser(cdp.httpUrl);
+      const redial = redialAsOwner(cdp.httpUrl);
       await vi.waitFor(() => {
         expect(cdp.handshakes).toBe(handshakes + 1);
       });
@@ -316,7 +354,7 @@ describe('CDP bearer token after the first connect', () => {
       const reconnected = await redial;
       expect(reconnected.browser.isConnected()).toBe(true);
       await dropConnection(cdp.httpUrl, reconnected.browser);
-      expect((await connectBrowser(cdp.httpUrl)).browser.isConnected()).toBe(true);
+      expect((await redialAsOwner(cdp.httpUrl)).browser.isConnected()).toBe(true);
     } finally {
       await cdp.close();
     }
@@ -335,7 +373,7 @@ describe('CDP bearer token after the first connect', () => {
         stopped.bind(browser);
         await dropConnection(cdp.httpUrl, browser);
         const resolution = holdNextEndpointResolution();
-        const stale = connectBrowser(cdp.httpUrl).then(
+        const stale = redialAsOwner(cdp.httpUrl).then(
           () => 'connected',
           () => 'failed',
         );
@@ -366,7 +404,7 @@ describe('CDP bearer token after the first connect', () => {
       lease.bind(browser);
       await dropConnection(cdp.httpUrl, browser);
       const handshakes = cdp.handshakes;
-      const redial = connectBrowser(cdp.httpUrl).then(
+      const redial = redialAsOwner(cdp.httpUrl).then(
         () => 'connected',
         () => 'failed',
       );
@@ -391,7 +429,7 @@ describe('CDP bearer token after the first connect', () => {
       lease.bind(browser);
       await dropConnection(cdp.httpUrl, browser);
       const resolution = holdNextEndpointResolution();
-      const redial = connectBrowser(cdp.httpUrl).then(
+      const redial = redialAsOwner(cdp.httpUrl).then(
         () => 'connected',
         () => 'failed',
       );
@@ -449,7 +487,7 @@ describe('CDP bearer token after the first connect', () => {
       await closePlaywrightBrowserConnection({ cdpUrl: cdp.httpUrl });
       const seen = cdp.authSeen.length;
 
-      await connectBrowser(cdp.httpUrl);
+      await redialAsOwner(cdp.httpUrl);
 
       const later = cdp.authSeen.slice(seen);
       expect(later.length).toBeGreaterThan(0);

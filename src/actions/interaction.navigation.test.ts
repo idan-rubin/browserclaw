@@ -1,6 +1,7 @@
 import type * as DnsModule from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import type { Page } from 'playwright-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -171,6 +172,51 @@ describe('fallback role click identity', () => {
     };
   }
 
+  const operations = {
+    type: () => typeViaPlaywright({ ...options(), ref: 'e1', text: 'sample' }),
+    select: () => selectOptionViaPlaywright({ ...options(), ref: 'e1', values: ['choice'] }),
+    fill: () => fillFormViaPlaywright({ ...options(), fields: [{ ref: 'e1', type: 'text', value: 'sample' }] }),
+    scroll: () => scrollIntoViewViaPlaywright({ ...options(), ref: 'e1' }),
+    drag: () => dragViaPlaywright({ ...options(), startRef: 'e1', endRef: 'e2' }),
+    upload: () => setInputFilesViaPlaywright({ ...options(), ref: 'e1', paths: ['/validated/file.txt'] }),
+    download: () => downloadViaPlaywright({ ...options(), ref: 'e1', path: join(DEFAULT_DOWNLOAD_DIR, 'report.txt') }),
+  };
+  it.each(Object.keys(operations) as (keyof typeof operations)[])(
+    'keeps %s on its original role element during retries',
+    async (name) => {
+      const { dispatch } = fixture();
+      const target = pinnedTarget();
+      const detached = vi.fn(() => {
+        target.replaceDocument();
+        return Promise.reject(new Error('element detached'));
+      });
+      Object.assign(target.element, {
+        fill: detached,
+        selectOption: detached,
+        hover: detached,
+        setInputFiles: detached,
+        click: detached,
+      });
+      if (name === 'scroll') target.element.evaluate.mockImplementationOnce(detached);
+      await expect(operations[name]()).rejects.toMatchObject({ name: 'StaleRefError' });
+      expect(detached).toHaveBeenCalledOnce();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(target.pinned.dispose).toHaveBeenCalled();
+    },
+  );
+
+  it('keeps a waiting hover bound to its original role element', async () => {
+    const { locator } = fixture();
+    const target = pinnedTarget();
+    target.element.hover.mockImplementationOnce(() => {
+      target.replaceDocument();
+      return Promise.reject(new Error('element detached'));
+    });
+    await expect(hoverViaPlaywright({ ...options(), ref: 'e1' })).rejects.toBeInstanceOf(StaleRefError);
+    expect(locator.hover).not.toHaveBeenCalled();
+    expect(target.pinned.dispose).toHaveBeenCalledOnce();
+  });
+
   it('rejects hover navigation before a delayed click reaches the replacement document', async () => {
     const { locator } = fixture();
     const target = pinnedTarget();
@@ -312,7 +358,7 @@ describe('new mutation navigation guard call sites', () => {
   });
 
   it('allows the same download click with private opt-in and publishes its payload', async () => {
-    const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const directory = await mkdtemp(join(tmpdir(), 'bc-guard-download-'));
@@ -332,7 +378,7 @@ describe('new mutation navigation guard call sites', () => {
       control.page.emit('download', {
         url: () => 'http://169.254.169.254/file',
         suggestedFilename: () => 'payload.txt',
-        saveAs: (tempPath: string) => writeFile(tempPath, 'payload'),
+        createReadStream: () => Promise.resolve(Readable.from([Buffer.from('payload')])),
       });
       await expect(pending).resolves.toMatchObject({ path });
       expect(await readFile(path, 'utf8')).toBe('payload');
@@ -378,7 +424,7 @@ describe('new mutation navigation guard call sites', () => {
   });
 
   it('saves to the literal path it validated instead of a trimmed one', async () => {
-    const { mkdtemp, readFile, rm, stat, writeFile } = await import('node:fs/promises');
+    const { mkdtemp, readFile, rm, stat } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const directory = await mkdtemp(join(tmpdir(), 'bc-literal-download-'));
@@ -399,7 +445,7 @@ describe('new mutation navigation guard call sites', () => {
       control.page.emit('download', {
         url: () => 'http://169.254.169.254/file',
         suggestedFilename: () => 'payload.txt',
-        saveAs: (tempPath: string) => writeFile(tempPath, 'payload'),
+        createReadStream: () => Promise.resolve(Readable.from([Buffer.from('payload')])),
       });
       await expect(pending).resolves.toMatchObject({ path });
       expect(await readFile(path, 'utf8')).toBe('payload');

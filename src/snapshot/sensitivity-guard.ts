@@ -10,6 +10,7 @@ import {
   UNMARKED_PASSWORD_FIELD_SELECTOR,
 } from './field-descriptor.js';
 import {
+  hasFrameTopology,
   rememberTextNode,
   withMainFrameTopology,
   type ObservationTopology,
@@ -24,7 +25,14 @@ import {
   type PasswordFieldMemory,
 } from './password-field-memory.js';
 
-export class SnapshotFormChangedError extends Error {}
+export class SnapshotFormChangedError extends Error {
+  constructor(
+    message: string,
+    readonly valuesCollected = false,
+  ) {
+    super(message);
+  }
+}
 
 class SnapshotTreeChangedError extends SnapshotFormChangedError {
   constructor() {
@@ -194,13 +202,29 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
   for (const field of [...known, ...fresh]) {
     if (!Element.prototype.hasAttribute.call(field, marker)) Element.prototype.setAttribute.call(field, marker, '');
   }
+  const values = new Set();
   const protectedNodes = new WeakSet();
-  for (const root of roots) {
-    for (const field of select(root, selector)) {
-      for (let node = field; node; node = node.parentNode) protectedNodes.add(node);
-      for (const child of select(field, '*')) protectedNodes.add(child);
+  const collect = (protect) => {
+    for (const root of roots) for (const field of select(root, selector)) {
+      if (protect) {
+        for (let node = field; node; node = node.parentNode) protectedNodes.add(node);
+        for (const child of select(field, '*')) protectedNodes.add(child);
+      }
+      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
+        if (field.value) values.add(field.value);
+        if (field instanceof HTMLSelectElement) for (const option of field.selectedOptions) {
+          if (option.label) values.add(option.label);
+          if (option.value) values.add(option.value);
+        }
+      } else {
+        if (field.textContent) values.add(field.textContent);
+        if (field instanceof HTMLElement && field.innerText) values.add(field.innerText);
+        const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) if (walker.currentNode.data) values.add(walker.currentNode.data);
+      }
     }
-  }
+  };
+  collect(true);
   const timer = setTimeout(() => {
     observer.disconnect();
     detached.clear();
@@ -213,7 +237,8 @@ const OBSERVE_FIELDS = `function(selector, tokens, password, marker, timeout, op
       clearTimeout(timer);
       inspect(observer.takeRecords());
       observer.disconnect();
-      return { sensitivityChanged, elementsAdded, detached: detached.size, fresh: fresh.length };
+      collect();
+      return { values: [...values], sensitivityChanged, elementsAdded, detached: detached.size, fresh: fresh.length };
     }
   };
 }`;
@@ -252,6 +277,87 @@ async function freshPasswordFields(session: CDPSession, observer: string, group:
   );
 }
 
+async function readTopology(
+  session: CDPSession,
+  cache?: TopologyCache,
+  onSlots?: (slots: Set<number>) => void,
+): Promise<ObservationTopology> {
+  const revision = cache?.revision;
+  let topology = cache?.topology;
+  if (!topology) {
+    const [{ root }, { frameTree }] = await Promise.all([
+      session.send('DOM.getDocument', { depth: -1, pierce: true }),
+      session.send('Page.getFrameTree'),
+    ]);
+    const textNodeIds = cache ? new Set<number>() : undefined;
+    const tree = observationTree(root, frameTree.frame.id, textNodeIds);
+    onSlots?.(tree.ordinarySlots);
+    topology = {
+      roots: tree.roots,
+      mainFrame: frameTree.frame.id,
+      documents: frameDocuments(frameTree),
+      textNodeIds,
+    };
+    if (cache && cache.revision === revision) cache.topology = topology;
+  }
+
+  return topology;
+}
+
+// A single isolated read covers unchanged, same-origin documents without author shadow roots.
+export async function remainingFieldsEmpty(page: Page, mainGuarded: boolean, timeoutMs: number): Promise<boolean> {
+  const frames = page.frames().length;
+  if ((frames === 1 || mainGuarded) && !hasFrameTopology(page)) return false;
+  return withMainFrameTopology(page, timeoutMs, async (session, cache) => {
+    if (!cache) return false;
+    const topology = await readTopology(session, cache);
+    if (
+      topology.documents.size !== frames ||
+      topology.roots.length !== frames ||
+      topology.roots.some((root) => root.closed || root.openHost !== undefined)
+    )
+      return false;
+    if (mainGuarded && topology.observerContextId === undefined) return false;
+    topology.observerContextId ??= (
+      await session.send('Page.createIsolatedWorld', {
+        frameId: topology.mainFrame,
+        worldName: 'browserclaw-field-observer',
+      })
+    ).executionContextId;
+    const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
+      executionContextId: topology.observerContextId,
+      functionDeclaration: `function(selector, marker, skipMain, expected) {
+        const pending = [document];
+        const query = Document.prototype.querySelectorAll;
+        const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').get;
+        const content = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,'contentDocument').get;
+        for (const doc of pending) {
+          if (pending.length > expected) return false;
+          if (doc !== document || !skipMain) {
+            for (const field of query.call(doc,selector)) {
+              if (!Element.prototype.hasAttribute.call(field,marker) || value.call(field) !== '') return false;
+            }
+          }
+          for (const frame of query.call(doc,'iframe')) {
+            const child = content.call(frame);
+            if (!child) return false;
+            pending.push(child);
+          }
+        }
+        return pending.length === expected;
+      }`,
+      arguments: [
+        { value: SENSITIVE_FIELD_SELECTOR },
+        { value: PASSWORD_FIELD_MARKER_ATTRIBUTE },
+        { value: mainGuarded },
+        { value: frames },
+      ],
+      returnByValue: true,
+    });
+    return !exceptionDetails && result.value === true && cache.topology === topology && page.frames().length === frames;
+  }).catch(() => false);
+}
+
 async function observeFieldSensitivity<T>(
   session: CDPSession,
   sensitivity: SensitivityState,
@@ -260,6 +366,7 @@ async function observeFieldSensitivity<T>(
   fields: PasswordFieldMemory,
   cache?: TopologyCache,
   mainDocumentOnly = false,
+  values?: Set<string>,
 ): Promise<T> {
   const group = 'browserclaw-field-observers';
   const observers: { objectId: string; frame: string; loaderId?: string }[] = [];
@@ -292,7 +399,13 @@ async function observeFieldSensitivity<T>(
           elementsAdded: boolean;
           detached: number;
           fresh: number;
+          values?: unknown;
         };
+        if (values) {
+          if (!Array.isArray(flags.values) || !flags.values.every((v: unknown) => typeof v === 'string'))
+            throw new SnapshotFormChangedError('Field values could not be verified.');
+          for (const value of flags.values) values.add(value);
+        }
         sensitivity.sensitivityChanged ||= flags.sensitivityChanged;
         state.elementsAdded ||= flags.elementsAdded;
         if (flags.fresh > 0 && loaderId !== undefined)
@@ -311,23 +424,9 @@ async function observeFieldSensitivity<T>(
   try {
     const revision = cache?.revision;
     const cached = cache?.topology;
-    let topology = cached;
-    if (!topology) {
-      const [{ root }, { frameTree }] = await Promise.all([
-        session.send('DOM.getDocument', { depth: -1, pierce: true }),
-        session.send('Page.getFrameTree'),
-      ]);
-      const textNodeIds = cache ? new Set<number>() : undefined;
-      const tree = observationTree(root, frameTree.frame.id, textNodeIds);
-      ordinarySlots = tree.ordinarySlots;
-      topology = {
-        roots: tree.roots,
-        mainFrame: frameTree.frame.id,
-        documents: frameDocuments(frameTree),
-        textNodeIds,
-      };
-      if (cache && cache.revision === revision) cache.topology = topology;
-    }
+    const topology = await readTopology(session, cache, (slots) => {
+      ordinarySlots = slots;
+    });
     const { roots, mainFrame, documents } = topology;
     for (const [frame, loader] of documents) sensitivity.documents.set(frame, loader);
     const rootsByFrame = new Map<string, typeof roots>();
@@ -343,6 +442,7 @@ async function observeFieldSensitivity<T>(
           frameId: frame,
           worldName: 'browserclaw-field-observer',
         });
+        if (frame === mainFrame) topology.observerContextId = executionContextId;
         const closedRoots = await Promise.all(
           groupRoots
             .filter((root) => root.closed)
@@ -404,7 +504,7 @@ async function observeFieldSensitivity<T>(
     await finish();
     session.off('DOM.distributedNodesUpdated', onDistribution);
     if (sensitivity.sensitivityChanged)
-      throw new SnapshotFormChangedError('Field sensitivity changed during the snapshot. Take a fresh snapshot.');
+      throw new SnapshotFormChangedError('Field sensitivity changed during the snapshot. Take a fresh snapshot.', true);
     if (state.elementsAdded && !state.treeChanged) {
       // A shadow tree may have been attached to a subtree before that subtree entered the document.
       if (cache) delete cache.topology;
@@ -431,10 +531,11 @@ export async function withStableFieldSensitivity<T>(
   timeoutMs: number,
   capture: () => Promise<T>,
   page: Page,
+  values?: Set<string>,
 ): Promise<T> {
   const fields = passwordFieldMemory(page);
   return await retryChangedTree(async (state) => {
-    const result = await observeFieldSensitivity(session, state, timeoutMs, capture, fields);
+    const result = await observeFieldSensitivity(session, state, timeoutMs, capture, fields, undefined, false, values);
     trimPasswordHistory(fields, state.documents, page);
     return result;
   });
@@ -446,6 +547,7 @@ export async function withPageFieldSensitivity<T>(
   timeoutMs: number,
   capture: () => Promise<T>,
   covered?: ReadonlySet<Frame>,
+  values?: Set<string>,
 ): Promise<T> {
   const deadline = performance.now() + timeoutMs;
   const fields = passwordFieldMemory(page);
@@ -465,7 +567,16 @@ export async function withPageFieldSensitivity<T>(
         };
         const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
         const run = (session: CDPSession, cache?: TopologyCache) =>
-          observeFieldSensitivity(session, sensitivity, remaining, waitForCapture, fields, cache, mainDocumentOnly);
+          observeFieldSensitivity(
+            session,
+            sensitivity,
+            remaining,
+            waitForCapture,
+            fields,
+            cache,
+            mainDocumentOnly,
+            values,
+          );
         const check =
           frame === page.mainFrame()
             ? withMainFrameTopology(page, remaining, run)
@@ -507,6 +618,7 @@ export async function rememberPasswordFields(
   page: Page,
   timeoutMs: number,
   frames?: ReadonlySet<Frame>,
+  values?: Set<string>,
 ): Promise<void> {
-  await withPageFieldSensitivity(page, timeoutMs, () => Promise.resolve(), frames);
+  await withPageFieldSensitivity(page, timeoutMs, () => Promise.resolve(), frames, values);
 }

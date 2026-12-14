@@ -414,7 +414,7 @@ describe.skipIf(executablePath === undefined)('a dropped connection (real Chromi
     'fails %s that is outstanding when the connection drops',
     async (_name, method, run) => {
       const { proxy } = await connect();
-      const page = (await connectBrowser(proxy.url)).browser.contexts()[0].pages()[0];
+      const page = (await connectBrowser(proxy.url, TOKEN)).browser.contexts()[0].pages()[0];
 
       proxy.dropOnceClientSends(method);
       let timer: ReturnType<typeof setTimeout> | undefined;

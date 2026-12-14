@@ -57,6 +57,7 @@ import {
   getPageErrorsViaPlaywright,
   getNetworkRequestsViaPlaywright,
 } from './capture/activity.js';
+import { withPageDocumentRead } from './capture/document-read.js';
 import { pdfViaPlaywright } from './capture/pdf.js';
 import { responseBodyViaPlaywright, waitForRequestViaPlaywright } from './capture/response.js';
 import { takeScreenshotViaPlaywright, screenshotWithLabelsViaPlaywright } from './capture/screenshot.js';
@@ -81,6 +82,7 @@ import {
   BrowserTabNotFoundError,
   resolveActiveTargetId,
 } from './connection.js';
+import { createDownloadBudget, type DownloadBudget } from './download-budget.js';
 import { assertKnownOptions } from './option-keys.js';
 import { describeCdpEndpointForError } from './security.js';
 import { snapshotAi } from './snapshot/ai-snapshot.js';
@@ -1114,24 +1116,18 @@ export class CrawlPage {
    * Get the current URL of the page.
    */
   async url(): Promise<string> {
-    const page = await getPageForTargetId({
-      cdpUrl: this.cdpUrl,
-      targetId: this._targetId,
-      ssrfPolicy: this.ssrfPolicy,
-    });
-    return page.url();
+    const opts = { cdpUrl: this.cdpUrl, targetId: this._targetId, ssrfPolicy: this.ssrfPolicy };
+    const page = await getPageForTargetId({ ...opts, bindDocument: true });
+    return withPageDocumentRead({ ...opts, page, run: () => Promise.resolve(page.url()) });
   }
 
   /**
    * Get the page title.
    */
   async title(): Promise<string> {
-    const page = await getPageForTargetId({
-      cdpUrl: this.cdpUrl,
-      targetId: this._targetId,
-      ssrfPolicy: this.ssrfPolicy,
-    });
-    return page.title();
+    const opts = { cdpUrl: this.cdpUrl, targetId: this._targetId, ssrfPolicy: this.ssrfPolicy };
+    const page = await getPageForTargetId({ ...opts, bindDocument: true });
+    return withPageDocumentRead({ ...opts, page, run: () => page.title() });
   }
 
   /**
@@ -2223,6 +2219,7 @@ export class BrowserClaw {
     recordVideo?: { dir: string; size?: { width: number; height: number } },
     stealth = false,
     outputRoots?: string[],
+    downloads?: DownloadBudget,
   ) {
     this.cdpUrl = cdpUrl;
     this.chrome = chrome;
@@ -2233,6 +2230,7 @@ export class BrowserClaw {
     this.outputRoots = outputRoots;
     this.releaseConnection = lease.release;
     bindConnectionOwner(this, {
+      downloads,
       endpoint: lease.endpoint,
       signal: lease.signal,
       cdpPolicy: chrome ? {} : (ssrfPolicy ?? {}),
@@ -2265,6 +2263,7 @@ export class BrowserClaw {
    */
   static async launch(opts: LaunchOptions = {}): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.launch', opts);
+    const downloads = createDownloadBudget(opts);
     const outputRoots = opts.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts.stealth === true;
@@ -2300,6 +2299,7 @@ export class BrowserClaw {
         opts.recordVideo,
         stealth,
         outputRoots,
+        downloads,
       );
       if (opts.url !== undefined && opts.url !== '') {
         const navT0 = Date.now();
@@ -2353,6 +2353,7 @@ export class BrowserClaw {
    */
   static async connect(cdpUrl?: string, opts?: ConnectOptions): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.connect', cdpUrl, opts);
+    const downloads = createDownloadBudget(opts);
     const outputRoots = opts?.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts?.stealth === true;
@@ -2384,7 +2385,17 @@ export class BrowserClaw {
         connectMs: Date.now() - connectT0,
         timestamps: { startedAt, connectedAt: new Date().toISOString() },
       };
-      return new BrowserClaw(resolvedUrl, null, telemetry, lease, ssrfPolicy, opts?.recordVideo, stealth, outputRoots);
+      return new BrowserClaw(
+        resolvedUrl,
+        null,
+        telemetry,
+        lease,
+        ssrfPolicy,
+        opts?.recordVideo,
+        stealth,
+        outputRoots,
+        downloads,
+      );
     } catch (error) {
       await lease.release().catch(() => undefined);
       throw error;

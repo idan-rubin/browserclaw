@@ -5,12 +5,17 @@ import type { RoleRefInfo, SnapshotOptions } from '../types.js';
 
 import { markNativeRefs, withNativeSnapshotRoot } from './native-markers.js';
 import { buildNativeRoleSnapshot, readScopedAXNodes, type NativeRoleSnapshot } from './native-tree.js';
-import { redactAXNodesInsideSensitiveField, redactSensitiveAXNodeValues } from './sensitive-field-values.js';
+import {
+  scrubAXMetadata,
+  redactAXNodesInsideSensitiveField,
+  redactSensitiveAXNodeValues,
+} from './sensitive-field-values.js';
 import { withStableFieldSensitivity } from './sensitivity-guard.js';
 
 /** Keep root resolution, AX capture, and marker binding on one owned native session. */
 export async function captureNativeRoleSnapshot(opts: {
   page: Page;
+  sensitiveValues: Set<string>;
   frame?: Frame;
   locator: Locator;
   remaining: () => number;
@@ -47,7 +52,9 @@ export async function captureNativeRoleSnapshot(opts: {
                   return nodes;
                 },
                 opts.page,
+                opts.sensitiveValues,
               );
+              scrubAXMetadata(nodes, opts.sensitiveValues);
               opts.assertCurrent();
               const captured = buildNativeRoleSnapshot(nodes, rootBackendNodeId, opts.options, opts.assignRef);
               const keep = opts.keep();

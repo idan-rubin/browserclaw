@@ -508,7 +508,51 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
     });
   });
 
-  it('leaves CORS preflights to the server during a guarded action', async () => {
+  it('checks cross-origin resources against the standing policy after navigation', async () => {
+    await navigateViaPlaywright({ cdpUrl, url: allowed + '/', ssrfPolicy: strict });
+    const results = await page.evaluate(async (url) => {
+      const fetchResult = await fetch(url, { mode: 'no-cors' }).then(
+        () => true,
+        () => false,
+      );
+      const imageResult = await new Promise<boolean>((resolve) => {
+        const image = new Image();
+        image.onerror = () => {
+          resolve(false);
+        };
+        image.onload = () => {
+          resolve(true);
+        };
+        image.src = url;
+      });
+      return [fetchResult, imageResult];
+    }, denied + '/secret');
+    expect(results).toEqual([false, false]);
+    expect(hits.secret).toBe(0);
+  });
+
+  it('refuses new page WebSockets to destinations outside the standing policy', async () => {
+    await navigateViaPlaywright({ cdpUrl, url: allowed + '/', ssrfPolicy: strict });
+    const upgrades = vi.fn();
+    site.on('upgrade', upgrades);
+    try {
+      await page.evaluate(
+        (url) =>
+          new Promise<void>((resolve) => {
+            const socket = new WebSocket(url);
+            socket.onclose = () => {
+              resolve();
+            };
+          }),
+        denied.replace('http:', 'ws:') + '/events',
+      );
+      expect(upgrades).not.toHaveBeenCalled();
+    } finally {
+      site.off('upgrade', upgrades);
+    }
+  });
+
+  it('allows approved CORS preflights during a guarded action', async () => {
     await navigateViaPlaywright({ cdpUrl, url: `${allowed}/`, ssrfPolicy: strict });
     const status = await withPageNavigationRequestGuard({
       cdpUrl,

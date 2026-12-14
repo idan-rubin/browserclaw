@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
 import { join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 import type { Page, Download } from 'playwright-core';
 
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
+import { currentDownloadBudget } from '../connection-operation.js';
 import {
   getPageForTargetId,
   ensurePageState,
@@ -13,6 +17,9 @@ import {
   normalizeTimeoutMs,
   bumpDownloadArmId,
 } from '../connection.js';
+import { createDownloadBudget, DownloadLimitError, type DownloadBudget } from '../download-budget.js';
+import { currentDownloadProgress } from '../observation-source.js';
+import { withRefTarget } from '../ref-target.js';
 import {
   DEFAULT_BROWSER_TMP_DIR,
   DEFAULT_DOWNLOAD_DIR,
@@ -27,6 +34,16 @@ import type { DownloadResult, PageState, SsrfPolicy } from '../types.js';
 
 import { assertInteractionNavigationCompletedSafely, withPageNavigationRequestGuard } from './navigation.js';
 
+const pageBudgets = new WeakMap<Page, DownloadBudget>();
+
+function downloadBudget(page: Page): DownloadBudget {
+  const owner = currentDownloadBudget();
+  if (owner) return owner;
+  const budget = pageBudgets.get(page) ?? createDownloadBudget();
+  pageBudgets.set(page, budget);
+  return budget;
+}
+
 function createPageDownloadWaiter(
   page: Page,
   state: PageState,
@@ -34,6 +51,8 @@ function createPageDownloadWaiter(
   opts: { timeoutMessage?: string; cancelOnError?: () => boolean; signal?: AbortSignal } = {},
 ) {
   const operation = new AbortController();
+  const charge = downloadBudget(page)();
+  let unsubscribe: (() => void) | undefined;
   let activeDownload: Download | undefined;
   let done = false;
   let depthReleased = false;
@@ -61,6 +80,7 @@ function createPageDownloadWaiter(
   };
   const cleanup = () => {
     done = true;
+    unsubscribe?.();
     releaseListener();
     retireDeadline();
   };
@@ -77,7 +97,16 @@ function createPageDownloadWaiter(
     operation.abort(reason);
     cleanup();
     if (cancelDownload && activeDownload && typeof activeDownload.cancel === 'function') {
-      activeDownload.cancel().catch(() => undefined);
+      const download = activeDownload;
+      void download
+        .cancel()
+        .catch(() => undefined)
+        .then(async () => {
+          if (reason instanceof DownloadLimitError) await download.delete();
+        })
+        .catch((error: unknown) => {
+          console.warn('[browserclaw] could not remove oversized download', error);
+        });
     }
     rejectOperation(reason);
   };
@@ -96,6 +125,16 @@ function createPageDownloadWaiter(
     handler = (download: Download) => {
       if (done) return;
       activeDownload = download;
+      unsubscribe = currentDownloadProgress()?.subscribe((bytes) => {
+        if (done || opts.cancelOnError?.() === false) return;
+        try {
+          charge(bytes);
+        } catch (error) {
+          if (error instanceof DownloadLimitError) abort(error);
+          else throw error;
+        }
+      });
+      if (operation.signal.aborted) unsubscribe?.();
       releaseListener();
       resolve(download);
     };
@@ -110,6 +149,7 @@ function createPageDownloadWaiter(
   else if (typeof page.isClosed === 'function' && page.isClosed()) onClose();
   return {
     promise,
+    charge,
     signal: operation.signal,
     abort,
     // A completed temp write is the commit point: do not report a timeout
@@ -178,7 +218,26 @@ async function saveDownloadPayload(
     rootDir,
     targetPath: outPath,
     writeTemp: async (tempPath) => {
-      await download.saveAs(tempPath);
+      const stream = await download.createReadStream();
+      if (waiter.signal.aborted) {
+        stream.destroy();
+        waiter.signal.throwIfAborted();
+      }
+      let written = 0;
+      const count = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          try {
+            written += chunk.byteLength;
+            waiter.charge(written);
+            callback(null, chunk);
+          } catch (error) {
+            callback(error as Error);
+          }
+        },
+      });
+      await pipeline(stream, count, createWriteStream(tempPath, { flags: 'wx', mode: 0o600 }), {
+        signal: waiter.signal,
+      });
       waiter.readyToPublish();
     },
   });
@@ -324,7 +383,7 @@ export async function downloadViaPlaywright(opts: {
       previousUrl: page.url(),
       action: async () => {
         opts.signal?.throwIfAborted();
-        const { locator } = await resolveRefLocator(page, opts.ref, { deadline, signal: opts.signal });
+        const target = await resolveRefLocator(page, opts.ref, { deadline, signal: opts.signal });
         const armId = bumpDownloadArmId(state);
         state.armIdDownload = armId;
         const waiter = createPageDownloadWaiter(page, state, timeout, {
@@ -332,7 +391,9 @@ export async function downloadViaPlaywright(opts: {
           cancelOnError: () => state.armIdDownload === armId,
         });
         admission = { armId, waiter };
-        await locator.click({ timeout: deadline.remaining(), signal: waiter.signal });
+        await withRefTarget(target, (locator) =>
+          locator.click({ timeout: deadline.remaining(), signal: waiter.signal }),
+        );
       },
     });
   } catch (err) {

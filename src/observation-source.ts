@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+import type { DownloadProgress } from './download-budget.js';
+
 type Source = readonly string[] | undefined;
 type ActiveRequests = ReadonlyMap<string, { sessionId: string }>;
 type Fields = Record<string, unknown>;
@@ -11,7 +13,8 @@ interface FrameSource {
 }
 
 export interface Observation {
-  kind: 'console' | 'error' | 'dialog' | 'request' | 'response';
+  download?: DownloadProgress;
+  kind: 'download' | 'console' | 'error' | 'dialog' | 'request' | 'response';
   source: Source;
   responseSource?: Source;
   responseIdentity?: object;
@@ -27,6 +30,10 @@ export function dispatchObservation<T>(source: Observation | undefined, dispatch
 export function currentSource(kind: Observation['kind']): Source {
   const event = context.getStore();
   return event?.kind === kind ? event.source : kind === 'response' ? event?.responseSource : undefined;
+}
+
+export function currentDownloadProgress(): DownloadProgress | undefined {
+  return context.getStore()?.download;
 }
 
 export function currentResponseIdentity(): object | undefined {

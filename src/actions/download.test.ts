@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import type { Page } from 'playwright-core';
 import { describe, it, expect, vi } from 'vitest';
@@ -86,7 +87,7 @@ describe('downloadViaPlaywright — proxy-routed browser under a strict policy',
     mockIsCdpUrlProxyRouted.mockReturnValue(true);
     const { page, emit, armed } = pageWithDownloadEmitter();
     armClickDownload(page);
-    const saveAs = vi.fn(() => Promise.resolve());
+    const createReadStream = vi.fn(() => Promise.resolve());
     const pending = downloadViaPlaywright({
       cdpUrl: 'http://localhost:9222',
       ref: 'e1',
@@ -95,23 +96,20 @@ describe('downloadViaPlaywright — proxy-routed browser under a strict policy',
     });
     const rejected = expect(pending).rejects.toThrow(/proxy-routed/);
     await armed();
-    emit({ url: () => 'http://93.184.216.34/file.zip', suggestedFilename: () => 'file.zip', saveAs });
+    emit({ url: () => 'http://93.184.216.34/file.zip', suggestedFilename: () => 'file.zip', createReadStream });
     await rejected;
-    expect(saveAs).not.toHaveBeenCalled();
+    expect(createReadStream).not.toHaveBeenCalled();
   });
 
   it('control: the same download saves when the browser is direct', async () => {
     mockIsCdpUrlProxyRouted.mockReturnValue(false);
-    const { mkdtempSync, writeFileSync, existsSync, rmSync } = await import('node:fs');
+    const { mkdtempSync, existsSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const dir = mkdtempSync(join(tmpdir(), 'browserclaw-proxy-control-'));
     const outPath = join(dir, 'file.zip');
     const { page, emit, armed } = pageWithDownloadEmitter();
     armClickDownload(page);
-    const saveAs = vi.fn((tempPath: string) => {
-      writeFileSync(tempPath, 'payload');
-      return Promise.resolve();
-    });
+    const createReadStream = vi.fn(() => Promise.resolve(Readable.from([Buffer.from('payload')])));
     const pending = downloadViaPlaywright({
       cdpUrl: 'http://localhost:9222',
       ref: 'e1',
@@ -120,7 +118,7 @@ describe('downloadViaPlaywright — proxy-routed browser under a strict policy',
       ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
     });
     await armed();
-    emit({ url: () => 'http://93.184.216.34/file.zip', suggestedFilename: () => 'file.zip', saveAs });
+    emit({ url: () => 'http://93.184.216.34/file.zip', suggestedFilename: () => 'file.zip', createReadStream });
     await expect(pending).resolves.toMatchObject({ path: outPath });
     expect(existsSync(outPath)).toBe(true);
     rmSync(dir, { recursive: true, force: true });
@@ -211,11 +209,11 @@ describe('download URL validation before saving bytes', () => {
       mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
       mockBumpDownloadArmId.mockReturnValue(1);
       mockNormalizeTimeoutMs.mockReturnValue(1000);
-      const saveAs = vi.fn(() => Promise.resolve());
+      const createReadStream = vi.fn(() => Promise.resolve());
       const fakeDownload = {
         url: () => url,
         suggestedFilename: () => 'file.bin',
-        saveAs,
+        createReadStream,
       };
 
       const pending = waitForDownloadViaPlaywright({
@@ -226,7 +224,7 @@ describe('download URL validation before saving bytes', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       emit(fakeDownload);
       await expect(pending).rejects.toThrow('Navigation result blocked');
-      expect(saveAs).not.toHaveBeenCalled();
+      expect(createReadStream).not.toHaveBeenCalled();
     },
   );
 
@@ -238,21 +236,21 @@ describe('download URL validation before saving bytes', () => {
       mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
       mockBumpDownloadArmId.mockReturnValue(1);
       mockNormalizeTimeoutMs.mockReturnValue(1000);
-      const saveAs = vi.fn(() => Promise.resolve());
+      const createReadStream = vi.fn(() => Promise.resolve());
 
       const pending = waitForDownloadViaPlaywright({
         cdpUrl: 'http://localhost:9222',
         path: join(DEFAULT_DOWNLOAD_DIR, 'browserclaw-download-validate.bin'),
       });
       await new Promise((resolve) => setTimeout(resolve, 0));
-      emit({ url: () => url, suggestedFilename: () => 'file.bin', saveAs });
+      emit({ url: () => url, suggestedFilename: () => 'file.bin', createReadStream });
       await expect(pending).rejects.toThrow(/blocked/i);
-      expect(saveAs).not.toHaveBeenCalled();
+      expect(createReadStream).not.toHaveBeenCalled();
     },
   );
 
   it('saves a public download when no policy is provided (control)', async () => {
-    const { mkdtempSync, writeFileSync, existsSync } = await import('node:fs');
+    const { mkdtempSync, existsSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const dir = mkdtempSync(join(tmpdir(), 'bc-dl-test-'));
     const outPath = join(dir, 'file.bin');
@@ -262,14 +260,11 @@ describe('download URL validation before saving bytes', () => {
     mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
     mockBumpDownloadArmId.mockReturnValue(1);
     mockNormalizeTimeoutMs.mockReturnValue(1000);
-    const saveAs = vi.fn((tempPath: string) => {
-      writeFileSync(tempPath, 'payload');
-      return Promise.resolve();
-    });
+    const createReadStream = vi.fn(() => Promise.resolve(Readable.from([Buffer.from('payload')])));
     const fakeDownload = {
       url: () => 'http://93.184.216.34/file.bin',
       suggestedFilename: () => 'file.bin',
-      saveAs,
+      createReadStream,
     };
 
     const pending = waitForDownloadViaPlaywright({
@@ -280,7 +275,7 @@ describe('download URL validation before saving bytes', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     emit(fakeDownload);
     const result = await pending;
-    expect(saveAs).toHaveBeenCalledTimes(1);
+    expect(createReadStream).toHaveBeenCalledTimes(1);
     expect(result.path).toBe(outPath);
     expect(existsSync(outPath)).toBe(true);
   });
@@ -341,7 +336,7 @@ describe('download save deadline', () => {
   });
 
   it('cancels an in-progress save on external abort and never publishes the late result', async () => {
-    const { mkdtemp, writeFile, readdir, rm } = await import('node:fs/promises');
+    const { mkdtemp, readdir, rm } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const directory = await mkdtemp(join(tmpdir(), 'bc-dl-abort-'));
     const controller = new AbortController();
@@ -372,12 +367,12 @@ describe('download save deadline', () => {
         url: () => 'https://93.184.216.34/file',
         suggestedFilename: () => 'file',
         cancel,
-        saveAs: async (path: string) => {
-          await writeFile(path, 'late bytes');
+        createReadStream: async () => {
           await new Promise<void>((resolve) => {
             finish = resolve;
             entered();
           });
+          return Readable.from([Buffer.from('late bytes')]);
         },
       });
       await started;
@@ -394,7 +389,7 @@ describe('download save deadline', () => {
   });
 
   it('does not cancel the shared download when an older waiter is superseded', async () => {
-    const { mkdtemp, writeFile, readFile, rm } = await import('node:fs/promises');
+    const { mkdtemp, readFile, rm } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const directory = await mkdtemp(join(tmpdir(), 'bc-dl-ownership-'));
     const page = new EventEmitter();
@@ -427,7 +422,7 @@ describe('download save deadline', () => {
         url: () => 'https://93.184.216.34/file',
         suggestedFilename: () => 'file',
         cancel,
-        saveAs: (tempPath: string) => writeFile(tempPath, 'owned payload'),
+        createReadStream: () => Promise.resolve(Readable.from([Buffer.from('owned payload')])),
       });
       await superseded;
       await expect(current).resolves.toMatchObject({ path: currentPath });
@@ -440,7 +435,7 @@ describe('download save deadline', () => {
   });
 
   it('cancels a stalled save and refuses late publication after timeout', async () => {
-    const { mkdtempSync, writeFileSync, existsSync, rmSync, readdirSync } = await import('node:fs');
+    const { mkdtempSync, existsSync, rmSync, readdirSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const dir = mkdtempSync(join(tmpdir(), 'bc-dl-deadline-'));
     const outPath = join(dir, 'result.bin');
@@ -472,10 +467,11 @@ describe('download save deadline', () => {
       url: () => 'https://93.184.216.34/file',
       suggestedFilename: () => 'file',
       cancel,
-      saveAs: (tempPath: string) =>
-        new Promise<void>((resolve) => {
-          writeFileSync(tempPath, 'late payload');
-          finishSave = resolve;
+      createReadStream: () =>
+        new Promise<Readable>((resolve) => {
+          finishSave = () => {
+            resolve(Readable.from([Buffer.from('late payload')]));
+          };
           saveStarted?.();
         }),
     });
@@ -516,26 +512,26 @@ describe('armNavigationDownloadCapture — secure-by-default URL validation', ()
     const { page, emit } = pageWithDownloadEmitter();
     const capture = armNavigationDownloadCapture(page, makeState(), 1000, 'https://example.com/page');
     expect(capture.armed).toBe(true);
-    emit({ url: () => 'data:text/plain,exfil', suggestedFilename: () => 'x.bin', saveAs: vi.fn() });
+    emit({ url: () => 'data:text/plain,exfil', suggestedFilename: () => 'x.bin', createReadStream: vi.fn() });
     await expect(capture.settle(1000)).rejects.toThrow(/data:|not allowed/i);
   });
 
   it('blocks a private-host download URL with no policy (secure-by-default)', async () => {
     const { page, emit } = pageWithDownloadEmitter();
-    const saveAs = vi.fn(() => Promise.resolve());
+    const createReadStream = vi.fn(() => Promise.resolve());
     const capture = armNavigationDownloadCapture(page, makeState(), 1000, 'https://example.com/page');
-    emit({ url: () => 'http://169.254.169.254/latest/meta-data', suggestedFilename: () => 'x.bin', saveAs });
+    emit({ url: () => 'http://169.254.169.254/latest/meta-data', suggestedFilename: () => 'x.bin', createReadStream });
     await expect(capture.settle(1000)).rejects.toThrow();
-    expect(saveAs).not.toHaveBeenCalled();
+    expect(createReadStream).not.toHaveBeenCalled();
   });
 
   it('falls back to the navigation URL when the download URL is empty', async () => {
     const { page, emit } = pageWithDownloadEmitter();
-    const saveAs = vi.fn(() => Promise.resolve());
+    const createReadStream = vi.fn(() => Promise.resolve());
     const capture = armNavigationDownloadCapture(page, makeState(), 1000, 'http://169.254.169.254/');
-    emit({ url: () => '', suggestedFilename: () => 'x.bin', saveAs });
+    emit({ url: () => '', suggestedFilename: () => 'x.bin', createReadStream });
     await expect(capture.settle(1000)).rejects.toThrow();
-    expect(saveAs).not.toHaveBeenCalled();
+    expect(createReadStream).not.toHaveBeenCalled();
   });
 
   it('rejects on close before a download and releases both listeners and the waiter depth', async () => {
@@ -555,12 +551,9 @@ describe('armNavigationDownloadCapture — secure-by-default URL validation', ()
   });
 
   it('saves a download that fired before the navigation error surfaced', async () => {
-    const { writeFileSync, existsSync, rmSync } = await import('node:fs');
+    const { existsSync, rmSync } = await import('node:fs');
     const page = new EventEmitter();
-    const saveAs = vi.fn((tempPath: string) => {
-      writeFileSync(tempPath, 'payload');
-      return Promise.resolve();
-    });
+    const createReadStream = vi.fn(() => Promise.resolve(Readable.from([Buffer.from('payload')])));
     const capture = armNavigationDownloadCapture(
       page as unknown as Page,
       makeState(),
@@ -570,12 +563,12 @@ describe('armNavigationDownloadCapture — secure-by-default URL validation', ()
     page.emit('download', {
       url: () => 'https://93.184.216.34/report.pdf',
       suggestedFilename: () => 'report.pdf',
-      saveAs,
+      createReadStream,
     });
     expect(page.listenerCount('close')).toBe(0);
     page.emit('close');
     const result = await capture.settle(1000);
-    expect(saveAs).toHaveBeenCalledTimes(1);
+    expect(createReadStream).toHaveBeenCalledTimes(1);
     expect(result.path.startsWith(DEFAULT_DOWNLOAD_DIR)).toBe(true);
     expect(existsSync(result.path)).toBe(true);
     rmSync(result.path, { force: true });
@@ -583,12 +576,12 @@ describe('armNavigationDownloadCapture — secure-by-default URL validation', ()
 
   it('does not save a download that arrives during a navigation that then succeeds', async () => {
     const { page, emit } = pageWithDownloadEmitter();
-    const saveAs = vi.fn(() => Promise.resolve());
+    const createReadStream = vi.fn(() => Promise.resolve());
     const capture = armNavigationDownloadCapture(page, makeState(), 1000, 'https://example.com/page');
-    emit({ url: () => 'https://example.com/auto.zip', suggestedFilename: () => 'auto.zip', saveAs });
+    emit({ url: () => 'https://example.com/auto.zip', suggestedFilename: () => 'auto.zip', createReadStream });
     capture.cancel();
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(saveAs).not.toHaveBeenCalled();
+    expect(createReadStream).not.toHaveBeenCalled();
   });
 
   it('gives up after the grace window instead of the full navigation timeout', async () => {
@@ -622,20 +615,17 @@ describe('waitForDownloadViaPlaywright — no-path default location', () => {
   }
 
   it('saves into the managed downloads dir (not CWD) with a UUID prefix when no path is given', async () => {
-    const { writeFileSync, existsSync, rmSync } = await import('node:fs');
+    const { existsSync, rmSync } = await import('node:fs');
     const { page, emit } = pageWithDownloadEmitter();
     mockGetPageForTargetId.mockResolvedValue(page);
     mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
     mockBumpDownloadArmId.mockReturnValue(1);
     mockNormalizeTimeoutMs.mockReturnValue(1000);
-    const saveAs = vi.fn((tempPath: string) => {
-      writeFileSync(tempPath, 'payload');
-      return Promise.resolve();
-    });
+    const createReadStream = vi.fn(() => Promise.resolve(Readable.from([Buffer.from('payload')])));
 
     const pending = waitForDownloadViaPlaywright({ cdpUrl: 'http://localhost:9222' });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    emit({ url: () => 'https://93.184.216.34/report.pdf', suggestedFilename: () => 'report.pdf', saveAs });
+    emit({ url: () => 'https://93.184.216.34/report.pdf', suggestedFilename: () => 'report.pdf', createReadStream });
     const result = await pending;
 
     expect(result.path.startsWith(DEFAULT_DOWNLOAD_DIR)).toBe(true);
@@ -703,16 +693,16 @@ describe('caller-chosen output paths', () => {
     mockEnsurePageState.mockReturnValue({ armIdDownload: 0, downloadWaiterDepth: 0 });
     mockBumpDownloadArmId.mockReturnValue(1);
     mockNormalizeTimeoutMs.mockReturnValue(1000);
-    const saveAs = vi.fn(() => Promise.resolve());
+    const createReadStream = vi.fn(() => Promise.resolve());
     try {
       const pending = waitForDownloadViaPlaywright({
         cdpUrl: 'http://localhost:9222',
         path: join(directory, 'file.bin'),
       });
       await new Promise((resolve) => setTimeout(resolve, 0));
-      emit({ url: () => 'https://93.184.216.34/file.bin', suggestedFilename: () => 'file.bin', saveAs });
+      emit({ url: () => 'https://93.184.216.34/file.bin', suggestedFilename: () => 'file.bin', createReadStream });
       await expect(pending).rejects.toThrow(/outside allowed directories.*allowedOutputRoots/);
-      expect(saveAs).not.toHaveBeenCalled();
+      expect(createReadStream).not.toHaveBeenCalled();
       expect(await readdir(directory)).toEqual([]);
     } finally {
       await rm(directory, { recursive: true, force: true });

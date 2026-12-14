@@ -33,7 +33,7 @@ import {
   type ParsedSnapshotLine,
 } from './ref-map.js';
 import { cutSubtree, filterToViewport, readViewportMetrics, viewportOverflowHint, type Rect } from './scope.js';
-import { REDACTED_FIELD_VALUE, takeRedactedAiSnapshotText } from './sensitive-field-values.js';
+import { fieldRedactor, REDACTED_FIELD_VALUE, takeRedactedAiSnapshotText } from './sensitive-field-values.js';
 
 const ATTRIBUTE_RUN = /^(?:\s+\[[^\][]*\])*/;
 const BOX_TOKEN = /^\[box=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\]$/;
@@ -371,12 +371,30 @@ export async function captureAriaSnapshot(opts: {
       );
   }
 
-  const text = await takeRedactedAiSnapshotText(page, deadline.remaining(), { boxes: true, signal, fieldWatch });
+  const sensitiveValues = fieldWatch?.sensitiveValues ?? new Set<string>();
+  const text = await takeRedactedAiSnapshotText(page, deadline.remaining(), {
+    boxes: true,
+    signal,
+    fieldWatch,
+    sensitiveValues,
+  });
+  const redact = fieldRedactor(sensitiveValues);
   assertCurrent();
   const lines = text.split('\n').map(splitLine);
   await mapFrames(page, lines, race);
   assertCurrent();
   await registerLines(registry, capture, lines, race);
+  if (sensitiveValues.size) {
+    for (const line of lines) {
+      const name = line.parsed?.name;
+      if (line.parsed && name !== undefined && redact(name) !== name) {
+        line.parsed.name = REDACTED_FIELD_VALUE;
+        line.head = undefined;
+      }
+      if (line.rest.startsWith(': ')) line.rest = ': ' + redact(line.rest.slice(2));
+      line.raw = redact(line.raw);
+    }
+  }
   assertCurrent();
 
   let rootIndex: number | undefined;
@@ -428,6 +446,7 @@ export async function captureAriaSnapshot(opts: {
     }
     try {
       enriched = await enrichSnapshotFromDom(page, {
+        redact,
         frame: enrichFrame,
         capture,
         pair,
@@ -488,6 +507,7 @@ export async function captureAriaSnapshot(opts: {
     const hints = await locatorHints(page, lines, new Set(Object.keys(built.refs)), deadline, signal);
     if (hints.size > 0) {
       for (const [line, { hint, repeats }] of hints) {
+        if (redact(hint) !== hint) continue;
         line.loc = hint;
         if (repeats !== undefined) line.annotations = line.annotations.filter((token) => token !== repeats);
       }
