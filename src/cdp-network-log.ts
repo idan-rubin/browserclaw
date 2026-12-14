@@ -32,12 +32,16 @@ interface PendingBodyCapture {
 interface ResponseBodyStream {
   captures: Set<PendingBodyCapture>;
   controller: AbortController;
+  completedBodyAllowed: boolean;
+  completedBeforeStreaming: boolean;
   finished: boolean;
   queued: string[];
   queuedChars: number;
   queuedTruncated: boolean;
   ready: boolean;
+  readingCompletedBody: boolean;
   request: InFlightRequest;
+  requestId: string;
   sessionId: string;
 }
 
@@ -55,6 +59,9 @@ interface InFlightRequest {
   frameId?: string;
   loaderId?: string;
   startedAt: number;
+  servedFromCache?: boolean;
+  receivedBytes: number | undefined;
+  sawDecodedBytes: boolean;
 }
 
 interface PopupRecord extends ActionPopup {
@@ -316,9 +323,59 @@ function failResponseBodyStream(log: TargetLog, stream: ResponseBodyStream, erro
   for (const capture of [...stream.captures]) settleBodyCapture(capture, undefined, error);
 }
 
+function readCompletedResponseBody(log: TargetLog, stream: ResponseBodyStream): void {
+  if (!stream.finished || !stream.completedBeforeStreaming || stream.readingCompletedBody) return;
+  const send = log.send;
+  const bytes = stream.request.receivedBytes;
+  if (!send || !stream.completedBodyAllowed || !stream.request.sawDecodedBytes || bytes === undefined) {
+    failResponseBodyStream(log, stream, new Error('Completed response body has no verifiable decoded size.'));
+    return;
+  }
+  for (const capture of [...stream.captures])
+    if (bytes > capture.decoder.maxBytes)
+      settleBodyCapture(capture, undefined, new Error('Completed response body exceeds the capture byte limit.'));
+  if (stream.captures.size === 0) {
+    releaseResponseBodyStream(log, stream);
+    return;
+  }
+  stream.readingCompletedBody = true;
+  // Cached and blob readers do not share the inspector buffer cap; only measured fresh responses qualify.
+  void send('Network.getResponseBody', { requestId: stream.requestId }, stream.sessionId, stream.controller.signal)
+    .then((reply) => {
+      if (log.responseBodyStreams.get(stream.request) !== stream) return;
+      if (
+        typeof reply.body !== 'string' ||
+        typeof reply.base64Encoded !== 'boolean' ||
+        Buffer.byteLength(reply.body, reply.base64Encoded ? 'base64' : 'utf8') !== bytes
+      ) {
+        failResponseBodyStream(log, stream, new Error('Completed response body disagrees with its measured size.'));
+        return;
+      }
+      releaseResponseBodyStream(log, stream);
+      for (const capture of [...stream.captures]) {
+        if (reply.base64Encoded) {
+          capture.decoder.writeBase64(reply.body);
+          settleBodyCapture(capture, capture.decoder.finish());
+        } else {
+          const body = truncateUtf16Safe(reply.body, capture.decoder.maxChars);
+          settleBodyCapture(capture, { body, truncated: body.length < reply.body.length });
+        }
+      }
+    })
+    .catch((error: unknown) => {
+      if (log.responseBodyStreams.get(stream.request) !== stream) return;
+      failResponseBodyStream(
+        log,
+        stream,
+        error instanceof Error ? error : new Error('Could not read completed response body.'),
+      );
+    });
+}
+
 function finishResponseBodyStream(log: TargetLog, stream: ResponseBodyStream): void {
   if (!stream.ready) {
     stream.finished = true;
+    readCompletedResponseBody(log, stream);
     return;
   }
   releaseResponseBodyStream(log, stream);
@@ -353,6 +410,7 @@ function startResponseBodyStream(
   request: InFlightRequest,
   requestId: string,
   responseSessionId: string,
+  response: Record<string, unknown> | undefined,
   captures: PendingBodyCapture[],
 ): void {
   const send = log.send;
@@ -366,12 +424,24 @@ function startResponseBodyStream(
     stream = {
       captures: new Set(),
       controller: new AbortController(),
+      completedBodyAllowed:
+        /^https?:\/\//.test(request.url) &&
+        request.servedFromCache !== true &&
+        response?.fromDiskCache === false &&
+        response.fromPrefetchCache === false &&
+        response.fromServiceWorker === false &&
+        response.cacheStorageCacheName === undefined &&
+        response.serviceWorkerResponseSource === undefined &&
+        response.serviceWorkerRouterInfo === undefined,
+      completedBeforeStreaming: false,
       finished: false,
       queued: [],
       queuedChars: 0,
       queuedTruncated: false,
       ready: false,
+      readingCompletedBody: false,
       request,
+      requestId,
       sessionId: responseSessionId,
     };
     log.responseBodyStreams.set(request, stream);
@@ -395,6 +465,11 @@ function startResponseBodyStream(
       })
       .catch((error: unknown) => {
         if (log.responseBodyStreams.get(request) !== current) return;
+        if (error instanceof Error && error.message === 'Request with the provided ID has already finished loading') {
+          current.completedBeforeStreaming = true;
+          readCompletedResponseBody(log, current);
+          return;
+        }
         failResponseBodyStream(
           log,
           current,
@@ -415,6 +490,7 @@ function matchResponseBodyCaptures(
   requestId: string,
   responseSessionId: string,
   empty: boolean,
+  response?: Record<string, unknown>,
 ): void {
   if (!request || log.responseBodyCaptures.size === 0) return;
   const captures: PendingBodyCapture[] = [];
@@ -435,7 +511,7 @@ function matchResponseBodyCaptures(
   if (empty) {
     for (const capture of captures) settleBodyCapture(capture, { body: '', truncated: false });
   } else if (captures.length > 0) {
-    startResponseBodyStream(log, request, requestId, responseSessionId, captures);
+    startResponseBodyStream(log, request, requestId, responseSessionId, response, captures);
   }
 }
 
@@ -459,6 +535,7 @@ const OBSERVED_METHODS = new Set([
   'Target.detachedFromTarget',
   'Network.requestWillBeSent',
   'Network.responseReceived',
+  'Network.requestServedFromCache',
   'Network.dataReceived',
   'Network.loadingFailed',
   'Network.loadingFinished',
@@ -696,9 +773,31 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
       const inFlight = log.inFlight.get(id);
       if (observation && (method === 'Network.responseReceived' || params.redirectResponse !== undefined))
         observation.responseIdentity = inFlight;
+      if (method === 'Network.requestServedFromCache') {
+        if (inFlight) {
+          inFlight.servedFromCache = true;
+          const stream = log.responseBodyStreams.get(inFlight);
+          if (stream) stream.completedBodyAllowed = false;
+        }
+        return observation;
+      }
       if (method === 'Network.dataReceived') {
         const stream = inFlight === undefined ? undefined : log.responseBodyStreams.get(inFlight);
-        if (stream) writeResponseBodyData(log, stream, params.data);
+        if (inFlight) {
+          const size = params.dataLength;
+          if (
+            inFlight.receivedBytes !== undefined &&
+            typeof size === 'number' &&
+            Number.isSafeInteger(size) &&
+            size >= 0 &&
+            size <= RESPONSE_BODY_MAX_BYTES - inFlight.receivedBytes
+          ) {
+            inFlight.receivedBytes += size;
+            if (size > 0) inFlight.sawDecodedBytes = true;
+          } else inFlight.receivedBytes = undefined;
+        }
+        if (stream && (params.dataLength !== 0 || typeof params.data === 'string'))
+          writeResponseBodyData(log, stream, params.data);
         return observation;
       }
       if (method === 'Network.requestWillBeSent') {
@@ -725,9 +824,9 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
         log.pending.set(id, row);
         log.requestKeys.set(row, id);
         log.lastActivityAt = Date.now();
-        const previousStream = inFlight === undefined ? undefined : log.responseBodyStreams.get(inFlight);
-        if (previousStream)
-          failResponseBodyStream(log, previousStream, new Error('Request changed before its response body completed.'));
+        for (const stream of [...log.responseBodyStreams.values()])
+          if (stream.requestId === id)
+            failResponseBodyStream(log, stream, new Error('Request changed before its response body completed.'));
         log.inFlight.delete(id);
         log.inFlight.set(
           id,
@@ -740,6 +839,8 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
               frameId: optionalString(params.frameId),
               loaderId: optionalString(params.loaderId),
               startedAt: Date.now(),
+              receivedBytes: 0,
+              sawDecodedBytes: false,
             },
             observation?.source,
           ),
@@ -765,9 +866,10 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
           }
         }
       } else if (method === 'Network.responseReceived') {
-        const status = record(params.response)?.status;
+        const response = record(params.response);
+        const status = response?.status;
         const empty = inFlight?.method === 'HEAD' || status === 204 || status === 205 || status === 304;
-        matchResponseBodyCaptures(log, inFlight, id, sessionId, empty);
+        matchResponseBodyCaptures(log, inFlight, id, sessionId, empty, response);
         setResponse(previous, params.response);
       } else {
         const stream = inFlight === undefined ? undefined : log.responseBodyStreams.get(inFlight);

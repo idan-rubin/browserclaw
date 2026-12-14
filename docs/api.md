@@ -138,6 +138,8 @@ const browser2 = await BrowserClaw.launch({
 
 For a single-tab session, pass `url` and its trusted hostname policy to `BrowserClaw.launch()`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
 
+When the selected tab is blank or several windows qualify, a launched browser's fallback order uses native tab selections and activation commands observed by its gateway. Physical focus changes made between those observations may not be reflected in fallback order.
+
 ```typescript
 const page = await browser.currentPage(); // the tab in front
 await page.goto('https://demo.playwright.dev/todomvc'); // navigate it; no new tab
@@ -541,6 +543,8 @@ console.log(resp.status, resp.body);
 ```
 
 Options: `timeoutMs` (default 30 s, including body completion), `maxChars` (truncate body), `signal` (cancel).
+
+Body capture uses bounded streaming. If a response finishes before streaming starts, capture succeeds only when Chromium's complete size accounting proves the body fits the capture budget. Cached or otherwise unverifiable completed bodies can be rejected instead of read without a bound.
 
 ### Wait For Request
 

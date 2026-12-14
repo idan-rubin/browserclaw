@@ -14,6 +14,14 @@ interface DialogDocument {
   origin: string;
 }
 
+interface DialogFrame {
+  id: string;
+  loaderId: string;
+  securityOrigin?: string;
+  url: string;
+  parentId?: string;
+}
+
 interface DialogOpening {
   frameId: string;
   url: string;
@@ -35,12 +43,7 @@ function urlOrigin(value: string): string | undefined {
   return URL.canParse(value) ? new URL(value).origin : undefined;
 }
 
-function identifyDocument(frame: {
-  id: string;
-  loaderId: string;
-  securityOrigin?: string;
-  url: string;
-}): DialogDocument {
+function identifyDocument(frame: DialogFrame): DialogDocument {
   const frameId = frame.id.trim();
   const loaderId = frame.loaderId.trim();
   const origin = urlOrigin(frame.securityOrigin ?? '') ?? urlOrigin(frame.url);
@@ -58,16 +61,67 @@ function sameDocument(left: DialogDocument, right: DialogDocument): boolean {
   return left.frameId === right.frameId && left.loaderId === right.loaderId && left.origin === right.origin;
 }
 
+function trackDialogDocument(session: CDPSession, page: Page, onInvalidated: () => void) {
+  let armed: DialogDocument | undefined;
+  let current: DialogDocument | undefined;
+  let valid = true;
+  const detachedDuringSetup = new Set<string>();
+  const invalidate = () => {
+    if (!valid) return;
+    valid = false;
+    onInvalidated();
+  };
+  const onFrameNavigated = ({ frame }: { frame: DialogFrame }) => {
+    if (frame.parentId !== undefined && frame.id !== armed?.frameId) return;
+    try {
+      current = identifyDocument(frame);
+    } catch (error) {
+      warnDialogFailure('could not identify a document change', error);
+      invalidate();
+      return;
+    }
+    if (armed !== undefined && !sameDocument(armed, current)) invalidate();
+  };
+  const onFrameDetached = ({ frameId }: { frameId: string }) => {
+    if (armed === undefined) detachedDuringSetup.add(frameId);
+    else if (frameId === armed.frameId) invalidate();
+  };
+  session.on('Page.frameNavigated', onFrameNavigated);
+  session.on('Page.frameDetached', onFrameDetached);
+  session.once('close', invalidate);
+  page.once('close', invalidate);
+  return {
+    bind: (baseline: DialogDocument) => {
+      if (
+        !valid ||
+        detachedDuringSetup.has(baseline.frameId) ||
+        (current !== undefined && !sameDocument(baseline, current))
+      )
+        throw new Error('armDialog: the browser document changed during setup.');
+      armed = baseline;
+      current = baseline;
+      detachedDuringSetup.clear();
+    },
+    matches: (document: DialogDocument) => valid && current !== undefined && sameDocument(document, current),
+    stop: () => {
+      valid = false;
+      detachedDuringSetup.clear();
+      session.off('Page.frameNavigated', onFrameNavigated);
+      session.off('Page.frameDetached', onFrameDetached);
+      session.off('close', invalidate);
+      page.off('close', invalidate);
+    },
+  };
+}
+
 function sourceMatches(
   armed: DialogDocument,
-  current: DialogDocument,
   opening: DialogOpening,
   dialog: Dialog,
   opts: Pick<DialogOptions, 'expectedMessage' | 'expectedType' | 'promptText'>,
 ): boolean {
   const expectedType = opts.expectedType ?? (opts.promptText === undefined ? undefined : 'prompt');
   return (
-    sameDocument(armed, current) &&
     opening.frameId === armed.frameId &&
     urlOrigin(opening.url) === armed.origin &&
     opening.type === dialog.type() &&
@@ -114,6 +168,10 @@ export async function armPageDialog(
   dialogArms.set(page, request);
   const state = ensurePageState(page);
   let acquired: CDPSession | undefined;
+  let identity: ReturnType<typeof trackDialogDocument> | undefined;
+  let endArm = () => {
+    controller.abort(new Error('armDialog: the browser document is no longer available.'));
+  };
   let armed: DialogDocument;
   try {
     acquired = await raceDeadline(newPageCdpSession(page), deadline, {
@@ -122,16 +180,22 @@ export async function armPageDialog(
         void detachDialogSession(session);
       },
     });
+    identity = trackDialogDocument(acquired, page, () => {
+      endArm();
+    });
     await raceDeadline(acquired.send('Page.enable'), deadline, { signal: controller.signal });
     armed = await raceDeadline(readDialogDocument(acquired), deadline, { signal: controller.signal });
+    identity.bind(armed);
     controller.signal.throwIfAborted();
   } catch (error) {
     if (dialogArms.get(page) === request) dialogArms.delete(page);
+    identity?.stop();
     if (acquired) void detachDialogSession(acquired);
     throw error;
   }
 
   const session = acquired;
+  const trackedDocument = identity;
   state.armIdDialog = bumpDialogArmId(state);
   const armId = state.armIdDialog;
   const dialogs: PendingDialog[] = [];
@@ -163,11 +227,8 @@ export async function armPageDialog(
     if (dialogArms.get(page) === request) dialogArms.delete(page);
     clearTimeout(lifetimeTimer);
     page.off('dialog', onDialog);
-    page.off('close', resetArm);
     session.off('Page.javascriptDialogOpening', onOpening);
-    session.off('Page.frameNavigated', onFrameNavigated);
-    session.off('Page.frameDetached', onFrameDetached);
-    session.off('close', resetArm);
+    trackedDocument.stop();
     if (state.armIdDialog === armId) state.armIdDialog = 0;
     const unpairedOpenings = openings.splice(0);
     for (const pending of unpairedOpenings) clearTimeout(pending.timer);
@@ -191,16 +252,11 @@ export async function armPageDialog(
         if (!pendingDialog || !pendingOpening) break;
         clearTimeout(pendingDialog.timer);
         clearTimeout(pendingOpening.timer);
-        let current: DialogDocument | undefined;
-        try {
-          current = await raceDeadline(readDialogDocument(session), deadline, { signal: controller.signal });
-        } catch (error) {
-          if (isCurrent()) warnDialogFailure('could not verify the dialog source', error);
-        }
+        // Chromium flushes document events before dialogs; renderer queries can stall while a dialog is open.
         if (
           !isCurrent() ||
-          current === undefined ||
-          !sourceMatches(armed, current, pendingOpening.opening, pendingDialog.dialog, opts)
+          !trackedDocument.matches(armed) ||
+          !sourceMatches(armed, pendingOpening.opening, pendingDialog.dialog, opts)
         ) {
           await dismissDialog(pendingDialog.dialog);
           continue;
@@ -246,20 +302,10 @@ export async function armPageDialog(
     openings.push(pending);
     void drain();
   };
-  const onFrameNavigated = ({ frame }: { frame: { id: string; loaderId?: string } }) => {
-    if (frame.id === armed.frameId && frame.loaderId !== armed.loaderId) resetArm();
-  };
-  const onFrameDetached = ({ frameId }: { frameId: string }) => {
-    if (frameId === armed.frameId) resetArm();
-  };
-
+  endArm = resetArm;
   request.cancel = resetArm;
   page.on('dialog', onDialog);
-  page.once('close', resetArm);
   session.on('Page.javascriptDialogOpening', onOpening);
-  session.on('Page.frameNavigated', onFrameNavigated);
-  session.on('Page.frameDetached', onFrameDetached);
-  session.once('close', resetArm);
   const lifetimeTimer = setTimeout(resetArm, deadline.remaining());
   lifetimeTimer.unref();
 }
