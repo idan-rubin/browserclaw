@@ -1030,16 +1030,14 @@ export async function assertBrowserNavigationAllowed(
   }
 
   if (
-    opts.ssrfPolicy?.requireAllowlistedHostnames !== false &&
+    opts.ssrfPolicy?.requireAllowlistedHostnames === true &&
     !isPrivateNetworkAllowedByPolicy(opts.ssrfPolicy) &&
     !isIpLiteralHostname(parsed.hostname) &&
     !isExplicitlyAllowedBrowserHostname(parsed.hostname, opts.ssrfPolicy)
   ) {
     throw new InvalidBrowserNavigationUrlError(
-      'Navigation blocked: the browser SSRF policy requires an IP-literal URL or an allow-listed hostname, ' +
-        'because the browser resolves DNS itself and an untrusted hostname cannot be protected against rebinding. ' +
-        'Add the hostname to ssrfPolicy.allowedHostnames, restrict it with hostnameAllowlist, or navigate by IP. ' +
-        'Set requireAllowlistedHostnames to false only when external network controls prevent private access.',
+      'Navigation blocked: ssrfPolicy.requireAllowlistedHostnames requires an IP-literal URL or an allow-listed ' +
+        'hostname. Add the trusted public name to ssrfPolicy.hostnameAllowlist or navigate by IP.',
     );
   }
 

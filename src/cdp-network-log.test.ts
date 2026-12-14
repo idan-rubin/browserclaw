@@ -60,6 +60,7 @@ function pendingCdpReply() {
 }
 
 const freshResponse = { status: 200, fromDiskCache: false, fromPrefetchCache: false, fromServiceWorker: false };
+const diskResponse = { ...freshResponse, fromDiskCache: true, encodedDataLength: 0 };
 const finishedStreamingError = 'Request with the provided ID has already finished loading';
 const flushEvents = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -85,7 +86,8 @@ function completedBodyFixture(maxChars = 16, url = 'https://example.test/complet
     respond: (response: Record<string, unknown> = freshResponse) =>
       control.event('Network.responseReceived', 'main', 'completed', { response }),
     data: (detail: Record<string, unknown>) => control.event('Network.dataReceived', 'main', 'completed', detail),
-    finish: () => control.event('Network.loadingFinished', 'main', 'completed', { encodedDataLength: 1 }),
+    finish: (encodedDataLength = 1) =>
+      control.event('Network.loadingFinished', 'main', 'completed', { encodedDataLength }),
   };
 }
 
@@ -169,8 +171,33 @@ describe('bounded fallback for responses completed before streaming starts', () 
     expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
   });
 
+  it('uses the decoded count for a disk hit with no transferred bytes', async () => {
+    const control = completedBodyFixture(2);
+    control.respond(diskResponse);
+    control.data({ dataLength: 8, encodedDataLength: 0 });
+    control.streaming.reject(new Error(finishedStreamingError));
+    control.finish(0);
+    control.body.resolve({ body: 'abcdefgh', base64Encoded: false });
+    await expect(control.capture.result).resolves.toEqual({ body: 'ab', truncated: true });
+  });
+
+  it.each([0, 9, RESPONSE_BODY_MAX_BYTES + 1])(
+    'does not read a disk hit with %i decoded bytes outside the budget',
+    async (dataLength) => {
+      const control = completedBodyFixture(2);
+      control.respond(diskResponse);
+      control.data({ dataLength, encodedDataLength: 0 });
+      control.streaming.reject(new Error(finishedStreamingError));
+      control.finish(0);
+      await expect(control.capture.result).rejects.toThrow(/no verifiable decoded size|exceeds the capture byte limit/);
+      expect(control.send.mock.calls.map(([method]) => method)).toEqual(['Network.streamResourceContent']);
+    },
+  );
+
   it.each([
-    { name: 'disk cache', response: { ...freshResponse, fromDiskCache: true } },
+    { name: 'partial disk hit', response: { ...diskResponse, status: 206 } },
+    { name: 'prefetched disk hit', response: { ...diskResponse, fromPrefetchCache: true } },
+    { name: 'service-worker disk hit', response: { ...diskResponse, fromServiceWorker: true } },
     { name: 'prefetch cache', response: { ...freshResponse, fromPrefetchCache: true } },
     { name: 'service worker', response: { ...freshResponse, fromServiceWorker: true } },
     { name: 'cache storage', response: { ...freshResponse, cacheStorageCacheName: 'cached' } },

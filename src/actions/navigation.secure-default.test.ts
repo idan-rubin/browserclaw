@@ -65,12 +65,13 @@ describe('assertInteractionNavigationCompletedSafely — secure by default', () 
     expect(page.url()).toBe(START_URL);
   });
 
-  it('stops an unlisted hostname before Chromium can resolve it with no policy', async () => {
+  it('stops an unlisted hostname before Chromium can resolve it with the gate enabled', async () => {
     const { page, fence } = makeFencedPage();
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await assertInteractionNavigationCompletedSafely({
       action: () => Promise.resolve(),
       cdpUrl: 'http://localhost:9222',
+      ssrfPolicy: { requireAllowlistedHostnames: true },
       page,
       previousUrl: START_URL,
     });

@@ -55,6 +55,7 @@ interface InFlightRequest {
   method: string;
   url: string;
   resourceType: string;
+  preflight: boolean;
   sessionId: string;
   frameId?: string;
   loaderId?: string;
@@ -339,7 +340,7 @@ function readCompletedResponseBody(log: TargetLog, stream: ResponseBodyStream): 
     return;
   }
   stream.readingCompletedBody = true;
-  // Cached and blob readers do not share the inspector buffer cap; only measured fresh responses qualify.
+  // A disk hit can have zero transferred bytes, so only use measured decoded bytes.
   void send('Network.getResponseBody', { requestId: stream.requestId }, stream.sessionId, stream.controller.signal)
     .then((reply) => {
       if (log.responseBodyStreams.get(stream.request) !== stream) return;
@@ -427,7 +428,8 @@ function startResponseBodyStream(
       completedBodyAllowed:
         /^https?:\/\//.test(request.url) &&
         request.servedFromCache !== true &&
-        response?.fromDiskCache === false &&
+        (response?.fromDiskCache === false ||
+          (response?.fromDiskCache === true && request.method === 'GET' && response.status === 200)) &&
         response.fromPrefetchCache === false &&
         response.fromServiceWorker === false &&
         response.cacheStorageCacheName === undefined &&
@@ -492,7 +494,8 @@ function matchResponseBodyCaptures(
   empty: boolean,
   response?: Record<string, unknown>,
 ): void {
-  if (!request || log.responseBodyCaptures.size === 0) return;
+  // Playwright does not emit a page response for Chromium's CORS preflight.
+  if (!request || request.preflight || log.responseBodyCaptures.size === 0) return;
   const captures: PendingBodyCapture[] = [];
   for (const capture of [...log.responseBodyCaptures]) {
     try {
@@ -835,6 +838,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
               method: row.method,
               url: row.url,
               resourceType: row.resourceType,
+              preflight: params.type === 'Preflight' || record(params.initiator)?.type === 'preflight',
               sessionId,
               frameId: optionalString(params.frameId),
               loaderId: optionalString(params.loaderId),

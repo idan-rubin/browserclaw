@@ -13,10 +13,7 @@ Install the library with `npm install browserclaw`. You’ll need Node.js 22 or 
 ```javascript
 import { BrowserClaw } from 'browserclaw';
 
-const browser = await BrowserClaw.launch({
-  url: 'https://demo.playwright.dev/todomvc',
-  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
-});
+const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
 try {
   const page = await browser.currentPage();
   await page.waitFor({ selector: '.new-todo' });
@@ -243,7 +240,7 @@ await page.armDialog({ accept: true }); // resolves once the handler is armed
 await page.click('e7'); // triggers confirm() — handled in the background
 ```
 
-The arm is limited to the current top-level document. Set `expectedType` or `expectedMessage` when the dialog is known.
+By default, the arm applies only to the current top-level document. For an iframe, pass `frameRef` with the snapshot ref of the iframe or a control inside it. Set `expectedType` or `expectedMessage` when the dialog is known.
 
 Use `page.onDialog(handler)` for a persistent handler that handles every dialog until cleared.
 
@@ -296,17 +293,15 @@ Stage local files in the directory that `ensureUploadStagingDirectory()` from `b
 To attach to an already-running Chrome and work in the tab that is in front:
 
 ```typescript
-const browser = await BrowserClaw.connect('http://localhost:9222', {
-  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
-});
+const browser = await BrowserClaw.connect('http://localhost:9222');
 const page = await browser.currentPage(); // prefers the focused content tab
 await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
 ```
 
 Always call `stop()` when finished: it closes a Chrome you launched, even if connected handles remain, and leaves one you only connected to running.
-Loopback CDP connections work by default. For a private remote Chrome, pass its exact hostname in `connect`’s `ssrfPolicy.allowedHostnames`.
+Loopback CDP connections work by default. An explicit hostname filter also applies to the CDP endpoint. For a private remote Chrome, pass its exact hostname in `connect`’s `ssrfPolicy.allowedHostnames`.
 
-Navigation to private and loopback addresses is blocked by default. Unlisted DNS names are also blocked; put trusted public names in `hostnameAllowlist`. When the user asks for local access, allow only that host: `launch({ ssrfPolicy: { allowedHostnames: ['localhost'] } })` (list the exact host you navigate to, for example `127.0.0.1`). Use `dangerouslyAllowPrivateNetwork: true` only when the user asks for the whole private network. `hostnameAllowlist` is a filter and grants no private-network access.
+Navigation to private and loopback addresses is blocked by default. When the user asks for local access, allow only that host: `launch({ ssrfPolicy: { allowedHostnames: ['localhost'] } })` (list the exact host you navigate to, for example `127.0.0.1`). Use `dangerouslyAllowPrivateNetwork: true` only when the user asks for the whole private network. To limit browsing to trusted sites, set `ssrfPolicy.requireAllowlistedHostnames` to `true` and list public names in `hostnameAllowlist`. This filter grants no private-network access.
 
 ## Recovery
 

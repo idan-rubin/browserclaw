@@ -1,10 +1,7 @@
 import { BrowserClaw } from '../src/index.js';
 
 async function main() {
-  const browser = await BrowserClaw.launch({
-    url: 'https://httpbin.org/forms/post',
-    ssrfPolicy: { hostnameAllowlist: ['httpbin.org'] },
-  });
+  const browser = await BrowserClaw.launch({ url: 'https://httpbin.org/forms/post' });
 
   try {
     const page = await browser.currentPage();

@@ -24,7 +24,6 @@ Everything `BrowserClaw` and its pages can do, with defaults and edge cases. New
 // Launch a new Chrome instance (auto-detects Chrome/Brave/Edge/Chromium)
 const browser = await BrowserClaw.launch({
   url: 'https://demo.playwright.dev/todomvc', // navigate initial tab (no extra tabs)
-  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
   headless: false, // default: false (visible window)
   executablePath: '...', // optional: specific browser path
   cdpPort: 9222, // authenticated CDP gateway; a busy explicit port throws
@@ -42,9 +41,7 @@ const browser = await BrowserClaw.launch({
 });
 
 // Connect to an already-running Chrome instance and work in the tab that is in front
-const browser = await BrowserClaw.connect('http://localhost:9222', {
-  ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
-});
+const browser = await BrowserClaw.connect('http://localhost:9222');
 const page = await browser.currentPage();
 await page.goto('https://demo.playwright.dev/todomvc'); // stays in that tab; browser.open(url) would add one
 
@@ -106,11 +103,13 @@ When a launch fails because Chrome reports the profile is in use by another proc
 
 ### SSRF policy (navigating agent-supplied URLs)
 
-**Secure by default.** browserclaw validates navigation URLs and DNS answers, blocking unlisted DNS hostnames and private or loopback addresses — `127.0.0.1`, RFC 1918 ranges, link-local, the RFC 2544 range, IPv6 ULA, and cloud metadata endpoints like `169.254.169.254` unless an applicable policy exemption permits them. Explicit hostname denials take precedence over exemptions.
+**Secure by default.** browserclaw validates navigation URLs and DNS answers, blocking private and loopback addresses — `127.0.0.1`, RFC 1918 ranges, link-local, the RFC 2544 range, IPv6 ULA, and cloud metadata endpoints like `169.254.169.254` unless an applicable policy exemption permits them. Explicit hostname denials take precedence over exemptions.
 
 CDP discovery forwards the configured bearer token, URL credentials and query parameters only to the same authority. A gateway advertising a different WebSocket authority can supply that endpoint’s own credentials in its URL.
 
-CDP HTTP and WebSocket connections use direct sockets with the validated DNS lookup for the actual dial. They do not use `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`; remote CDP endpoints must be directly reachable. Chrome page-navigation proxy settings are separate. Chrome resolves page-navigation hostnames independently, so browserclaw rejects unlisted DNS hostnames by default: admit trusted names through `allowedHostnames` or `hostnameAllowlist`, or navigate by IP literal. Set `ssrfPolicy.requireAllowlistedHostnames: false` only when external browser or network controls prevent private access despite DNS rebinding. The hostname gate does not apply when private-network access is enabled, and `hostnameAllowlist` alone never grants a private-network exemption.
+CDP HTTP and WebSocket connections use direct sockets with the validated DNS lookup for the actual dial. They do not use `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`. Remote CDP endpoints must be directly reachable. Chrome page-navigation proxy settings are separate.
+
+Chrome resolves hostnames independently after BrowserClaw checks them. This leaves a DNS rebinding risk when browsing arbitrary sites. For deployments restricted to trusted destinations, set `ssrfPolicy.requireAllowlistedHostnames: true` and list trusted public names in `hostnameAllowlist`. The gate defaults to `false` and has no effect when private-network access is enabled. `hostnameAllowlist` still filters destinations and grants no private-network access. When connecting to an existing browser, the same filter also applies to the CDP endpoint.
 
 The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. Tabs the page opens — `window.open`, `target="_blank"` links and forms, Ctrl/Cmd-, middle- and Shift-clicks — follow the same policy from their first request, redirects and iframes included: a tab that would open onto a blocked address is closed, and the action that opened it fails with `InvalidBrowserNavigationUrlError` (between actions, the tab is closed with a warning). If several pages request new tabs at the same time and Chromium omits their opener IDs, browserclaw closes tabs whose opener it cannot identify. To catch tabs opened by modifier clicks, browserclaw briefly holds every page load in the browser while it has a tab under the policy; in a browser you also use yourself through `connect()`, page loads wait while your Node process is paused (for example at a breakpoint) and continue when browserclaw disconnects. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then, and neither are the tabs it opens; tabs opened by another CDP client or by a person using a headed browser are not intercepted either, and neither is a page that reaches through `window.opener` into a tab browserclaw is not intercepting. Each read validates the tab’s current URL. Frame-scoped role snapshots also validate the selected frame and its ancestors. Whole-page AI snapshots, screenshots and PDFs check the network addresses of embedded documents. Captures support inline frames, document blobs, Chromium’s failed-load frames, and extension frames such as the built-in PDF viewer. Subresources and CORS preflights are left to the browser.
 
@@ -136,7 +135,7 @@ const browser2 = await BrowserClaw.launch({
 
 ## Pages & Tabs
 
-For a single-tab session, pass `url` and its trusted hostname policy to `BrowserClaw.launch()`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
+For a single-tab session, pass `url` to `BrowserClaw.launch()`, then get that page with `browser.currentPage()`. `open(url)` creates another tab; it does not navigate the startup tab. If you already called `launch()` without a URL, use `currentPage()` followed by `page.goto(url)` to reuse the blank tab. In an attached browser, `currentPage()` prefers the focused tab. A blank or browser-internal tab yields to an accessible content tab. Check the handle's URL before calling `page.goto(url)` if the destination tab matters.
 
 When the selected tab is blank or several windows qualify, a launched browser's fallback order uses native tab selections and activation commands observed by its gateway. Physical focus changes made between those observations may not be reflected in fallback order.
 
@@ -453,6 +452,10 @@ await page.click('e5'); // triggers confirm() — handled in the background
 await page.armDialog({ accept: true, expectedMessage: 'Your name?', promptText: 'my answer' });
 await page.click('e6'); // triggers prompt()
 
+// e7 is a button inside the iframe that calls confirm()
+await page.armDialog({ accept: true, frameRef: 'e7', expectedType: 'confirm' });
+await page.click('e7');
+
 // Persistent handler: called for every dialog until cleared
 await page.onDialog((event) => {
   console.log(`${event.type}: ${event.message}`);
@@ -462,7 +465,7 @@ await page.onDialog(undefined); // clear the handler
 ```
 
 By default, unexpected dialogs are auto-dismissed to prevent `ProtocolError` crashes.
-An armed dialog is bound to the top-level document present when `armDialog()` resolves. Dialogs from iframes or replacement documents are dismissed without receiving `promptText`; use `expectedType` and `expectedMessage` when the trigger is known.
+By default, `armDialog()` applies only to the current top-level document. Pass the snapshot ref of an iframe or a control inside it as `frameRef` to select that frame's current document instead. Arming fails if Chromium cannot verify the selected document. Dialogs from other frames or replacement documents are dismissed without receiving `promptText`. Use `expectedType` and `expectedMessage` when the trigger is known.
 
 ## Navigation & Waiting
 
@@ -544,7 +547,7 @@ console.log(resp.status, resp.body);
 
 Options: `timeoutMs` (default 30 s, including body completion), `maxChars` (truncate body), `signal` (cancel).
 
-Body capture uses bounded streaming. If a response finishes before streaming starts, capture succeeds only when Chromium's complete size accounting proves the body fits the capture budget. Cached or otherwise unverifiable completed bodies can be rejected instead of read without a bound.
+Body capture uses bounded streaming. If a response finishes before streaming starts, capture requires Chromium's decoded byte count to show the body fits the capture budget. This includes HTTP 200 GET responses from the disk cache. Completed bodies with unverifiable sizes are rejected.
 
 ### Wait For Request
 

@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import type { Frame, Locator, Page } from 'playwright-core';
+import type { ElementHandle, Frame, Locator, Page } from 'playwright-core';
 
 import {
   getPageForTargetId,
@@ -504,7 +504,8 @@ export async function clickViaPlaywright(opts: {
           }
           signal?.throwIfAborted();
 
-          const checkedState = (el: Element): string | null => {
+          const checkedState = (el: Element): string | null | undefined => {
+            if (!el.isConnected) return undefined;
             const input = el as HTMLInputElement;
             if (input.tagName === 'INPUT' && (input.type === 'checkbox' || input.type === 'radio'))
               return input.checked ? 'true' : 'false';
@@ -579,22 +580,26 @@ export async function clickViaPlaywright(opts: {
             const POLL_INTERVAL_MS = 50;
             const POLL_TIMEOUT_MS = 500;
             const ATTR_TIMEOUT_MS = Math.min(deadline.timeoutMs, POLL_TIMEOUT_MS);
-            let changed = false;
+            let current: string | null | undefined;
             for (let elapsed = 0; elapsed < POLL_TIMEOUT_MS; elapsed += POLL_INTERVAL_MS) {
               signal?.throwIfAborted();
-              const current = await readCheckedState(ATTR_TIMEOUT_MS);
-              if (current === undefined || current !== checkedBefore) {
-                changed = true;
-                break;
-              }
+              current = await readCheckedState(ATTR_TIMEOUT_MS);
+              if (current === undefined) break;
+              if (current !== checkedBefore) return;
               await awaitActionWithAbort(
                 new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS)),
                 abortPromise,
               );
             }
-            if (!changed) {
-              signal?.throwIfAborted();
+            signal?.throwIfAborted();
+            try {
               await pinned?.assertCurrent();
+            } catch (error) {
+              // A successful toggle can replace its own control during a re-render.
+              if (error instanceof StaleRefError && error.reason === 'removed') return;
+              throw error;
+            }
+            if (current !== undefined) {
               await (
                 pinned
                   ? raceDeadline(
@@ -1067,16 +1072,9 @@ export async function setInputFilesViaPlaywright(
   });
 }
 
-export async function armDialogViaPlaywright(opts: {
-  cdpUrl: string;
-  targetId?: string;
-  accept: boolean;
-  expectedMessage?: string;
-  expectedType?: DialogOptions['expectedType'];
-  promptText?: string;
-  timeoutMs?: number;
-  ssrfPolicy?: SsrfPolicy;
-}): Promise<void> {
+export async function armDialogViaPlaywright(
+  opts: DialogOptions & { cdpUrl: string; targetId?: string; ssrfPolicy?: SsrfPolicy },
+): Promise<void> {
   const page = await getPageForTargetId({
     cdpUrl: opts.cdpUrl,
     targetId: opts.targetId,
@@ -1084,6 +1082,7 @@ export async function armDialogViaPlaywright(opts: {
   });
   await armPageDialog(page, {
     accept: opts.accept,
+    frameRef: opts.frameRef,
     expectedMessage: opts.expectedMessage,
     expectedType: opts.expectedType,
     promptText: opts.promptText,
@@ -1107,6 +1106,14 @@ interface AtomicUploadTarget {
   documentId: string;
 }
 
+async function disposeUploadTarget(handle: ElementHandle): Promise<void> {
+  await handle.dispose().catch((err: unknown) => {
+    console.warn(
+      `[browserclaw] upload: could not release the clicked ref handle: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  });
+}
+
 async function resolveAtomicUploadTarget(
   page: Page,
   ref: string,
@@ -1116,10 +1123,12 @@ async function resolveAtomicUploadTarget(
   const deadline = interactionDeadline(timeoutMs);
   try {
     const resolved = await resolveRefLocator(page, ref, { deadline, signal });
-    const handle = await awaitUploadWithAbort(
-      resolved.locator.elementHandle({ timeout: deadline.remaining() }),
+    const handle = await raceDeadline(resolved.locator.elementHandle({ timeout: deadline.remaining() }), deadline, {
       signal,
-    );
+      onLate: (late) => {
+        void disposeUploadTarget(late);
+      },
+    });
     try {
       const frame = await awaitUploadWithAbort(handle.ownerFrame(), signal);
       if (frame === null) throw new Error('upload: could not identify the frame containing the clicked ref');
@@ -1133,11 +1142,7 @@ async function resolveAtomicUploadTarget(
       if (!current) throw new StaleRefError(ref, undefined, 'document-replaced');
       return { ref, resolved, frame, documentId: document.id };
     } finally {
-      await handle.dispose().catch((err: unknown) => {
-        console.warn(
-          `[browserclaw] upload: could not release the clicked ref handle: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
+      await disposeUploadTarget(handle);
     }
   } catch (err) {
     throw interactionError(err, ref, signal, deadline.timeoutMs);

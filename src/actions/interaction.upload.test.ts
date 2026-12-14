@@ -340,6 +340,30 @@ describe('atomic upload', () => {
     expect(control.setFiles).not.toHaveBeenCalled();
   });
 
+  it('disposes an element handle that arrives after upload cancellation', async () => {
+    const control = fixture();
+    const controller = new AbortController();
+    const dispose = vi.fn().mockResolvedValue(undefined);
+    let resolveHandle!: (handle: { dispose: typeof dispose }) => void;
+    const elementHandle = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveHandle = resolve;
+        }),
+    );
+    mocks.locator.mockReturnValue({ elementHandle });
+    const pending = uploadViaPlaywright({ cdpUrl: 'test', ref: 'e1', paths: ['file.txt'], signal: controller.signal });
+    await vi.waitFor(() => {
+      expect(elementHandle).toHaveBeenCalledOnce();
+    });
+    controller.abort(new Error('cancel during lookup'));
+    await expect(pending).rejects.toThrow('cancel during lookup');
+    resolveHandle({ dispose });
+    await Promise.resolve();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(control.events).toEqual([]);
+  });
+
   it('includes page acquisition in the atomic operation deadline', async () => {
     const control = fixture();
     mocks.page.mockReturnValue(new Promise(() => undefined));

@@ -1,9 +1,19 @@
-import type { CDPSession, Dialog, Page } from 'playwright-core';
+import type { CDPSession, Dialog, ElementHandle, Page } from 'playwright-core';
 
 import { newPageCdpSession } from '../cdp-session.js';
+import { StaleRefError } from '../errors.js';
 import { bumpDialogArmId, ensurePageState, markDialogHandled } from '../page-utils.js';
-import { createActionDeadline, raceDeadline } from '../ref-resolver.js';
+import {
+  type ActionDeadline,
+  createActionDeadline,
+  parseRoleRef,
+  raceDeadline,
+  refRegistryFor,
+  resolveRefLocator,
+} from '../ref-resolver.js';
 import type { DialogOptions } from '../types.js';
+
+import { frameDocument, type LoadedDocument } from './frame-origin.js';
 
 const DIALOG_SOURCE_PAIR_MS = 1000;
 const dialogArms = new WeakMap<Page, { cancel: () => void }>();
@@ -12,6 +22,7 @@ interface DialogDocument {
   frameId: string;
   loaderId: string;
   origin: string;
+  inheritedUrl?: string;
 }
 
 interface DialogFrame {
@@ -52,16 +63,78 @@ function identifyDocument(frame: DialogFrame): DialogDocument {
   return { frameId, loaderId, origin };
 }
 
-async function readDialogDocument(session: CDPSession): Promise<DialogDocument> {
+async function releaseFrameRef(handle: ElementHandle): Promise<void> {
+  await handle.dispose().catch((error: unknown) => {
+    warnDialogFailure('could not release the frame ref', error);
+  });
+}
+
+async function resolveDialogFrame(
+  page: Page,
+  ref: string,
+  deadline: ActionDeadline,
+  signal: AbortSignal,
+): Promise<LoadedDocument> {
+  const id = parseRoleRef(ref);
+  if (id === null) throw new Error('armDialog: frameRef must be an eN ref from a snapshot.');
+  const { locator, info } = await resolveRefLocator(page, id, { deadline, signal });
+  const registry = refRegistryFor(page);
+  const entry = registry.entry(id);
+  if (entry?.active !== true) throw registry.staleError(id);
+  const doc = registry.document(entry.frame, entry.epoch);
+  if (!doc) throw new StaleRefError(id, undefined, 'document-replaced');
+  const handle = await raceDeadline(locator.elementHandle({ timeout: deadline.remaining() }), deadline, {
+    signal,
+    onLate: (late) => {
+      void releaseFrameRef(late);
+    },
+  });
+  try {
+    const frame =
+      info?.role === 'iframe' ? await raceDeadline(handle.contentFrame(), deadline, { signal }) : entry.frame;
+    if (!frame || frame === page.mainFrame()) throw new Error('armDialog: frameRef must identify an iframe.');
+    const loaded = await raceDeadline(frameDocument(frame, deadline.remaining()), deadline, { signal });
+    if (!loaded || frame.isDetached()) throw new StaleRefError(id, undefined, 'frame-detached');
+    const current = await raceDeadline(
+      handle.evaluate(
+        (node, captured) => node.isConnected && node.ownerDocument === captured && captured === document,
+        doc,
+      ),
+      deadline,
+      { signal },
+    );
+    if (!current) throw new StaleRefError(id, undefined, 'document-replaced');
+    return loaded;
+  } finally {
+    await releaseFrameRef(handle);
+  }
+}
+
+async function readDialogDocument(session: CDPSession, selected?: LoadedDocument): Promise<DialogDocument> {
   const { frameTree } = await session.send('Page.getFrameTree');
-  return identifyDocument(frameTree.frame);
+  if (!selected) return identifyDocument(frameTree.frame);
+  const nodes = [...(frameTree.childFrames ?? [])];
+  for (const node of nodes) {
+    if (node.frame.id === selected.frameId && node.frame.loaderId === selected.id) {
+      const document = identifyDocument(node.frame);
+      // Chromium reports no URL origin for inline documents. The isolated world supplies their inherited origin.
+      if (node.frame.url === 'about:srcdoc' || node.frame.url === 'about:blank') {
+        if (selected.origin === 'null' || (document.origin !== 'null' && document.origin !== selected.origin)) break;
+        return { ...document, origin: selected.origin, inheritedUrl: node.frame.url };
+      }
+      if (document.origin === selected.origin) return document;
+      break;
+    }
+    nodes.push(...(node.childFrames ?? []));
+  }
+  throw new Error('armDialog: could not verify the selected frame document.');
 }
 
 function sameDocument(left: DialogDocument, right: DialogDocument): boolean {
   return left.frameId === right.frameId && left.loaderId === right.loaderId && left.origin === right.origin;
 }
 
-function trackDialogDocument(session: CDPSession, page: Page, onInvalidated: () => void) {
+function trackDialogDocument(session: CDPSession, page: Page, onInvalidated: () => void, frameId?: string) {
   let armed: DialogDocument | undefined;
   let current: DialogDocument | undefined;
   let valid = true;
@@ -72,7 +145,7 @@ function trackDialogDocument(session: CDPSession, page: Page, onInvalidated: () 
     onInvalidated();
   };
   const onFrameNavigated = ({ frame }: { frame: DialogFrame }) => {
-    if (frame.parentId !== undefined && frame.id !== armed?.frameId) return;
+    if (frame.parentId !== undefined && frame.id !== (armed?.frameId ?? frameId)) return;
     try {
       current = identifyDocument(frame);
     } catch (error) {
@@ -123,7 +196,7 @@ function sourceMatches(
   const expectedType = opts.expectedType ?? (opts.promptText === undefined ? undefined : 'prompt');
   return (
     opening.frameId === armed.frameId &&
-    urlOrigin(opening.url) === armed.origin &&
+    (armed.inheritedUrl === undefined ? urlOrigin(opening.url) === armed.origin : opening.url === armed.inheritedUrl) &&
     opening.type === dialog.type() &&
     opening.message === dialog.message() &&
     (expectedType === undefined || opening.type === expectedType) &&
@@ -150,10 +223,7 @@ async function detachDialogSession(session: CDPSession): Promise<void> {
   });
 }
 
-export async function armPageDialog(
-  page: Page,
-  opts: Pick<DialogOptions, 'accept' | 'expectedMessage' | 'expectedType' | 'promptText' | 'timeoutMs'>,
-): Promise<void> {
+export async function armPageDialog(page: Page, opts: DialogOptions): Promise<void> {
   if (opts.promptText !== undefined && opts.expectedType !== undefined && opts.expectedType !== 'prompt')
     throw new Error('armDialog: promptText requires expectedType "prompt".');
 
@@ -174,17 +244,26 @@ export async function armPageDialog(
   };
   let armed: DialogDocument;
   try {
+    const selected =
+      opts.frameRef === undefined
+        ? undefined
+        : await resolveDialogFrame(page, opts.frameRef, deadline, controller.signal);
     acquired = await raceDeadline(newPageCdpSession(page), deadline, {
       signal: controller.signal,
       onLate: (session) => {
         void detachDialogSession(session);
       },
     });
-    identity = trackDialogDocument(acquired, page, () => {
-      endArm();
-    });
+    identity = trackDialogDocument(
+      acquired,
+      page,
+      () => {
+        endArm();
+      },
+      selected?.frameId,
+    );
     await raceDeadline(acquired.send('Page.enable'), deadline, { signal: controller.signal });
-    armed = await raceDeadline(readDialogDocument(acquired), deadline, { signal: controller.signal });
+    armed = await raceDeadline(readDialogDocument(acquired, selected), deadline, { signal: controller.signal });
     identity.bind(armed);
     controller.signal.throwIfAborted();
   } catch (error) {

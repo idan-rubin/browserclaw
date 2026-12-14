@@ -117,6 +117,7 @@ describe('authenticated Chrome pipe proxy', () => {
   });
 
   it('closes and releases a pipe whose aggregate command queue stops draining', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const writes: Buffer[] = [];
     const input = new Writable({
       highWaterMark: 1,
@@ -133,9 +134,13 @@ describe('authenticated Chrome pipe proxy', () => {
     expect(input.destroyed).toBe(true);
     expect(output.destroyed).toBe(true);
     expect(input.writableLength).toBeLessThanOrEqual(512);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      '[browserclaw] Closing CDP gateway: Chrome input queue limit exceeded.',
+    );
   });
 
   it('closes a gateway before a paused client can exceed its aggregate output queue', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const pipe = fixture();
     proxy = await startChromePipeProxy(pipe.input, pipe.output, 0, 512);
     const client = await connect();
@@ -150,6 +155,58 @@ describe('authenticated Chrome pipe proxy', () => {
     await closed;
     await expect(proxy.probe(500)).resolves.toBe(false);
     expect(pipe.input.destroyed).toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      '[browserclaw] Closing CDP gateway: client output queue limit exceeded.',
+    );
+  });
+
+  it('identifies an oversized client queue without logging its contents', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pipe = fixture();
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0, 512);
+    const client = await connect();
+    const closed = once(client, 'close');
+    client.send(JSON.stringify({ id: 1, method: 'Example', params: { text: 'x'.repeat(512) } }));
+    await closed;
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      '[browserclaw] Closing CDP gateway: client input queue limit exceeded.',
+    );
+  });
+
+  it.each(['client', 'probe'])('warns when a %s exceeds the pending command limit', async (source) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pipe = fixture((command) => (command.method === 'Page.enable' ? null : undefined));
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0, 512, 1);
+    const client = await connect();
+    client.send(JSON.stringify({ id: 1, method: 'Page.enable' }));
+    await vi.waitFor(() => {
+      expect(pipe.commands.at(-1)?.method).toBe('Page.enable');
+    });
+    const closed = once(client, 'close');
+    if (source === 'probe') await expect(proxy.probe(500)).resolves.toBe(false);
+    else client.send(JSON.stringify({ id: 2, method: 'Browser.getVersion' }));
+    await closed;
+    expect(warn).toHaveBeenCalledExactlyOnceWith('[browserclaw] Closing CDP gateway: pending command limit exceeded.');
+  });
+
+  it.each(['event', 'reply'])('releases unanswered commands on a session detach %s', async (source) => {
+    const pipe = fixture((command) => (command.method === 'Runtime.evaluate' ? null : undefined));
+    proxy = await startChromePipeProxy(pipe.input, pipe.output, 0, 1024, 2);
+    const client = await connect();
+    const attached = await call(client, 1, 'Target.attachToTarget', { targetId: 'page-1', flatten: true });
+    const { sessionId } = attached.result as { sessionId: string };
+    client.send(JSON.stringify({ id: 2, sessionId, method: 'Runtime.evaluate' }));
+    await vi.waitFor(() => {
+      expect(pipe.commands.at(-1)?.method).toBe('Runtime.evaluate');
+    });
+    if (source === 'reply') await call(client, 3, 'Target.detachFromTarget', { sessionId });
+    else {
+      const root = pipe.commands.find((command) => command.method === 'Target.attachToTarget')?.sessionId;
+      pipe.emit({ sessionId: root, method: 'Target.detachedFromTarget', params: { sessionId } });
+    }
+    client.send(JSON.stringify({ id: 4, method: 'Runtime.evaluate' }));
+    await expect(call(client, 5, 'Browser.getVersion')).resolves.toMatchObject({ id: 5 });
+    client.terminate();
   });
 
   it('keeps command and auto-attach sessions independent for concurrent clients', async () => {

@@ -1,9 +1,14 @@
 import { EventEmitter } from 'node:events';
 
-import type { CDPSession, Dialog, Page } from 'playwright-core';
+import type { CDPSession, Dialog, Frame, Page } from 'playwright-core';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { refRegistryFor } from '../ref-resolver.js';
+
 import { armPageDialog } from './dialog-arm.js';
+import { frameDocument } from './frame-origin.js';
+
+vi.mock('./frame-origin.js', () => ({ frameDocument: vi.fn() }));
 
 afterEach(() => vi.useRealTimers());
 
@@ -68,6 +73,90 @@ function open(
   });
   control.pageEvents.emit('dialog', dialog);
 }
+
+async function frameFixture() {
+  const control = fixture();
+  const child = { ...original, parentId: original.id, id: 'selected', loaderId: 'child-document' };
+  const handle = { evaluate: vi.fn().mockResolvedValue(true), dispose: vi.fn().mockResolvedValue(undefined) };
+  const frame = {
+    isDetached: () => false,
+    evaluateHandle: () => Promise.resolve({}),
+    locator: () => ({ count: () => Promise.resolve(1), elementHandle: () => Promise.resolve(handle) }),
+  } as unknown as Frame;
+  Object.assign(control.page, { mainFrame: () => ({}) });
+  const registry = refRegistryFor(control.page);
+  const { epoch } = await registry.documentEpoch(frame, (work) => work);
+  const capture = registry.beginCapture({ complete: true, namespace: 'e' });
+  const frameRef = capture.register({
+    kind: 'aria',
+    frame,
+    epoch,
+    identity: 'ask',
+    info: { role: 'button', name: 'Ask' },
+    pwRef: 'f1e1',
+  });
+  capture.commit();
+  vi.mocked(frameDocument).mockResolvedValueOnce({
+    frameId: child.id,
+    id: child.loaderId,
+    origin: child.securityOrigin,
+  });
+  const respondWith = (selected: typeof child) => {
+    control.send.mockImplementation((method) =>
+      Promise.resolve(
+        method === 'Page.getFrameTree' ? { frameTree: { frame: original, childFrames: [{ frame: selected }] } } : {},
+      ),
+    );
+  };
+  respondWith(child);
+  return { ...control, child, frameRef, handle, respondWith };
+}
+
+it.each([{ id: 'sibling' }, { loaderId: 'later' }, { securityOrigin: 'https://other.example' }])(
+  'rejects an iframe whose document no longer matches the ref at setup (%j)',
+  async (change) => {
+    const control = await frameFixture();
+    control.respondWith({ ...control.child, ...change });
+    await expect(armPageDialog(control.page, { accept: true, frameRef: control.frameRef })).rejects.toThrow(
+      'could not verify the selected frame document',
+    );
+    expect(control.handle.dispose).toHaveBeenCalledOnce();
+    expect(control.detach).toHaveBeenCalledOnce();
+  },
+);
+
+it('rejects a frame navigation while the initial frame tree reply is pending', async () => {
+  const control = await frameFixture();
+  control.send.mockImplementationOnce(() => {
+    control.sessionEvents.emit('Page.frameNavigated', { frame: { ...control.child, loaderId: 'later' } });
+    return Promise.resolve({});
+  });
+  await expect(armPageDialog(control.page, { accept: true, frameRef: control.frameRef })).rejects.toThrow(
+    'document changed during setup',
+  );
+  expect(control.detach).toHaveBeenCalledOnce();
+});
+
+it('preserves dialog message and origin checks in the selected frame', async () => {
+  const control = await frameFixture();
+  await armPageDialog(control.page, {
+    accept: true,
+    frameRef: control.frameRef,
+    expectedMessage: 'Name?',
+    promptText: 'answer',
+  });
+  const wrongOrigin = fakeDialog('prompt', 'Name?');
+  const wrongMessage = fakeDialog('prompt', 'Other?');
+  const intended = fakeDialog('prompt', 'Name?');
+  open(control, wrongOrigin.dialog, { frameId: control.child.id, url: 'https://other.example/form' });
+  open(control, wrongMessage.dialog, { frameId: control.child.id });
+  open(control, intended.dialog, { frameId: control.child.id });
+  await vi.waitFor(() => {
+    expect(intended.accept).toHaveBeenCalledExactlyOnceWith('answer');
+  });
+  expect(wrongOrigin.dismiss).toHaveBeenCalledOnce();
+  expect(wrongMessage.dismiss).toHaveBeenCalledOnce();
+});
 
 it('delivers prompt text to the armed top-level document', async () => {
   const control = fixture();

@@ -2,10 +2,7 @@ import { BrowserClaw } from '../src/index.js';
 
 async function main() {
   // Launch Chrome and navigate
-  const browser = await BrowserClaw.launch({
-    url: 'https://demo.playwright.dev/todomvc',
-    ssrfPolicy: { hostnameAllowlist: ['demo.playwright.dev'] },
-  });
+  const browser = await BrowserClaw.launch({ url: 'https://demo.playwright.dev/todomvc' });
 
   try {
     const page = await browser.currentPage();

@@ -139,7 +139,7 @@ function fixture(
 const options = (ssrfPolicy?: SsrfPolicy) => ({
   cdpUrl: 'http://localhost:9222',
   targetId: 'target',
-  ssrfPolicy: { requireAllowlistedHostnames: false, ...ssrfPolicy },
+  ssrfPolicy,
 });
 
 describe('fallback role click identity', () => {

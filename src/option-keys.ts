@@ -261,6 +261,7 @@ export const OPTION_SPECS = {
     args: [
       keys<DialogOptions>({
         accept: '',
+        frameRef: '?',
         expectedMessage: '?',
         expectedType: '?',
         promptText: '?',

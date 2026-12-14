@@ -681,15 +681,17 @@ describe('security.ts', () => {
     });
 
     describe('requireAllowlistedHostnames — IP-literal / allow-list gate', () => {
-      it('blocks a plain hostname that is neither IP-literal nor allow-listed', async () => {
+      it('blocks an unlisted hostname before DNS when the gate is enabled', async () => {
         await withoutProxyEnv(async () => {
+          const lookup = vi.fn(mockPublicLookup());
           await expect(
             assertBrowserNavigationAllowed({
               url: 'https://example.com',
-              lookupFn: mockPublicLookup(),
+              lookupFn: lookup as unknown as LookupFn,
               ssrfPolicy: GATED_POLICY,
             }),
           ).rejects.toThrow('requires an IP-literal URL or an allow-listed hostname');
+          expect(lookup).not.toHaveBeenCalled();
         });
       });
 
@@ -784,51 +786,24 @@ describe('security.ts', () => {
         });
       });
 
-      it('blocks an unlisted hostname without a policy by default', async () => {
-        await withoutProxyEnv(async () => {
-          const lookup = vi.fn(mockPublicLookup());
-          await expect(
-            assertBrowserNavigationAllowed({ url: 'https://example.com', lookupFn: lookup as unknown as LookupFn }),
-          ).rejects.toThrow('requires an IP-literal URL or an allow-listed hostname');
-          expect(lookup).not.toHaveBeenCalled();
-        });
-      });
-
-      it('blocks an unlisted hostname under an explicit strict policy by default', async () => {
-        await withoutProxyEnv(async () => {
-          await expect(
-            assertBrowserNavigationAllowed({
-              url: 'https://example.com',
-              lookupFn: mockPublicLookup(),
-              ssrfPolicy: STRICT_POLICY,
-            }),
-          ).rejects.toThrow('requires an IP-literal URL or an allow-listed hostname');
-        });
-      });
-
-      it('blocks a hostname when the policy only lists other hostnames', async () => {
-        await withoutProxyEnv(async () => {
-          await expect(
-            assertBrowserNavigationAllowed({
-              url: 'https://example.com',
-              lookupFn: mockPublicLookup(),
-              ssrfPolicy: { allowedHostnames: ['other.com'] },
-            }),
-          ).rejects.toThrow('requires an IP-literal URL or an allow-listed hostname');
-        });
-      });
-
-      it('allows an unlisted public hostname only with the explicit compatibility opt-out', async () => {
-        await withoutProxyEnv(async () => {
-          await expect(
-            assertBrowserNavigationAllowed({
-              url: 'https://example.com',
-              lookupFn: mockPublicLookup(),
-              ssrfPolicy: { requireAllowlistedHostnames: false },
-            }),
-          ).resolves.toBeUndefined();
-        });
-      });
+      it.each([undefined, STRICT_POLICY, { allowedHostnames: ['other.com'] }, { requireAllowlistedHostnames: false }])(
+        'accepts public DNS and rejects private DNS without the opt-in gate (%j)',
+        async (ssrfPolicy) => {
+          await withoutProxyEnv(async () => {
+            const opts = { url: 'https://example.com', ssrfPolicy };
+            await expect(
+              assertBrowserNavigationAllowed({ ...opts, lookupFn: mockPublicLookup() }),
+            ).resolves.toBeUndefined();
+            await expect(
+              assertBrowserNavigationAllowed({
+                url: 'https://private.example.com',
+                ssrfPolicy,
+                lookupFn: mockPrivateLookup(),
+              }),
+            ).rejects.toThrow('internal/loopback address blocked');
+          });
+        },
+      );
     });
 
     describe('proxy-routed browser fail-close', () => {

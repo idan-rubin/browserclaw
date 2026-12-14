@@ -44,9 +44,12 @@ export async function startChromePipeProxy(
   chromeOutput: Readable,
   requestedPort: number,
   maxQueuedBytes = MAX_PIPE_MESSAGE_BYTES,
+  maxPendingCommands = MAX_PENDING_COMMANDS,
 ): Promise<ChromePipeProxy> {
   if (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 1 || maxQueuedBytes > MAX_PIPE_MESSAGE_BYTES)
     throw new RangeError('Invalid CDP gateway queue limit.');
+  if (!Number.isSafeInteger(maxPendingCommands) || maxPendingCommands < 1 || maxPendingCommands > MAX_PENDING_COMMANDS)
+    throw new RangeError('Invalid CDP gateway command limit.');
   const token = randomBytes(32).toString('hex');
   const rootPath = `/${token}`;
   const versionPath = `${rootPath}/json/version`;
@@ -77,6 +80,7 @@ export async function startChromePipeProxy(
       method?: string;
       requestedSessionId?: string;
       requestedTargetId?: string;
+      relatedPageId?: string | null;
       createsForegroundTarget?: boolean;
       requestedAt: number;
       sessionId?: string;
@@ -84,8 +88,24 @@ export async function startChromePipeProxy(
   >();
 
   const noteActivity = (targetId: string | undefined): void => {
-    if (targetId !== undefined) targetActivity.set(targetId, ++activitySequence);
+    if (targetId === undefined) return;
+    targetActivity.set(targetId, ++activitySequence);
+    // Don't count an explicit activation again when the next tab query observes it.
+    const parent = targetParents.get(targetId);
+    if (parent !== undefined) selectedTabs.set(parent, true);
   };
+  const forgetSession = (sessionId: string): void => {
+    sessionOwners.delete(sessionId);
+    sessionTargets.delete(sessionId);
+    for (const [id, pending] of pendingCommands) if (pending.sessionId === sessionId) pendingCommands.delete(id);
+  };
+
+  const closeForLimit = (limit: string): void => {
+    if (closed) return;
+    console.warn(`[browserclaw] Closing CDP gateway: ${limit} limit exceeded.`);
+    void close();
+  };
+
   const rememberTarget = (info: TargetInfo): void => {
     if (info.type === 'page' && typeof info.parentId === 'string') targetParents.set(info.targetId, info.parentId);
   };
@@ -149,7 +169,7 @@ export async function startChromePipeProxy(
     if (closed || chromeInput.destroyed || !chromeInput.writable) return false;
     const data = Buffer.from(message);
     if (data.length + 1 > maxQueuedBytes - chromeInput.writableLength) {
-      void close();
+      closeForLimit('Chrome input queue');
       return false;
     }
     try {
@@ -166,8 +186,8 @@ export async function startChromePipeProxy(
 
   const pipeCommand = (method: string, params: Record<string, unknown>, timeoutMs = 2000) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
-      if (internalCommands.size + pendingCommands.size >= MAX_PENDING_COMMANDS) {
-        void close();
+      if (internalCommands.size + pendingCommands.size >= maxPendingCommands) {
+        closeForLimit('pending command');
         reject(new Error('CDP gateway command limit reached.'));
         return;
       }
@@ -278,7 +298,7 @@ export async function startChromePipeProxy(
         let command: Record<string, unknown>;
         const message = rawDataBuffer(data);
         if (message.length > maxQueuedBytes - queuedClientBytes) {
-          void close();
+          closeForLimit('client input queue');
           return;
         }
         try {
@@ -304,8 +324,8 @@ export async function startChromePipeProxy(
               sendToClient(client, { id, sessionId, error: { code: -32001, message: 'Unknown CDP session.' } });
               return;
             }
-            if (internalCommands.size + pendingCommands.size >= MAX_PENDING_COMMANDS) {
-              void close();
+            if (internalCommands.size + pendingCommands.size >= maxPendingCommands) {
+              closeForLimit('pending command');
               return;
             }
             const params =
@@ -375,7 +395,7 @@ export async function startChromePipeProxy(
     let queuedBytes = 0;
     for (const connected of clients) queuedBytes += connected.bufferedAmount;
     if (Buffer.byteLength(data) > maxQueuedBytes - queuedBytes) {
-      void close();
+      closeForLimit('client output queue');
       return;
     }
     client.send(data, (error) => {
@@ -417,8 +437,7 @@ export async function startChromePipeProxy(
         pending.method === 'Target.detachFromTarget' &&
         pending.requestedSessionId !== undefined
       ) {
-        sessionOwners.delete(pending.requestedSessionId);
-        sessionTargets.delete(pending.requestedSessionId);
+        forgetSession(pending.requestedSessionId);
       }
       if (parsed.error === undefined) {
         if (pending.method === 'Target.activateTarget') noteActivity(pending.requestedTargetId);
@@ -427,6 +446,12 @@ export async function startChromePipeProxy(
         else if (pending.createsForegroundTarget === true && typeof result?.targetId === 'string')
           noteActivity(result.targetId);
         else if (pending.method === 'Target.getTargets') observeTargets(result?.targetInfos, pending.requestedAt);
+        else if (
+          pending.method === 'Target.autoAttachRelated' &&
+          pending.requestedTargetId !== undefined &&
+          typeof pending.relatedPageId === 'string'
+        )
+          targetParents.set(pending.relatedPageId, pending.requestedTargetId);
         else if (pending.method === 'Target.getTargetInfo') {
           const info = targetInfo(result?.targetInfo);
           if (info) rememberTarget(info);
@@ -456,10 +481,22 @@ export async function startChromePipeProxy(
     if (parsed.method === 'Target.attachedToTarget' && typeof params?.sessionId === 'string') {
       sessionOwners.set(params.sessionId, owner);
       if (info) sessionTargets.set(params.sessionId, info.targetId);
+      // Chromium reports the selected tab's page during autoAttachRelated, often without parentId.
+      if (info?.type === 'page' && info.parentId === undefined && (info.subtype === undefined || info.subtype === '')) {
+        const related = [...pendingCommands.values()].filter(
+          (pending) =>
+            pending.client === owner &&
+            pending.method === 'Target.autoAttachRelated' &&
+            pending.requestedTargetId !== undefined &&
+            selectedTabs.has(pending.requestedTargetId) &&
+            (pending.sessionId ?? clientRoots.get(owner)) === parsed.sessionId,
+        );
+        for (const pending of related)
+          pending.relatedPageId = related.length === 1 && pending.relatedPageId === undefined ? info.targetId : null;
+      }
     }
     if (parsed.method === 'Target.detachedFromTarget' && typeof params?.sessionId === 'string') {
-      sessionOwners.delete(params.sessionId);
-      sessionTargets.delete(params.sessionId);
+      forgetSession(params.sessionId);
     }
     if (parsed.sessionId === clientRoots.get(owner)) delete parsed.sessionId;
     sendToClient(owner, parsed);
@@ -473,8 +510,7 @@ export async function startChromePipeProxy(
       const part = incoming.subarray(start, delimiter < 0 ? incoming.length : delimiter);
       bufferedBytes += part.length;
       if (bufferedBytes > MAX_PIPE_MESSAGE_BYTES) {
-        console.warn('[browserclaw] Chrome CDP pipe message exceeded its size limit.');
-        void close();
+        closeForLimit('Chrome output message size');
         return;
       }
       if (part.length > 0) buffered.push(part);

@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { gzipSync } from 'node:zlib';
 
 import type { Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
@@ -28,7 +29,12 @@ async function launch() {
   }
 }
 
-async function captureNavigation<T>(page: Page, url: string, count: number, capture: () => Promise<T>): Promise<T> {
+async function captureDuring<T>(
+  page: Page,
+  trigger: () => Promise<unknown>,
+  count: number,
+  capture: () => Promise<T>,
+): Promise<T> {
   const waiting = vi.spyOn(page, 'waitForResponse');
   const result = capture();
   try {
@@ -41,11 +47,15 @@ async function captureNavigation<T>(page: Page, url: string, count: number, capt
         { timeout: 3000 },
       ),
     ]);
-    await page.goto(url);
+    await trigger();
     return await result;
   } finally {
     waiting.mockRestore();
   }
+}
+
+async function captureNavigation<T>(page: Page, url: string, count: number, capture: () => Promise<T>): Promise<T> {
+  return await captureDuring(page, () => page.goto(url), count, capture);
 }
 
 it.skipIf(realBrowserExecutable === undefined)(
@@ -64,6 +74,93 @@ it.skipIf(realBrowserExecutable === undefined)(
       );
       expect(request).toMatchObject({ responseBody: 'ready', status: 200 });
       expect(response).toMatchObject({ body: 'ready', status: 200 });
+    } finally {
+      await stop();
+      await site.close();
+    }
+  },
+);
+
+it.skipIf(realBrowserExecutable === undefined)(
+  'captures a measured disk-cache response through both APIs without replaying it',
+  async () => {
+    const { page, stop, cdpUrl, targetId } = await launch();
+    const site = await startTestSite();
+    try {
+      const url = `${site.origin}/cached`;
+      const text = 'cached 🧭 text';
+      const compressed = gzipSync(text);
+      let hits = 0;
+      site.page('/', '<h1>Ready</h1>');
+      site.route('/cached', (_request, response) => {
+        hits++;
+        response
+          .writeHead(200, {
+            'cache-control': 'public, max-age=3600',
+            'content-encoding': 'gzip',
+            'content-length': compressed.length,
+            'content-type': 'text/plain; charset=utf-8',
+          })
+          .end(compressed);
+      });
+      await page.goto(site.origin);
+      const fetchText = () => page.evaluate(async () => (await fetch('/cached')).text());
+      expect(await fetchText()).toBe(text);
+      const observer = await page.context().newCDPSession(page);
+      let diskHit = false;
+      observer.on('Network.responseReceived', ({ response }) => {
+        if (response.url === url) diskHit = response.fromDiskCache === true;
+      });
+      await observer.send('Network.enable');
+      const options = { cdpUrl, targetId, url, timeoutMs: 3000, ssrfPolicy: { dangerouslyAllowPrivateNetwork: true } };
+      const [body, request] = await captureDuring(page, fetchText, 2, () =>
+        Promise.all([responseBodyViaPlaywright({ ...options, maxChars: 9 }), waitForRequestViaPlaywright(options)]),
+      );
+      await observer.detach();
+      expect(diskHit).toBe(true);
+      expect(hits).toBe(1);
+      expect(body).toMatchObject({ status: 200, body: 'cached 🧭', truncated: true });
+      expect(request).toMatchObject({ status: 200, responseBody: text, truncated: false });
+    } finally {
+      await stop();
+      await site.close();
+    }
+  },
+);
+
+it.skipIf(realBrowserExecutable === undefined).each(['GET', 'OPTIONS'])(
+  'captures the requested %s response after a Chromium CORS preflight',
+  async (method) => {
+    const { page, stop, cdpUrl, targetId } = await launch();
+    const site = await startTestSite();
+    try {
+      const url = `${site.crossOrigin}/cors`;
+      const requests: string[] = [];
+      site.page('/', `<script>fetch('${url}', {method: '${method}', headers: {'x-sample': '1'}})</script>`);
+      site.route('/cors', (request, response) => {
+        const preflight = request.headers['access-control-request-method'] !== undefined;
+        requests.push(preflight ? 'preflight' : (request.method ?? ''));
+        response
+          .writeHead(preflight ? 204 : 200, {
+            'access-control-allow-origin': site.origin,
+            'access-control-allow-headers': 'x-sample',
+            'access-control-allow-methods': 'GET, OPTIONS',
+            'content-type': 'text/plain',
+          })
+          .end(preflight ? '' : 'accepted');
+      });
+      const options = { cdpUrl, targetId, url, timeoutMs: 3000, ssrfPolicy: { dangerouslyAllowPrivateNetwork: true } };
+      const [body, request, filtered] = await captureNavigation(page, site.origin, 3, () =>
+        Promise.all([
+          responseBodyViaPlaywright(options),
+          waitForRequestViaPlaywright(options),
+          waitForRequestViaPlaywright({ ...options, method }),
+        ]),
+      );
+      expect(requests).toEqual(['preflight', method]);
+      expect(body).toMatchObject({ status: 200, body: 'accepted' });
+      for (const result of [request, filtered])
+        expect(result).toMatchObject({ method, status: 200, responseBody: 'accepted' });
     } finally {
       await stop();
       await site.close();

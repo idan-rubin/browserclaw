@@ -271,6 +271,18 @@ describe.skipIf(executablePath === undefined)('currentPage returns the tab in fr
     30_000,
   );
 
+  it('keeps the last activation across windows between tab queries', async () => {
+    await bringToFrontOutsideThisHandle(two);
+    await withExternalTab('/window', { newWindow: true }, async (secondWindow) => {
+      expect(await titleInFront()).toBe('other window');
+      await bringToFrontOutsideThisHandle(one);
+      expect(await titleInFront()).toBe('one');
+      await bringToFrontOutsideThisHandle(two);
+      await bringToFrontOutsideThisHandle(secondWindow);
+      expect(await titleInFront()).toBe('other window');
+    });
+  }, 30_000);
+
   it('skips a blank tab in front while another tab exists', async () => {
     await browser.focus(three.id);
     const blank = await browser.open('about:blank');
@@ -280,6 +292,25 @@ describe.skipIf(executablePath === undefined)('currentPage returns the tab in fr
       await browser.close(blank.id);
     }
   }, 30_000);
+
+  it('falls back to a previously selected popup when a blank tab opens', async () => {
+    const app = await browser.open(`${origin}/app`);
+    let popupId: string | undefined;
+    let blank: CrawlPage | undefined;
+    try {
+      const receipt = await app.clickByRole('link', 'Details');
+      popupId = receipt.popups?.[0]?.targetId;
+      expect(popupId).toBeDefined();
+      await expect.poll(async () => (await browser.currentPage()).id).toBe(popupId);
+      blank = await browser.open('about:blank');
+      expect((await browser.currentPage()).id).toBe(popupId);
+    } finally {
+      if (blank) await browser.close(blank.id);
+      if (popupId !== undefined) await browser.close(popupId);
+      await browser.close(app.id);
+    }
+  }, 30_000);
+
   it('renders the original tab between actions after a link opens another tab in front', async () => {
     const app = await browser.open(`${origin}/app`);
     let popup: CrawlPage | undefined;
