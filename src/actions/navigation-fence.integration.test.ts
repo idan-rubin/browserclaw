@@ -92,6 +92,10 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
       const to = targets.get(url.searchParams.get('to') ?? '') ?? '';
       const quiet = url.searchParams.has('quiet') ? '<meta name="referrer" content="no-referrer">' : '';
       switch (url.pathname) {
+        case '/headers':
+          res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': "object-src 'none'" });
+          res.end('<title>Document</title>');
+          return;
         case '/worker.js':
           res.writeHead(200, { 'content-type': 'application/javascript' });
           res.end("self.onmessage = () => postMessage('ready');");
@@ -214,6 +218,14 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
       );
       expect(hits.secret).toBe(0);
     }
+  });
+
+  it('applies the worker policy on document responses and preserves existing policies', async () => {
+    const response = page.waitForResponse(allowed + '/headers');
+    await navigateViaPlaywright({ cdpUrl, url: allowed + '/headers', ssrfPolicy: strict });
+    const headers = (await response).headers()['content-security-policy'];
+    expect(headers).toContain("object-src 'none'");
+    expect(headers).toContain("worker-src 'none'");
   });
 
   it('never sends a redirect hop the policy denies', async () => {

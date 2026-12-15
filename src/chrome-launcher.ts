@@ -1562,7 +1562,14 @@ export function buildChromeLaunchArgs(opts: BuildChromeLaunchArgsOptions): strin
 export async function launchChrome(opts: LaunchOptions = {}, policy?: SsrfPolicy): Promise<RunningChrome> {
   if (!policy || isPrivateNetworkAllowedByPolicy(policy)) return await startChrome(opts);
   const extraArgs = opts.chromeArgs ?? [];
-  if (hasChromeProxyControlArg(extraArgs) || extraArgs.some((arg) => chromeArgName(arg) === '--proxy-bypass-list'))
+  if (
+    hasChromeProxyControlArg(extraArgs) ||
+    extraArgs.some((arg) =>
+      ['--proxy-bypass-list', '--force-webrtc-ip-handling-policy', '--webrtc-ip-handling-policy'].includes(
+        chromeArgName(arg),
+      ),
+    )
+  )
     throw new Error('chromeArgs cannot bypass the browser network policy.');
   const egress = await startBrowserEgress(policy);
   try {

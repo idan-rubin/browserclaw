@@ -31,6 +31,10 @@ interface PausedRequest {
   resourceType?: string;
   networkId?: string;
   redirectedRequestId?: string;
+  responseStatusCode?: number;
+  responseStatusText?: string;
+  responseErrorReason?: string;
+  responseHeaders?: { name: string; value: string }[];
 }
 
 interface TrackedRequest {
@@ -478,11 +482,14 @@ export function createTabFence(
   const protectWorkers = (target: FenceTarget): Promise<unknown> => {
     const installed = workerGuards.get(target);
     if (installed) return installed;
-    const pending = target.send('Page.addScriptToEvaluateOnNewDocument', {
-      worldName: 'browserclaw-worker-policy',
-      runImmediately: true,
-      source: WORKER_POLICY,
-    });
+    const pending = Promise.all([
+      target.send('Network.setBypassServiceWorker', { bypass: true }),
+      target.send('Page.addScriptToEvaluateOnNewDocument', {
+        worldName: 'browserclaw-worker-policy',
+        runImmediately: true,
+        source: WORKER_POLICY,
+      }),
+    ]);
     workerGuards.set(target, pending);
     return pending;
   };
@@ -542,6 +549,11 @@ export function createTabFence(
     };
     await Promise.race([settled, held()]);
   };
+  const continueDocument = (target: FenceTarget, event: PausedRequest) =>
+    settleInterception(target, 'Fetch.continueRequest', {
+      requestId: event.requestId,
+      ...(guardWorkers ? { interceptResponse: true } : {}),
+    });
   const decideStanding = async (
     target: FenceTarget,
     event: PausedRequest,
@@ -557,7 +569,7 @@ export function createTabFence(
     });
     await (
       errorReason === undefined
-        ? settleInterception(target, 'Fetch.continueRequest', { requestId: event.requestId })
+        ? continueDocument(target, event)
         : settleInterception(target, 'Fetch.failRequest', { requestId: event.requestId, errorReason })
     ).catch((error: unknown) => {
       if (states.has(target))
@@ -623,7 +635,7 @@ export function createTabFence(
     };
     const decide = async (event: PausedRequest, remaining: FenceInvocation[]): Promise<void> => {
       if (remaining.length === 0) {
-        await settleInterception(target, 'Fetch.continueRequest', { requestId: event.requestId });
+        await continueDocument(target, event);
         return;
       }
       const [invocation, ...rest] = remaining;
@@ -693,6 +705,28 @@ export function createTabFence(
       });
     };
     const onRequestPaused = (event: PausedRequest): void => {
+      if (event.responseStatusCode !== undefined || event.responseErrorReason !== undefined) {
+        const { requestId, responseStatusCode, responseStatusText, responseHeaders } = event;
+        const response =
+          responseStatusCode === undefined
+            ? settleInterception(target, 'Fetch.continueRequest', { requestId })
+            : settleInterception(target, 'Fetch.continueResponse', {
+                requestId,
+                responseCode: responseStatusCode,
+                responsePhrase: responseStatusText,
+                responseHeaders: [
+                  ...(responseHeaders ?? []),
+                  { name: 'Content-Security-Policy', value: "worker-src 'none'" },
+                ],
+              });
+        void response.catch(async (error: unknown) => {
+          failInvocations(error);
+          await settleInterception(target, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(
+            failInvocations,
+          );
+        });
+        return;
+      }
       if (event.resourceType !== undefined && event.resourceType !== 'Document') {
         const { requestId } = event;
         void admitResource(event.request.url)
@@ -732,7 +766,7 @@ export function createTabFence(
           },
           standing,
           {
-            continue: () => settleInterception(target, 'Fetch.continueRequest', { requestId: event.requestId }),
+            continue: () => continueDocument(target, event),
             stop: async () => {
               await settleInterception(target, 'Fetch.failRequest', {
                 requestId: event.requestId,
