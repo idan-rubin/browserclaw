@@ -1,7 +1,6 @@
-import type { CDPSession, Frame, Page } from 'playwright-core';
+import type { CDPSession, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
-import { FieldWatchHandover } from './field-watch-handover.js';
 import type { AXNode } from './native-tree.js';
 import {
   isSensitiveFieldDescriptor,
@@ -12,16 +11,12 @@ import {
 } from './sensitive-field-values.js';
 
 const guarded = vi.hoisted(() => vi.fn());
-const remembered = vi.hoisted(() =>
-  vi.fn<(page: Page, timeoutMs: number, frames?: ReadonlySet<Frame>) => Promise<void>>(() => Promise.resolve()),
-);
 vi.mock(import('./sensitivity-guard.js'), async (original) => ({
   ...(await original()),
   withPageFieldSensitivity: (_page, _timeout, capture) => {
     guarded();
     return capture();
   },
-  rememberPasswordFields: remembered,
 }));
 
 describe('isSensitiveFieldDescriptor', () => {
@@ -275,149 +270,33 @@ describe('takeRedactedAiSnapshotText', () => {
       }),
     });
 
-  it('samples a page that prints no field content without reading it first', async () => {
-    guarded.mockClear();
-    const read = vi.fn(() => Promise.reject(new Error('The page was read outside its sample')));
-    const frames = Array.from({ length: 10 }, () => ({ parentFrame: () => null, locator: read }));
-    const page = {
-      url: () => 'about:blank',
-      evaluate: read,
-      locator: read,
-      mainFrame: () => frames[0],
-      frames: () => frames,
-      ariaSnapshot: () => Promise.resolve('- heading "Feed"'),
-    } as unknown as Page;
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- heading "Feed"');
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- heading "Feed"');
-    expect(read).not.toHaveBeenCalled();
-    expect(guarded).not.toHaveBeenCalled();
-  });
+  it.each(['- heading "Feed"', '- textbox "Password" [ref=e1]', '- iframe [ref=e2]:\\n  - textbox "Code"'])(
+    'arms the guard before every read of %s',
+    async (text) => {
+      guarded.mockClear();
+      const sample = vi.fn(() => Promise.resolve(text));
+      const page = singleFramePage({ ariaSnapshot: sample });
+      for (let i = 0; i < 2; i++) {
+        expect(await takeRedactedAiSnapshotText(page, 1000)).toBe(text);
+        expect(guarded.mock.invocationCallOrder[i]).toBeLessThan(sample.mock.invocationCallOrder[i]);
+      }
+      expect(sample).toHaveBeenCalledTimes(2);
+      expect(guarded).toHaveBeenCalledTimes(2);
+    },
+  );
 
-  function pageShowingField(count: () => Promise<number>): Page {
-    return singleFramePage({
-      url: () => 'about:blank',
-      ariaSnapshot: () => Promise.resolve('- textbox "Password" [ref=e1]'),
-      locator: () => ({ count }),
+  it('does not take an unobserved sample if arming fails', async () => {
+    const sample = vi.fn(() => Promise.resolve(snapshot));
+    guarded.mockImplementationOnce(() => {
+      throw new Error('Observation unavailable');
     });
-  }
-
-  it.each([
-    ['shows a password field', (): Promise<number> => Promise.resolve(1)],
-    ['cannot be read', (): Promise<number> => Promise.reject(new Error('Frame was detached'))],
-  ])('keeps the password fields of a page that %s, once its sample is taken', async (_name, count) => {
-    guarded.mockClear();
-    remembered.mockClear();
-    const page = pageShowingField(count);
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- textbox "Password" [ref=e1]');
-    expect(remembered.mock.calls.map(([kept, , frames]) => [kept, frames])).toEqual([
-      [page, new Set([page.mainFrame()])],
-    ]);
-    expect(guarded).not.toHaveBeenCalled();
-  });
-
-  it('control: keeps nothing for a page whose fields are not password fields', async () => {
-    remembered.mockClear();
-    await takeRedactedAiSnapshotText(
-      pageShowingField(() => Promise.resolve(0)),
-      1000,
+    await expect(takeRedactedAiSnapshotText(singleFramePage({ ariaSnapshot: sample }), 1000)).rejects.toThrow(
+      'Observation unavailable',
     );
-    expect(remembered).not.toHaveBeenCalled();
+    expect(sample).not.toHaveBeenCalled();
   });
 
-  it('leaves a sample that prints no field value unguarded once the password fields it shows are marked', async () => {
-    guarded.mockClear();
-    remembered.mockClear();
-    const unmarked = [1, 0, 0];
-    const count = vi.fn(() => Promise.resolve(unmarked.shift() ?? 0));
-    const page = pageShowingField(count);
-    for (let i = 0; i < 3; i++) await takeRedactedAiSnapshotText(page, 1000);
-    expect(count).toHaveBeenCalledTimes(3);
-    expect(remembered).toHaveBeenCalledTimes(1);
-    expect(guarded).not.toHaveBeenCalled();
-  });
-
-  function framedPage(text: string, fieldFrame?: number) {
-    const counts: ReturnType<typeof vi.fn<() => Promise<number>>>[] = [];
-    const frames: Frame[] = [];
-    for (let i = 0; i < 4; i++) {
-      const count = vi.fn(() => Promise.resolve(fieldFrame === undefined || fieldFrame === i ? 1 : 0));
-      counts.push(count);
-      frames.push({ parentFrame: () => (i === 0 ? null : frames[0]), locator: () => ({ count }) } as unknown as Frame);
-    }
-    const page = {
-      url: () => 'about:blank',
-      mainFrame: () => frames[0],
-      frames: () => frames,
-      ariaSnapshot: () => Promise.resolve(text),
-    } as unknown as Page;
-    return { page, frames, counts };
-  }
-  const keptFrames = () => remembered.mock.calls.map(([, , frames]) => [...(frames ?? [])]);
-
-  it('checks unguarded frames and keeps only the one containing a password', async () => {
-    remembered.mockClear();
-    const { page, frames, counts } = framedPage(
-      '- heading "News"\n- iframe [ref=f1e4]:\n  - link "Offer" [ref=f2e1]\n- searchbox "Search" [ref=f1e3]',
-      0,
-    );
-    await takeRedactedAiSnapshotText(page, 1000);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
-    expect(keptFrames()).toEqual([[frames[0]]]);
-  });
-
-  it('keeps the password fields of a child frame that shows a field, with the frames above it', async () => {
-    remembered.mockClear();
-    const { page, frames, counts } = framedPage(
-      '- iframe [ref=e2]:\n  - group [ref=f2e3]:\n    - textbox "Password" [ref=f2e4]\n    - textbox "Code" [ref=f2e5]\n- link "Help" [ref=e6]',
-      2,
-    );
-    await takeRedactedAiSnapshotText(page, 1000);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
-    expect(keptFrames()).toEqual([[frames[2], frames[0]]]);
-  });
-
-  it('checks every frame even when a field has no ref', async () => {
-    remembered.mockClear();
-    const { page, frames, counts } = framedPage('- iframe [ref=e2]:\n  - textbox "Password"');
-    await takeRedactedAiSnapshotText(page, 1000);
-    expect(counts.map((count) => count.mock.calls.length)).toEqual([1, 1, 1, 1]);
-    expect(keptFrames()).toEqual([frames]);
-  });
-
-  it('returns the sample and says why when its password fields could not be kept', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    remembered.mockRejectedValueOnce(new Error('Field observation could not start.'));
-    const page = pageShowingField(() => Promise.resolve(1));
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe('- textbox "Password" [ref=e1]');
-    expect(warn.mock.calls.map(([message]) => String(message))).toEqual([
-      '[browserclaw] could not keep a password field masked for later snapshots (Field observation could not start.)',
-    ]);
-    warn.mockRestore();
-  });
-
-  it('guards a page from the sample that prints a field value until a sample prints none', async () => {
-    guarded.mockClear();
-    let text = '- textbox "City" [ref=e1]: Lisbon';
-    const sample = vi.fn(() => Promise.resolve(text));
-    const page = singleFramePage({
-      url: () => 'about:blank',
-      ariaSnapshot: sample,
-      locator: () => ({ locator: () => ({ count: () => Promise.resolve(1) }) }),
-    });
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
-    expect(sample).toHaveBeenCalledTimes(2);
-    expect(guarded).toHaveBeenCalledTimes(1);
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
-    expect(sample).toHaveBeenCalledTimes(3);
-    expect(guarded).toHaveBeenCalledTimes(2);
-    text = '- textbox "City" [ref=e1]';
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe(text);
-    expect(await takeRedactedAiSnapshotText(page, 1000)).toBe(text);
-    expect(sample).toHaveBeenCalledTimes(5);
-    expect(guarded).toHaveBeenCalledTimes(3);
-  });
-
-  it('stops at a cancelled capture whose watch a later attempt can use, without checking its fields', async () => {
+  it('stops at a cancelled capture without checking its fields', async () => {
     const attempt = new AbortController();
     let cancelled = false;
     const main = {
@@ -425,6 +304,7 @@ describe('takeRedactedAiSnapshotText', () => {
       locator: () => ({ locator: () => ({ count: () => Promise.resolve(1) }) }),
     };
     const checked = vi.fn(() => ({
+      locator: () => ({ count: () => Promise.resolve(1) }),
       elementHandles: () =>
         Promise.resolve([{ ownerFrame: () => Promise.resolve(main), dispose: () => Promise.resolve() }]),
     }));
@@ -443,15 +323,13 @@ describe('takeRedactedAiSnapshotText', () => {
     expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
     checked.mockClear();
     cancelled = true;
-    const fieldWatch = new FieldWatchHandover();
-    await expect(takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal, fieldWatch })).rejects.toThrow(
+    await expect(takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal })).rejects.toThrow(
       'A child frame changed during capture.',
     );
-    await fieldWatch.release();
     expect(checked).not.toHaveBeenCalled();
   });
 
-  it('completes a cancelled capture whose watch covers every frame of the page', async () => {
+  it('rejects a cancelled capture even when its watch covers the whole page', async () => {
     const attempt = new AbortController();
     let cancelled = false;
     const page = singleFramePage({
@@ -464,9 +342,9 @@ describe('takeRedactedAiSnapshotText', () => {
     });
     expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
     cancelled = true;
-    const fieldWatch = new FieldWatchHandover();
-    expect(await takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal, fieldWatch })).toContain('Lisbon');
-    await fieldWatch.release();
+    await expect(takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal })).rejects.toThrow(
+      'A child frame changed',
+    );
   });
 
   it('guards the next capture from its start once a cancelled one has printed a field value', async () => {
@@ -484,10 +362,10 @@ describe('takeRedactedAiSnapshotText', () => {
     await expect(takeRedactedAiSnapshotText(page, 1000, { signal: attempt.signal })).rejects.toThrow(
       'A child frame changed during capture.',
     );
-    expect(guarded).not.toHaveBeenCalled();
+    expect(guarded).toHaveBeenCalledTimes(1);
     expect(await takeRedactedAiSnapshotText(page, 1000)).toContain('Lisbon');
     expect(sample).toHaveBeenCalledTimes(2);
-    expect(guarded).toHaveBeenCalledTimes(1);
+    expect(guarded).toHaveBeenCalledTimes(2);
   });
 
   it('keeps only a field positively identified as ordinary', async () => {
@@ -505,24 +383,14 @@ describe('takeRedactedAiSnapshotText', () => {
   });
 
   it.each([
-    ['resolves to no element', (): Promise<number> => Promise.resolve(0), []],
     [
       'fails',
-      (): Promise<number> => Promise.reject(new Error('Execution context was destroyed\nCall log: aria-ref=e2')),
-      ['[browserclaw] masked a field value that could not be checked (Execution context was destroyed)'],
+      (): Promise<number> => Promise.reject(new Error('Field check details')),
+      'Field sensitivity could not be verified',
     ],
-    [
-      'does not answer in time',
-      (): Promise<number> => new Promise<number>(() => undefined),
-      ['[browserclaw] masked a field value that could not be checked (Sensitive field check timed out)'],
-    ],
-  ])('masks every value when the check %s, and says why once', async (_name, count, warnings) => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    expect(await takeRedactedAiSnapshotText(pageAnswering(count), 50)).toBe(
-      '- textbox "Password" [ref=e2]: [redacted]\n- textbox "City" [ref=e4]: [redacted]',
-    );
-    expect(warn.mock.calls.map(([message]) => String(message))).toEqual(warnings);
-    warn.mockRestore();
+    ['times out', (): Promise<number> => new Promise<number>(() => undefined), 'Sensitive field check timed out'],
+  ])('rejects the capture when a field check %s', async (_name, count, message) => {
+    await expect(takeRedactedAiSnapshotText(pageAnswering(count), 50)).rejects.toThrow(message);
   });
 });
 

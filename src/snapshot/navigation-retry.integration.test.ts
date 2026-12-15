@@ -67,8 +67,9 @@ describe.skipIf(executablePath === undefined)('snapshot retry across navigation 
     for (let round = 0; round < 10; round++) {
       await navigateSoon();
       const result = await snapshotAi({ ...localFixture, timeoutMs: 5000 });
-      const landed = result.contentMeta?.sourceUrl === `${base}/b`;
-      expect(result.snapshot).toContain(landed ? '"Landed"' : '"Leaving"');
+      expect(result.contentMeta?.sourceUrl).toBe(new URL(base).origin + '/');
+      const landed = result.snapshot.includes('"Landed"');
+      expect(result.snapshot).toMatch(/"(?:Landed|Leaving)"/);
       expect(result.snapshot).not.toContain(landed ? '"Leaving"' : '"Landed"');
     }
   }, 60_000);

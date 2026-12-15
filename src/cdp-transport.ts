@@ -9,6 +9,7 @@ import { DownloadProgress } from './download-budget.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
 import { dispatchObservation, type Observation } from './observation-source.js';
 import { RESPONSE_BODY_MAX_BYTES } from './response-body.js';
+import { withBrowserArtifacts } from './trace-budget.js';
 import { isLocalWsl2Browser, windowsDownloadPath } from './wsl-downloads.js';
 
 const MAX_DIAGNOSTIC_TARGETS = 3;
@@ -458,7 +459,9 @@ export async function connectOverPinnedCdp(
         );
       });
     }
-    const browser = await chromium.connectOverCDP(transport, { timeout: Math.max(1, deadline - Date.now()) });
+    const browser = await withBrowserArtifacts((artifactsDir) =>
+      chromium.connectOverCDP(transport, { artifactsDir, timeout: Math.max(1, deadline - Date.now()) }),
+    );
     cdpNetworkLogs.set(browser, networkLog);
     popupFence.bind(browser);
     initializing = false;

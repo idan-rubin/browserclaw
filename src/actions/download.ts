@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 
 import type { Page, Download } from 'playwright-core';
 
+import { browserEgress } from '../browser-egress.js';
 import { isCdpUrlProxyRouted } from '../chrome-launcher.js';
 import { currentDownloadBudget } from '../connection-operation.js';
 import {
@@ -188,7 +189,8 @@ function createPageDownloadWaiter(
 
 async function assertDownloadUrlAllowed(download: Download, cdpUrl: string, ssrfPolicy?: SsrfPolicy): Promise<void> {
   let url = download.url();
-  if (ssrfPolicy === undefined) {
+  const egress = browserEgress(cdpUrl);
+  if (ssrfPolicy === undefined || (egress?.defaultPolicy === true && egress.policy === ssrfPolicy)) {
     if (url.startsWith('data:') || url.startsWith('blob:null/')) return;
     if (url.startsWith('blob:http://') || url.startsWith('blob:https://')) url = url.slice('blob:'.length);
   }

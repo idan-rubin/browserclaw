@@ -1,5 +1,5 @@
 // Ported from OpenClaw 2026.11.6: sensitive-field-values.ts, pw-role-snapshot.ts redactAiSnapshotFieldValues.
-import type { CDPSession, Frame, Page } from 'playwright-core';
+import type { CDPSession, Page } from 'playwright-core';
 
 import { takeAiSnapshotText } from '../connection.js';
 
@@ -7,18 +7,11 @@ import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
   SENSITIVE_FIELD_SELECTOR,
-  UNMARKED_SENSITIVE_FIELD_SELECTOR,
   type FieldDescriptor,
 } from './field-descriptor.js';
-import type { FieldWatchHandover } from './field-watch-handover.js';
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
-import {
-  remainingFieldsEmpty,
-  rememberPasswordFields,
-  SnapshotFormChangedError,
-  withPageFieldSensitivity,
-} from './sensitivity-guard.js';
+import { SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
 
 export { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR } from './field-descriptor.js';
 
@@ -51,7 +44,7 @@ export function fieldRedactor(values: ReadonlySet<string>): (text: string) => st
     if (variants.has(text) || variants.has(normalized)) return REDACTED_FIELD_VALUE;
     for (const value of long) {
       if (text.includes(value)) text = text.replaceAll(value, REDACTED_FIELD_VALUE);
-      else if (normalized.includes(value)) return REDACTED_FIELD_VALUE;
+      if (normalized.includes(value) && normalizePrintedText(text).includes(value)) return REDACTED_FIELD_VALUE;
     }
     return text;
   };
@@ -118,6 +111,8 @@ export async function redactSensitiveAXNodeValues(session: CDPSession, nodes: AX
     }
     printed.delete('');
     // A cell or row is named from its content, the value of a field inside it included.
+    if (repeatsPrintedText(axValue(field.name), printed)) field.name = { value: REDACTED_FIELD_VALUE };
+    if (repeatsPrintedText(axValue(field.description), printed)) field.description = { value: REDACTED_FIELD_VALUE };
     for (let node = parents.get(field.nodeId); node && !seen.has(node); node = parents.get(node.nodeId)) {
       seen.add(node);
       if (repeatsPrintedText(axValue(node.name), printed)) node.name = { value: REDACTED_FIELD_VALUE };
@@ -262,7 +257,7 @@ export async function redactAiSnapshotFieldValues(
       for (const line of nested) printed.add(normalizePrintedText(parseSnapshotLine(lines[line])?.name ?? ''));
       printed.delete('');
       // A cell or row is named from its content, the value of a field inside it included.
-      for (let line = parents[index]; line >= 0; line = parents[line])
+      for (let line = index; line >= 0; line = parents[line])
         if (repeatsPrintedText(parseSnapshotLine(lines[line])?.name ?? '', printed)) names.add(line);
     }),
   );
@@ -281,100 +276,33 @@ export async function redactAiSnapshotFieldValues(
 // Selectors are matched outside the page's JavaScript world, so page code cannot change the answer.
 export const ORDINARY_FIELD_SELECTOR = `:not(${SENSITIVE_FIELD_SELECTOR})`;
 
-const fieldFramesByPage = new WeakMap<Page, { url: string; frames: Set<Frame> }>();
-
-async function ordinaryFieldCount(
-  page: Page,
-  ref: string,
-  guarded: ReadonlySet<Frame> | undefined,
-  printed: Set<Frame>,
-): Promise<number> {
-  const field = page.locator(`aria-ref=${ref}`);
-  if (!guarded) {
-    for (const frame of page.frames()) printed.add(frame);
-    return await field.locator(`:scope${ORDINARY_FIELD_SELECTOR}`).count();
-  }
-  if (guarded.size === 0 && page.frames().length === 1) {
-    printed.add(page.mainFrame());
-    return 0;
-  }
-  const handles = await field.elementHandles();
-  try {
-    if (handles.length !== 1) return 0;
-    const owner = await handles[0].ownerFrame();
-    if (!owner) return 0;
-    printed.add(owner);
-    if (!guarded.has(owner)) return 0;
-    // Resolve in the guarded document's own snapshot, including after a node changes documents.
-    return await owner.locator(`:root >> aria-ref=${ref}`).locator(`:scope${ORDINARY_FIELD_SELECTOR}`).count();
-  } finally {
-    await Promise.all(handles.map((handle) => handle.dispose().catch(() => undefined)));
-  }
-}
-
-async function unmarkedPasswordFrames(
-  page: Page,
-  guarded: ReadonlySet<Frame>,
-  timeoutMs: number,
-  selector: string,
-): Promise<Frame[]> {
-  const frames = page.frames().filter((frame) => !guarded.has(frame));
-  if (frames.length === 0) return [];
-  const until = performance.now() + timeoutMs;
-  if (
-    selector === SENSITIVE_FIELD_SELECTOR &&
-    (await remainingFieldsEmpty(page, guarded.has(page.mainFrame()), timeoutMs))
-  )
-    return [];
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      (async () => {
-        const counts = await Promise.allSettled(frames.map(async (frame) => await frame.locator(selector).count()));
-        // A frame that cannot be read may hold one.
-        return frames.filter((_frame, index) => {
-          const count = counts[index];
-          return count.status === 'rejected' || count.value > 0;
-        });
-      })(),
-      new Promise<Frame[]>((resolve) => {
-        timer = setTimeout(
-          () => {
-            resolve(frames);
-          },
-          Math.max(1, until - performance.now()),
-        );
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export async function takeRedactedAiSnapshotText(
   page: Page,
   timeoutMs: number,
-  opts: { boxes?: boolean; signal?: AbortSignal; fieldWatch?: FieldWatchHandover; sensitiveValues?: Set<string> } = {},
+  opts: { boxes?: boolean; signal?: AbortSignal; sensitiveValues?: Set<string> } = {},
 ): Promise<string> {
   const deadline = performance.now() + timeoutMs;
-  const until = Date.now() + timeoutMs;
-  const remaining = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
-  let warned = false;
-  const sample = async (guarded: ReadonlySet<Frame>): Promise<{ text: string; printed?: Set<Frame> }> => {
-    const covered = guarded.size > 0 && page.frames().every((frame) => guarded.has(frame)) ? undefined : guarded;
-    const mainDocumentOnly = covered?.size === 1 && covered.has(page.mainFrame());
-    const printed = new Set<Frame>();
-    let raw: string | undefined;
-    const capture = async (): Promise<string> => {
-      printed.clear();
-      raw = await takeAiSnapshotText(page, remaining(), opts);
-      if (opts.fieldWatch && mainDocumentOnly) opts.signal?.throwIfAborted();
+  const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
+  const values = opts.sensitiveValues ?? new Set<string>();
+  opts.signal?.throwIfAborted();
+  return await withPageFieldSensitivity(
+    page,
+    remaining(),
+    async () => {
+      const raw = await takeAiSnapshotText(page, remaining(), opts);
+      opts.signal?.throwIfAborted();
       return await redactAiSnapshotFieldValues(raw, async (ref) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const ordinary = await Promise.race([
             // Scoped to the referenced element; intersecting with a page-wide locator rescans the document per field.
-            ordinaryFieldCount(page, ref, covered, printed),
+            page
+              .locator('aria-ref=' + ref)
+              .locator(':scope' + ORDINARY_FIELD_SELECTOR)
+              .count()
+              .catch(() => {
+                throw new SnapshotFormChangedError('Field sensitivity could not be verified.');
+              }),
             new Promise<never>((_resolve, reject) => {
               timer = setTimeout(
                 () => {
@@ -385,79 +313,12 @@ export async function takeRedactedAiSnapshotText(
             }),
           ]);
           return ordinary !== 1;
-        } catch (error) {
-          if (!warned)
-            console.warn(
-              `[browserclaw] masked a field value that could not be checked (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
-            );
-          warned = true;
-          return true;
         } finally {
           clearTimeout(timer);
         }
       });
-    };
-    if (guarded.size === 0) return { text: await capture(), printed };
-    const arm = (run: () => Promise<string>) =>
-      withPageFieldSensitivity(page, remaining(), run, covered, opts.sensitiveValues);
-    try {
-      const text = await (opts.fieldWatch
-        ? opts.fieldWatch.capture(page, arm, capture, mainDocumentOnly, until)
-        : arm(capture));
-      return { text, printed };
-    } catch (error) {
-      opts.signal?.throwIfAborted();
-      if (
-        raw === undefined ||
-        !(error instanceof SnapshotFormChangedError) ||
-        (opts.sensitiveValues && !error.valuesCollected)
-      )
-        throw error;
-      console.warn('[browserclaw] masked form values because their capture could not be verified');
-      return { text: await redactAiSnapshotFieldValues(raw, () => Promise.resolve(true)) };
-    }
-  };
-  const known = fieldFramesByPage.get(page);
-  const guarded = new Set(known?.url === page.url() ? page.frames().filter((frame) => known.frames.has(frame)) : []);
-  // A guarded frame's guard keeps its password fields.
-  const marked = async (text: string): Promise<string> => {
-    if (
-      !opts.sensitiveValues &&
-      !text.split('\n').some((line) => VALUE_FIELD_ROLES.has(parseSnapshotLine(line)?.role ?? ''))
-    )
-      return text;
-    const frames = new Set<Frame>();
-    for (const frame of await unmarkedPasswordFrames(
-      page,
-      guarded,
-      remaining(),
-      opts.sensitiveValues ? SENSITIVE_FIELD_SELECTOR : UNMARKED_SENSITIVE_FIELD_SELECTOR,
-    ))
-      for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) frames.add(owner);
-    if (frames.size > 0)
-      await rememberPasswordFields(page, remaining(), frames, opts.sensitiveValues).catch((error: unknown) => {
-        opts.signal?.throwIfAborted();
-        if (opts.sensitiveValues) throw error;
-        console.warn(
-          `[browserclaw] could not keep a password field masked for later snapshots (${error instanceof Error ? error.message.split('\n', 1)[0] : 'error'})`,
-        );
-      });
-    return text;
-  };
-  for (let last = false; ; last = true) {
-    opts.signal?.throwIfAborted();
-    const { text, printed } = await sample(guarded);
-    if (!printed) return await marked(text);
-    const frames = new Set<Frame>();
-    for (const frame of printed)
-      for (let owner: Frame | null = frame; owner; owner = owner.parentFrame()) frames.add(owner);
-    const unguarded = [...frames].filter((frame) => !guarded.has(frame));
-    if (unguarded.length === 0 || last) {
-      if (frames.size > 0) fieldFramesByPage.set(page, { url: page.url(), frames });
-      else fieldFramesByPage.delete(page);
-      return await marked(text);
-    }
-    for (const frame of unguarded) guarded.add(frame);
-    fieldFramesByPage.set(page, { url: page.url(), frames });
-  }
+    },
+    undefined,
+    values,
+  );
 }

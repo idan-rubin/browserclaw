@@ -182,8 +182,14 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
 
   const redirectTo = (target: string): string => route(allowed, '/redirect', target);
 
-  it.each([true, false])('restricts worker creation on managed documents (restricted=%s)', async (restricted) => {
-    await navigateViaPlaywright({ cdpUrl, url: allowed, ssrfPolicy: restricted ? strict : permissive });
+  it.each([
+    { ssrfPolicy: strict, blocked: true },
+    { ssrfPolicy: permissive, blocked: false },
+    { ssrfPolicy: { ...strict, requireAllowlistedHostnames: false }, blocked: true },
+    { ssrfPolicy: { ...strict, blockWorkers: false }, blocked: false },
+    { ssrfPolicy: { ...permissive, blockWorkers: true }, blocked: true },
+  ])('applies the worker policy independently of page navigation ($ssrfPolicy)', async ({ ssrfPolicy, blocked }) => {
+    await navigateViaPlaywright({ cdpUrl, url: allowed, ssrfPolicy });
     const started = await page.evaluate(async () => {
       const run = (url: string) =>
         new Promise<boolean>((resolve) => {
@@ -201,7 +207,13 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
       const blob = URL.createObjectURL(new Blob(["postMessage('ready')"], { type: 'text/javascript' }));
       return Promise.all([run('/worker.js'), run(blob)]);
     });
-    expect(started).toEqual([!restricted, !restricted]);
+    expect(started).toEqual([!blocked, !blocked]);
+    if (!('dangerouslyAllowPrivateNetwork' in ssrfPolicy)) {
+      await expect(navigateViaPlaywright({ cdpUrl, url: `${denied}/secret`, ssrfPolicy })).rejects.toBeInstanceOf(
+        InvalidBrowserNavigationUrlError,
+      );
+      expect(hits.secret).toBe(0);
+    }
   });
 
   it('never sends a redirect hop the policy denies', async () => {

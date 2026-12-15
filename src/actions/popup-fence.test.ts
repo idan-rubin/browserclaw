@@ -43,6 +43,7 @@ function setup(handlers: Partial<Record<string, Handler>> = {}) {
 
 function opener(): PopupOpener & { reportClosedPopup: ReturnType<typeof vi.fn<(error: unknown) => void>> } {
   return {
+    detached: () => false,
     claimers: () => [],
     standingPolicy: () => ({ standingSsrfPolicy: { allowedHostnames: ['localhost'] } }),
     reportClosedPopup: vi.fn<(error: unknown) => void>(),
@@ -326,6 +327,45 @@ describe('createPopupFence', () => {
     expect(tab.reportClosedPopup).toHaveBeenCalledTimes(1);
     fence.delivered('P1');
   });
+
+  it.each([
+    { url: 'http://localhost/next', allowedHostnames: ['localhost'], allowed: true },
+    { url: 'http://localhost/next', allowedHostnames: [], allowed: false },
+    { url: SECRET, allowedHostnames: ['127.0.0.1'], allowed: false },
+  ])(
+    'checks both policies if the opener closes during a request to $url (allowed=$allowed)',
+    async ({ url, allowedHostnames, allowed }) => {
+      const { fence, sent, tab } = await start();
+      let closed = false;
+      tab.detached = () => closed;
+      tab.claimers = () => [
+        {
+          policy: { ssrfPolicy: { allowedHostnames } },
+          inFlight: new Set(),
+          admitsDocuments: () => !closed,
+          isOpen: () => !closed,
+          fail: vi.fn(),
+          assertTargetCurrent: () => {
+            if (closed) throw new Error('opener closed');
+          },
+          handleDocument: async (controls) => {
+            closed = true;
+            await controls.continue();
+          },
+        },
+      ];
+      requestNewTab(fence, 'S-OPENER', url);
+      const held = fence.attach(pageAttach('P1'));
+      paused(fence, 'r1', 'P1', url);
+      await held;
+      await vi.waitFor(() => {
+        expect(sent(allowed ? 'Fetch.continueRequest' : 'Fetch.failRequest', 'r1')).toHaveLength(1);
+      });
+      expect(closed).toBe(true);
+      expect(sent(allowed ? 'Fetch.failRequest' : 'Fetch.continueRequest', 'r1')).toHaveLength(0);
+      fence.delivered('P1');
+    },
+  );
 
   it('counts the same address asked for twice by one session as two tabs, and copies from other sessions as one', async () => {
     const { fence, sent } = await start();

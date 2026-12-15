@@ -5,6 +5,34 @@ import { browserEgress } from './browser-egress.js';
 import { BrowserClaw } from './browser.js';
 
 describe.skipIf(realBrowserExecutable === undefined)('browser network policy', () => {
+  it('delivers the full response when the server closes after a large write', async () => {
+    const site = await startTestSite();
+    const { browser, stop } = await launchScratchBrowser({ ssrfPolicy: { allowedHostnames: ['localhost'] } });
+    try {
+      const body = Buffer.alloc(32 * 1024 * 1024, 97);
+      site.page('/', '<title>Transfer</title>');
+      site.route('/large', (_request, response) => {
+        response.writeHead(200, { 'Content-Length': body.length, Connection: 'close' });
+        response.end(body);
+      });
+      const page = await browser.open(site.crossOrigin);
+      const size = await page.evaluate(`async () => {
+        const reader = (await fetch('/large')).body.getReader();
+        let bytes = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return bytes;
+          bytes += value.length;
+          await new Promise(resolve => setTimeout(resolve, 3));
+        }
+      }`);
+      expect(size).toBe(body.length);
+    } finally {
+      await stop();
+      await site.close();
+    }
+  }, 30000);
+
   it('uses the checked address for pages and worker connections, even with a different Chrome resolver', async () => {
     const site = await startTestSite();
     const { browser, stop } = await launchScratchBrowser({

@@ -95,7 +95,7 @@ describe('assertKnownOptions', () => {
       assertKnownOptions('BrowserClaw.launch', { headless: true, ssrfPolicy: { hostnameAllowList: ['example.com'] } });
     });
     expect(err.message).toBe(
-      'BrowserClaw.launch() got unknown option "ssrfPolicy.hostnameAllowList". Expected ssrfPolicy: { dangerouslyAllowPrivateNetwork?, allowPrivateNetwork?, allowedHostnames?, hostnameAllowlist?, blockedHostnames?, requireAllowlistedHostnames?, allowRfc2544BenchmarkRange?, allowIpv6UniqueLocalRange? }. Details: npx browserclaw help BrowserClaw.launch',
+      'BrowserClaw.launch() got unknown option "ssrfPolicy.hostnameAllowList". Expected ssrfPolicy: { dangerouslyAllowPrivateNetwork?, allowPrivateNetwork?, allowedHostnames?, hostnameAllowlist?, blockedHostnames?, requireAllowlistedHostnames?, blockWorkers?, allowRfc2544BenchmarkRange?, allowIpv6UniqueLocalRange? }. Details: npx browserclaw help BrowserClaw.launch',
     );
   });
 
@@ -123,7 +123,7 @@ describe('assertKnownOptions', () => {
     });
     expect(both.options).toEqual(['headles', 'ssrfPolicy.allowedHostname']);
     expect(both.expected).toMatch(
-      /^BrowserClaw\.launch\(\{ url\?, headless\?, .*allowedOutputRoots\?, maxDownloadBytes\?, maxTotalDownloadBytes\? \}\); ssrfPolicy: \{ /,
+      /^BrowserClaw\.launch\(\{ url\?, headless\?, .*allowedOutputRoots\?, maxDownloadBytes\?, maxTotalDownloadBytes\?, maxTraceDurationMs\?, maxTraceBytes\?, maxTotalTraceBytes\? \}\); ssrfPolicy: \{ /,
     );
     expect(both.message).toContain('Expected: BrowserClaw.launch({ url?, ');
   });
