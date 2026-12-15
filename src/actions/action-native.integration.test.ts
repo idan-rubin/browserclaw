@@ -87,14 +87,21 @@ describe.skipIf(executablePath === undefined)('native action state (real Chromiu
       }),
     );
     await page.goto('https://localhost/embedded');
+    // The PDF frame commits before Chromium finishes building the viewer's shadow tree.
     await expect
-      .poll(() =>
-        page
+      .poll(async () => {
+        const viewer = page
           .frames()
-          .find((frame) => frame.parentFrame()?.url().startsWith('chrome-extension://') === true)
-          ?.url(),
-      )
-      .toBe(documentUrl);
+          .find(
+            (frame) =>
+              frame.url() === documentUrl && frame.parentFrame()?.url().startsWith('chrome-extension://') === true,
+          )
+          ?.parentFrame();
+        return await viewer?.evaluate(
+          () => document.querySelector<HTMLElement & { loadState_: string }>('pdf-viewer')?.loadState_,
+        );
+      })
+      .toBe('success');
     const target = new CrawlPage('test', 'target', { allowedHostnames: ['localhost'] });
     expect((await target.snapshot()).snapshot).toContain('Document preview');
     expect((await target.screenshot()).subarray(1, 4).toString()).toBe('PNG');
