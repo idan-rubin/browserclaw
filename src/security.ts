@@ -1,7 +1,6 @@
-import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookupCb } from 'node:dns';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { lstat, realpath, rename, rm } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { resolve, normalize, dirname, basename, join, sep, relative, isAbsolute as pathIsAbsolute } from 'node:path';
 
@@ -9,13 +8,12 @@ import * as ipaddr from 'ipaddr.js';
 
 import { hasProxyEnvConfigured } from './chrome-launcher.js';
 import {
-  fitFileNameToPortableComponent,
   hasWindowsPathAlias,
   isForeignWindowsShareOrDevicePath,
   pathForWindowsFilesystem,
   resolvePathPreservingWindowsRoot,
-  sanitizeUntrustedFileName,
 } from './file-safety.js';
+import { publishOutput } from './output-publish.js';
 import { assertConfinedFilePath } from './path-confinement.js';
 import { ensureBrowserStagingDirectory, resolveBrowserStagingRoot } from './staging-directory.js';
 import type { SsrfPolicy, PinnedHostname } from './types.js';
@@ -1432,24 +1430,7 @@ export async function resolveStrictExistingPathsWithinRoot(params: {
 // ── Atomic file write utilities ──
 
 /**
- * Build a sibling temp path for atomic writes.
- */
-function buildSiblingTempPath(targetPath: string): string {
-  const id = randomUUID();
-  const prefix = `.browserclaw-output-${id}-`;
-  const suffix = '.part';
-  const safeTail = fitFileNameToPortableComponent({
-    prefix,
-    fileName: sanitizeUntrustedFileName(basename(targetPath), 'output.bin'),
-    suffix,
-  });
-  return join(dirname(targetPath), `${prefix}${safeTail}${suffix}`);
-}
-
-/**
- * Write a file atomically via a sibling temp path.
- * The writeTemp callback should write the content to tempPath.
- * After writeTemp completes, the temp file is renamed to the target path.
+ * Stage a private file and publish it atomically under the allowed root.
  */
 export async function writeViaSiblingTempPath(params: {
   rootDir: string;
@@ -1482,9 +1463,12 @@ export async function writeConfinedOutput(params: Parameters<typeof writeViaSibl
   const requestedTargetPath = resolvePathPreservingWindowsRoot(params.targetPath);
   assertNoAlias(requestedTargetPath);
   assertNoForeignShare(requestedTargetPath);
-  const targetPath = await realpath(pathForWindowsFilesystem(dirname(requestedTargetPath)))
-    .then((realDir) => join(realDir, basename(requestedTargetPath)))
-    .catch(() => requestedTargetPath);
+  const parent = await realpath(pathForWindowsFilesystem(dirname(requestedTargetPath))).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      throw new Error('Target parent is missing or outside the allowed root', { cause: error });
+    throw error;
+  });
+  const targetPath = join(parent, basename(requestedTargetPath));
   assertNoAlias(targetPath);
   assertNoForeignShare(targetPath);
 
@@ -1501,7 +1485,6 @@ export async function writeConfinedOutput(params: Parameters<typeof writeViaSibl
     throw new Error('Target path is outside the allowed root');
   }
 
-  // Re-check for symlink right before write to narrow the TOCTOU window
   try {
     const stat = await lstat(targetPath);
     if (stat.isSymbolicLink()) {
@@ -1511,27 +1494,7 @@ export async function writeConfinedOutput(params: Parameters<typeof writeViaSibl
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
 
-  const assertParent = async (): Promise<void> => {
-    const parent = dirname(targetPath);
-    if ((await realpath(pathForWindowsFilesystem(parent))) !== parent)
-      throw new Error('Unsafe output path: parent changed outside the allowed root.');
-  };
-  const tempPath = buildSiblingTempPath(targetPath);
-  let renameSucceeded = false;
-  try {
-    await assertParent();
-    await params.writeTemp(tempPath);
-    await assertParent();
-    await rename(tempPath, targetPath);
-    renameSucceeded = true;
-  } finally {
-    if (!renameSucceeded)
-      await assertParent()
-        .then(() => rm(tempPath, { force: true }))
-        .catch(() => {
-          console.warn('[browserclaw] could not safely remove temporary output');
-        });
-  }
+  await publishOutput(targetPath, DEFAULT_BROWSER_TMP_DIR, params.writeTemp);
 }
 
 /**

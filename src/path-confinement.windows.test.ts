@@ -1,5 +1,5 @@
 import type * as FsPromises from 'node:fs/promises';
-import { lstat, realpath, rename, rm } from 'node:fs/promises';
+import { lstat, realpath, rm } from 'node:fs/promises';
 import type * as Path from 'node:path';
 import { win32 } from 'node:path';
 
@@ -13,11 +13,15 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof FsPromises>()),
   lstat: vi.fn(),
   realpath: vi.fn(),
-  rename: vi.fn(),
   rm: vi.fn(),
 }));
 
+vi.mock('./output-publish.js', () => ({
+  publishOutput: vi.fn((_target: string, _root: string, write: (path: string) => Promise<void>) => write('temporary')),
+}));
+
 import { pathForWindowsFilesystem } from './file-safety.js';
+import { publishOutput } from './output-publish.js';
 import {
   assertSafeOutputPath,
   resolveConfinedOutputRoot,
@@ -32,7 +36,6 @@ const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
 if (originalPlatform === undefined) throw new Error('process.platform descriptor missing');
 
 beforeEach(() => {
-  vi.mocked(rename).mockResolvedValue(undefined);
   vi.mocked(rm).mockResolvedValue(undefined);
   Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' });
   vi.mocked(realpath).mockImplementation(((value: string) => {
@@ -82,7 +85,7 @@ describe('Windows namespace root filesystem dispatch (platform-mocked)', () => {
     expect(realpath).toHaveBeenCalledExactlyOnceWith(rootDir);
     expect(lstat).not.toHaveBeenCalled();
     expect(writeTemp).not.toHaveBeenCalled();
-    expect(rename).not.toHaveBeenCalled();
+    expect(publishOutput).not.toHaveBeenCalled();
   });
 
   it('keeps writes and lexical paths on the trusted UNC share available (control)', async () => {
@@ -95,7 +98,7 @@ describe('Windows namespace root filesystem dispatch (platform-mocked)', () => {
     const writeTemp = vi.fn().mockResolvedValue(undefined);
     await writeViaSiblingTempPath({ rootDir, targetPath, writeTemp });
     expect(writeTemp).toHaveBeenCalledOnce();
-    expect(rename).toHaveBeenCalledWith(expect.stringContaining('.browserclaw-output-'), targetPath);
+    expect(publishOutput).toHaveBeenCalledWith(targetPath, expect.any(String), writeTemp);
   });
 
   it('keeps canonical spelling of a trusted root alias available to the writer (control)', async () => {
@@ -121,7 +124,7 @@ describe('Windows namespace root filesystem dispatch (platform-mocked)', () => {
     expect(realpath).toHaveBeenCalledWith(rootDir);
     expect(realpath).toHaveBeenCalledWith('C:\\root');
     expect(writeTemp).not.toHaveBeenCalled();
-    expect(rename).not.toHaveBeenCalled();
+    expect(publishOutput).not.toHaveBeenCalled();
   });
 
   it('accepts case-insensitive aliases when canonical resolution identifies the trusted root', async () => {
@@ -130,7 +133,7 @@ describe('Windows namespace root filesystem dispatch (platform-mocked)', () => {
     const writeTemp = vi.fn().mockResolvedValue(undefined);
     await writeViaSiblingTempPath({ rootDir: 'C:\\Root', targetPath: 'C:\\root\\file.txt', writeTemp });
     expect(writeTemp).toHaveBeenCalledOnce();
-    expect(rename).toHaveBeenCalledWith(expect.stringContaining('.browserclaw-output-'), 'C:\\Root\\file.txt');
+    expect(publishOutput).toHaveBeenCalledWith('C:\\Root\\file.txt', expect.any(String), writeTemp);
   });
 
   it.each([
@@ -142,14 +145,14 @@ describe('Windows namespace root filesystem dispatch (platform-mocked)', () => {
     await expect(writeViaSiblingTempPath({ ...paths, writeTemp })).rejects.toThrow('namespace alias');
     expect(writeTemp).not.toHaveBeenCalled();
     expect(realpath).not.toHaveBeenCalled();
-    expect(rename).not.toHaveBeenCalled();
+    expect(publishOutput).not.toHaveBeenCalled();
   });
 
   it.each(['C:\\', '\\\\?\\C:\\'])('publishes an ordinary sibling write below admitted root %s', async (rootDir) => {
     const writeTemp = vi.fn().mockResolvedValue(undefined);
     await writeViaSiblingTempPath({ rootDir, targetPath: 'C:\\file.txt', writeTemp });
     expect(writeTemp).toHaveBeenCalledOnce();
-    expect(rename).toHaveBeenCalledWith(expect.stringContaining('.browserclaw-output-'), 'C:\\file.txt');
+    expect(publishOutput).toHaveBeenCalledWith('C:\\file.txt', expect.any(String), writeTemp);
     expect(realpath).toHaveBeenCalledWith('C:\\');
     expect(realpath).not.toHaveBeenCalledWith('\\\\?\\C:\\');
   });
@@ -161,7 +164,7 @@ describe('Windows namespace root filesystem dispatch (platform-mocked)', () => {
       writeViaSiblingTempPath({ rootDir: 'C:\\root', targetPath: 'C:\\root\\file.txt', writeTemp }),
     ).rejects.toThrow('namespace alias');
     expect(writeTemp).not.toHaveBeenCalled();
-    expect(rename).not.toHaveBeenCalled();
+    expect(publishOutput).not.toHaveBeenCalled();
   });
   it('adapts admitted namespace roots without changing ordinary or child paths', () => {
     expect(pathForWindowsFilesystem('\\\\?\\C:\\')).toBe('C:\\');
