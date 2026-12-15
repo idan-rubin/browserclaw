@@ -31,7 +31,10 @@ const archLayout = process.arch === 'arm64' ? 'chrome-linux-arm64' : 'chrome-lin
 const localBrowser = path.join(localCache, 'chromium-999', archLayout, 'chrome');
 const fallbackBrowser = path.join(fallbackCache, 'chromium-999', 'chrome-linux', 'chrome');
 const expected = mode === 'local' ? localBrowser : fallbackBrowser;
-const profile = '/__browserclaw_package_smoke__/profile';
+const profile = fs.mkdtempSync(path.join(process.cwd(), 'profile-'));
+fs.mkdirSync(path.join(profile, 'Default'));
+fs.writeFileSync(path.join(profile, 'Local State'), '{}');
+fs.writeFileSync(path.join(profile, 'Default', 'Preferences'), '{}');
 const attempted = [];
 Object.defineProperty(process, 'platform', { configurable: true, value: 'linux' });
 process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
@@ -46,8 +49,6 @@ fs.statSync = (file) => {
 fs.accessSync = (file) => {
   if (file !== expected && file !== fallbackBrowser) throw new Error('EACCES');
 };
-fs.mkdirSync = () => undefined;
-fs.openSync = () => { throw new Error('Profile writes disabled in package discovery probe'); };
 childProcess.execFileSync = () => { throw new Error('No system browser installed'); };
 childProcess.spawn = (executable) => {
   attempted.push(executable);
@@ -70,6 +71,8 @@ net.createServer = () => Object.assign(new EventEmitter(), {
 syncBuiltinESMExports();
 await assert.rejects(library.BrowserClaw.launch({ cdpPort: 12345, userDataDir: profile }), /package-discovery-probe-stopped-before-spawn/);
 assert.deepEqual(attempted, [expected]);
+const prefs = JSON.parse(fs.readFileSync(path.join(profile, 'Default', 'Preferences'), 'utf8'));
+assert.equal(prefs.webrtc.ip_handling_policy, 'disable_non_proxied_udp');
 assert.equal(listening.size, 0, 'Launch failure left a server listening');
 process.stdout.write(JSON.stringify({ mode, selected: attempted[0] }));
 `;
@@ -90,5 +93,5 @@ try {
   }
   console.log('Built ESM and CJS package-local Chromium discovery passed (4 checks).');
 } finally {
-  fs.rmdirSync(callerDirectory);
+  fs.rmSync(callerDirectory, { recursive: true, force: true });
 }
