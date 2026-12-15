@@ -113,9 +113,11 @@ CDP HTTP and WebSocket connections use direct sockets with the validated DNS loo
 
 **Network changes in 0.23.** By default, `launch()` starts a loopback SOCKS5 listener for the lifetime of Chrome. It validates the hostname and DNS answers, then connects using the approved addresses. The policy covers HTTP, HTTPS and WebSocket connections from all tabs and workers, including traffic outside page interception. Chrome cannot widen that policy for a single tab. The listener accepts local connections without authentication and applies the same destination restrictions to every client. Run on a trusted host or in an isolated network namespace. Chrome proxy overrides in `chromeArgs` are rejected while this policy is active. Enabling private-network access disables this listener.
 
+Managed launches disable non-proxied WebRTC UDP. WebRTC is unsupported under the navigation policy unless the host enforces equivalent network restrictions. BrowserClaw cannot change the startup flags of a browser it connects to.
+
 For an existing browser, `connect()` cannot control DNS. It defaults to `ssrfPolicy.requireAllowlistedHostnames: true`. Use public IP literals or list trusted domains in `hostnameAllowlist`, including the CDP host and domains needed for redirects and assets. The filter grants no private-network access. For loopback or private CDP with an explicit filter, include the CDP host in `allowedHostnames` as well. That exemption also applies to page navigation. Use `requireAllowlistedHostnames: false` only if external network controls prevent DNS rebinding. Enabling private-network access also disables this hostname requirement.
 
-**Web workers.** By default, `launch()` allows workers and checks their connections through the launch proxy. On a restricted `connect()` session, BrowserClaw adds `worker-src 'none'` to managed HTML documents. This can break maps, PDF viewers and editors. Setting `requireAllowlistedHostnames: false` alone still blocks workers.
+**Web workers.** By default, `launch()` allows workers and checks their connections through the launch proxy. On a restricted `connect()` session, BrowserClaw bypasses service workers for managed requests and adds a separate `worker-src 'none'` policy to document responses before scripts run. Existing content security policies still apply. This can break maps, PDF viewers and editors. Setting `requireAllowlistedHostnames: false` alone still blocks workers.
 
 Set `ssrfPolicy.blockWorkers` to `false` to allow workers without enabling private-network access for pages. Worker requests in an external browser are outside page interception, so use this setting only with independent network controls. Set it to `true` to block new workers even when private-network access is enabled. Use a new tab when changing the setting. Existing document policies, workers and connections can remain active.
 
@@ -234,6 +236,8 @@ try {
 `StaleRefError.reason` tells you what happened: `removed` (the element left the page), `document-replaced` (the page or its frame navigated or reloaded), `frame-detached` (its iframe was removed), `expired` (a later snapshot no longer lists it), `unknown` (never issued, or forgotten).
 
 ## Snapshot (Core Feature)
+
+`maxChars` controls how much text you receive. BrowserClaw stops a capture if an intermediate tree, text or metadata collection exceeds 20,000 entries or 2 MiB of text. All stages and navigation attempts share a budget of 50,000 entries and 8 MiB of text. Structured browser responses over 8 MiB are rejected before parsing. Images, PDFs and response bodies have separate limits. A browser protocol message over 32 MiB can close the connection. A navigation retry keeps the sensitive values from the first document.
 
 Here's a real snapshot of a signup page — the exact text the model reads (trimmed to the interactive rows), with the `[ref=eN]` markers it points back at:
 
@@ -354,6 +358,8 @@ await page.fill([
   { ref: 'e6', type: 'checkbox', value: true },
 ]);
 ```
+
+Before entering text, BrowserClaw pins the field and checks sensitivity in an isolated browser context. If it cannot verify the field, the action fails before entering text.
 
 `type()` and the text fields of `fill()` read the field back after filling. When the page rejects the text (the field stays empty, keeps its old value or appends), browserclaw retries once with a real click and key presses, then throws `FieldValueRejectedError`; a `maxlength` cut is reported at once. Messages give lengths, never the text.
 
@@ -527,6 +533,8 @@ const { buffer, labels, skipped } = await page.screenshotWithLabels(['e1', 'e2',
 
 In headed Chrome, screenshots capture background tabs while the user's active tab keeps focus. In detected headless Chrome, screenshots activate the target tab to render it.
 
+Screenshots are limited to 16,384 pixels per side, 16,777,216 pixels total and 16 MiB of PNG or JPEG data. These limits include device scaling. For a large page, capture the viewport or an individual element.
+
 Screenshots and PDFs tolerate ads and other allowed child frames refreshing. If the main document navigates during capture, they discard the result and raise `NavigationRaceError`. You can retry on the new document. Both `screenshot()` and `pdf()` return a `Buffer`. Write to file with `fs.writeFileSync('out.png', screenshot)`.
 
 ### Trace Recording
@@ -596,6 +604,8 @@ Without a selector, `text()` tries the first `article`, then the first `main`, u
 
 ## Activity Monitoring
 
+The request history and in-flight request list each retain up to 1 MiB of request text per page. The oldest entries expire first. URLs over 8 KiB appear as `[URL exceeds limit]` and cannot be matched for response body capture.
+
 Console messages, errors, and network requests are buffered automatically. BrowserClaw checks their source documents against the current navigation policy when you read them, even after a frame closes. For browser diagnostics without a request ID, every document in the reporting session must be allowed. Entries with blocked or unknown sources are omitted. The same rule applies to dialogs in action receipts. Clearing a buffer removes all its entries.
 
 ```typescript
@@ -627,6 +637,8 @@ await page.storageGet('local', undefined, { timeoutMs: 15000 }); // storage call
 ```
 
 ## Downloads
+
+Downloads and trace archives are staged privately. BrowserClaw uses a short-lived Node process to publish the file in the verified destination directory. A directory change during staging prevents publication.
 
 BrowserClaw cancels downloads with no active waiter or navigation capture and removes their temporary files. Arm `waitForDownload()` before triggering a download, or use `download()`. This also applies to other tabs in the same observed browser context.
 
