@@ -208,6 +208,67 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     for (const text of [heading, button, total]) expect(nodes.some((node) => node.name === text)).toBe(true);
   });
 
+  it.each(['insertText', 'press', 'keyDown', 'batch', 'nested batch'] as const)(
+    'remembers focused fields before %s without an earlier snapshot',
+    async (action) => {
+      const target = new CrawlPage('test', 'target');
+      const text = action === 'press' || action === 'keyDown' ? 'Q' : SECRET;
+      const kind = action === 'insertText' ? 'type="password"' : 'autocomplete="one-time-code"';
+      await page.setContent(
+        `<input ${kind} aria-label="Token" oninput="this.type='text'; this.removeAttribute('autocomplete'); this.removeAttribute('data-bc-password')"><button>Next</button>`,
+      );
+      await page.locator('input').focus();
+      if (action === 'insertText') await target.insertText(text);
+      else if (action === 'press') await target.press(text);
+      else if (action === 'keyDown') {
+        await target.keyDown(text);
+        await target.keyUp(text);
+      } else {
+        const entry = { kind: 'insertText', text } as const;
+        const result = await target.batch([action === 'batch' ? entry : { kind: 'batch', actions: [entry] }]);
+        expect(result.results[0].ok).toBe(true);
+      }
+      expect(await page.locator('input').inputValue()).toBe(text);
+      for (const capture of Object.values(captures)) {
+        const output = await capture();
+        expect(output).not.toContain(text);
+        expect(output).toContain('[redacted]');
+        expect(output).toContain('Next');
+      }
+    },
+    15000,
+  );
+
+  it.each([false, true])('masks short codes inside field IDs with locators=%s', async (locators) => {
+    const digits = '784629';
+    await page.setContent(
+      '<input autocomplete="cc-csc" id="cvv-492" value="492" aria-label="Card code">' +
+        Array.from(digits)
+          .map((digit) => `<input autocomplete="one-time-code" value="${digit}" id="digit-${digit}">`)
+          .join('') +
+        '<button id="order-492">Next</button>',
+    );
+    for (const result of [
+      await snapshotAi({ cdpUrl: 'test', options: { locators } }),
+      await snapshotRole({ cdpUrl: 'test' }),
+      await snapshotAria({ cdpUrl: 'test' }),
+    ]) {
+      const output = JSON.stringify(result);
+      expect(output).not.toContain('cvv-492');
+      expect(output).not.toMatch(/digit-[0-9]/);
+      expect(output).not.toContain(digits);
+      expect(output).toContain('Next');
+    }
+    const field = page.locator('input').first();
+    await field.evaluate((node) => {
+      node.removeAttribute('autocomplete');
+      node.removeAttribute('data-bc-password');
+    });
+    const next = await snapshotAi({ cdpUrl: 'test', options: { locators } });
+    expect(JSON.stringify(next)).not.toContain('cvv-492');
+    expect(JSON.stringify(next)).toContain('order-492');
+  });
+
   it('keeps an OTP entered before the first snapshot masked', async () => {
     await page.setContent(
       `<input autocomplete="one-time-code" oninput="this.removeAttribute('autocomplete'); this.removeAttribute('data-bc-password')">`,

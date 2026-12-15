@@ -1,5 +1,8 @@
+import type { Page } from 'playwright-core';
+
 import { getPageForTargetId, ensurePageState } from '../connection.js';
 import { resolveBoundedDelayMs } from '../ref-resolver.js';
+import { withPageFieldSensitivity } from '../snapshot/sensitivity-guard.js';
 import type { ActionReceipt, SsrfPolicy } from '../types.js';
 
 import { runGuardedInput } from './guarded-input.js';
@@ -19,6 +22,34 @@ function requireKey(key: string): string {
   return trimmed;
 }
 
+const NON_TEXT_KEYS = new Set([
+  'Alt',
+  'Control',
+  'ControlOrMeta',
+  'Meta',
+  'Shift',
+  'Escape',
+  'Tab',
+  'Enter',
+  'Backspace',
+  'Delete',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'Home',
+  'End',
+  'PageDown',
+  'PageUp',
+]);
+
+async function prepareKeyboardEntry(page: Page, signal?: AbortSignal, key?: string): Promise<void> {
+  if (key !== undefined && NON_TEXT_KEYS.has(key)) return;
+  // Any frame can hold focus. Finish recording field identities before input handlers run.
+  await withPageFieldSensitivity(page, 5000, () => Promise.resolve(), { kind: 'keyboard' });
+  signal?.throwIfAborted();
+}
+
 /** Paste text into the currently focused editable control. */
 export async function insertTextViaPlaywright(
   opts: KeyboardOptions & {
@@ -28,7 +59,10 @@ export async function insertTextViaPlaywright(
   opts.signal?.throwIfAborted();
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  return await runGuardedInput(page, opts, () => page.keyboard.insertText(opts.text));
+  return await runGuardedInput(page, opts, async () => {
+    await prepareKeyboardEntry(page, opts.signal);
+    await page.keyboard.insertText(opts.text);
+  });
 }
 
 export async function pressKeyViaPlaywright(
@@ -43,6 +77,7 @@ export async function pressKeyViaPlaywright(
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
   return await runGuardedInput(page, { ...opts, fileChooser: 'press' }, async () => {
+    await prepareKeyboardEntry(page, opts.signal, key);
     await page.keyboard.press(key, { delay });
   });
 }
@@ -58,7 +93,16 @@ export async function keyTransitionViaPlaywright(
   const key = requireKey(opts.key);
   const page = await getPageForTargetId(opts);
   ensurePageState(page);
-  return await runGuardedInput(page, { ...opts, fileChooser: opts.direction === 'down' ? 'keyDown' : 'keyUp' }, () =>
-    opts.direction === 'down' ? page.keyboard.down(key) : page.keyboard.up(key),
+  return await runGuardedInput(
+    page,
+    { ...opts, fileChooser: opts.direction === 'down' ? 'keyDown' : 'keyUp' },
+    async () => {
+      if (opts.direction === 'up') {
+        await page.keyboard.up(key);
+        return;
+      }
+      await prepareKeyboardEntry(page, opts.signal, key);
+      await page.keyboard.down(key);
+    },
   );
 }

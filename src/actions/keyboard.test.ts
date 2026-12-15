@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { insertTextViaPlaywright, pressKeyViaPlaywright } from './keyboard.js';
 
-const mocks = vi.hoisted(() => ({ getPage: vi.fn(), guard: vi.fn(), insert: vi.fn() }));
+const mocks = vi.hoisted(() => ({ getPage: vi.fn(), guard: vi.fn(), insert: vi.fn(), classify: vi.fn() }));
+vi.mock('../snapshot/sensitivity-guard.js', () => ({ withPageFieldSensitivity: mocks.classify }));
 vi.mock('../connection.js', () => ({ getPageForTargetId: mocks.getPage, ensurePageState: vi.fn() }));
 vi.mock('./navigation.js', () => ({ assertInteractionNavigationCompletedSafely: mocks.guard }));
 
@@ -16,9 +17,16 @@ describe('insert focused text', () => {
   it('pastes through the navigation guard with the caller policy and CDP URL', async () => {
     const options = { cdpUrl: 'http://localhost:9222', targetId: 'tab', text: 'pasted text', ssrfPolicy: {} };
     await insertTextViaPlaywright(options);
+    expect(mocks.classify.mock.invocationCallOrder[0]).toBeLessThan(mocks.insert.mock.invocationCallOrder[0]);
     expect(mocks.insert).toHaveBeenCalledWith('pasted text');
     expect(mocks.guard).toHaveBeenCalledWith(expect.objectContaining(options));
   });
+  it('stops before input if the focused document cannot be classified', async () => {
+    mocks.classify.mockRejectedValueOnce(new Error('Unavailable'));
+    await expect(insertTextViaPlaywright({ cdpUrl: 'local', text: 'sample' })).rejects.toThrow('Unavailable');
+    expect(mocks.insert).not.toHaveBeenCalled();
+  });
+
   it('preserves operational errors instead of suggesting a focus change', async () => {
     const failure = new Error('Target page, context or browser has been closed');
     mocks.insert.mockRejectedValue(failure);
@@ -40,6 +48,7 @@ describe('key press delay', () => {
     mocks.getPage.mockResolvedValue({ url: () => 'about:blank', keyboard: { press } });
     await pressKeyViaPlaywright({ cdpUrl: 'local', key: 'Enter', delayMs: 5000 });
     expect(press).toHaveBeenCalledWith('Enter', { delay: 5000 });
+    expect(mocks.classify).not.toHaveBeenCalled();
   });
 });
 

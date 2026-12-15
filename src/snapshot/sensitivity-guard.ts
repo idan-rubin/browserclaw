@@ -122,7 +122,7 @@ function frameDocuments(tree: FrameTree, documents = new Map<string, string>()):
   return documents;
 }
 
-const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, expectedRoots, closedRoots, sharedDocuments, readValues, entering, ...nodes) {
+const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, expectedRoots, closedRoots, sharedDocuments, readValues, purpose, ...nodes) {
   const select = (root, selector) => (root.nodeType === 1 ? Element : root.nodeType === 9 ? Document : DocumentFragment)
     .prototype.querySelectorAll.call(root, selector);
   const roots = [document, ...nodes.slice(0, closedRoots)];
@@ -137,7 +137,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
       }
     }
   }
-  if (entering ? roots.length < expectedRoots : roots.length !== expectedRoots) return null;
+  if (purpose === 'entry' ? roots.length < expectedRoots : roots.length !== expectedRoots) return null;
   if (sharedDocuments > 1) {
     const content = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument').get;
     for (const root of roots) {
@@ -149,6 +149,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
     }
     if (roots.length !== sharedDocuments) return false;
   }
+  const focused = purpose === 'keyboard' ? roots.map(root => root.activeElement) : undefined;
   let sensitivityChanged = false;
   let elementsAdded = false;
   const detached = new Set();
@@ -203,7 +204,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
         if (value) {
           values.add(value);
           if (value.length < 4) {
-            const own = [field.getAttribute('aria-label'), field.getAttribute('aria-description'),
+            const own = [field.getAttribute('id'), field.getAttribute('aria-label'), field.getAttribute('aria-description'),
               field.getAttribute('title'), field.getAttribute('placeholder')];
             for (const label of field.labels || []) own.push(label.textContent);
             for (const attr of ['aria-labelledby', 'aria-describedby']) {
@@ -268,6 +269,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
     fresh,
     finish() {
       clearTimeout(timer);
+      if (focused && roots.some((root, index) => root.activeElement !== focused[index])) sensitivityChanged = true;
       inspect(observer.takeRecords());
       observer.disconnect();
       if (readValues) collect();
@@ -347,8 +349,9 @@ async function observeFieldSensitivity<T>(
   mainDocumentOnly = false,
   values?: Set<string>,
   reportCoverage?: (count: number) => void,
-  entering = false,
+  purpose: 'entry' | 'keyboard' | 'snapshot' = 'snapshot',
 ): Promise<T> {
+  const entering = purpose === 'entry';
   // Flush prior DOM events before consulting the cached document.
   if (cache) await session.send('DOM.enable');
   const group = 'browserclaw-field-observers';
@@ -357,7 +360,7 @@ async function observeFieldSensitivity<T>(
   const invalidate = () => {
     state.treeChanged = true;
   };
-  // Only snapshots depend on the complete tree. Entry observes the already pinned field.
+  // Targeted entry already pins its field. Keyboard entry and snapshots need the complete tree.
   const onShadowRoot = ({ root }: { root: { shadowRootType?: string } }) => {
     if (!entering && root.shadowRootType !== 'user-agent') invalidate();
   };
@@ -492,7 +495,7 @@ async function observeFieldSensitivity<T>(
           { value: closedRoots.length },
           { value: shared ? rootsByFrame.size : 1 },
           { value: values !== undefined },
-          { value: entering },
+          { value: purpose },
           ...closedRoots,
           ...known.flat(),
         ],
@@ -562,7 +565,10 @@ export async function withPageFieldSensitivity<T>(
   page: Page,
   timeoutMs: number,
   capture: () => Promise<T>,
-  options: { kind: 'entry'; covered?: ReadonlySet<Frame> } | { kind: 'snapshot'; values?: Set<string> } = {
+  options:
+    | { kind: 'entry'; covered?: ReadonlySet<Frame> }
+    | { kind: 'keyboard' }
+    | { kind: 'snapshot'; values?: Set<string> } = {
     kind: 'snapshot',
   },
 ): Promise<T> {
@@ -599,7 +605,7 @@ export async function withPageFieldSensitivity<T>(
           (count) => {
             coveredDocuments += count;
           },
-          options.kind === 'entry',
+          options.kind,
         );
       const check =
         frame === page.mainFrame()
@@ -614,7 +620,7 @@ export async function withPageFieldSensitivity<T>(
   };
   page.on('frameattached', onFrameChanged);
   page.on('framedetached', onFrameChanged);
-  if (covered) page.on('framenavigated', onFrameChanged);
+  if (options.kind !== 'snapshot') page.on('framenavigated', onFrameChanged);
   try {
     // Limit simultaneous deep DOM reads while arming every renderer before the shared capture.
     const main = page.mainFrame();
@@ -637,6 +643,6 @@ export async function withPageFieldSensitivity<T>(
     await Promise.allSettled(checks);
     page.off('frameattached', onFrameChanged);
     page.off('framedetached', onFrameChanged);
-    if (covered) page.off('framenavigated', onFrameChanged);
+    if (options.kind !== 'snapshot') page.off('framenavigated', onFrameChanged);
   }
 }
