@@ -209,7 +209,7 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
     });
     expect(started).toEqual([!blocked, !blocked]);
     if (!('dangerouslyAllowPrivateNetwork' in ssrfPolicy)) {
-      await expect(navigateViaPlaywright({ cdpUrl, url: denied, ssrfPolicy })).rejects.toBeInstanceOf(
+      await expect(navigateViaPlaywright({ cdpUrl, url: `${denied}/secret`, ssrfPolicy })).rejects.toBeInstanceOf(
         InvalidBrowserNavigationUrlError,
       );
       expect(hits.secret).toBe(0);

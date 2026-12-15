@@ -194,6 +194,18 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     expect(tabs).toHaveLength(1);
     return tabs[0];
   };
+  const loadedTab = async (before: Set<string>, path: string) => {
+    const page = await vi.waitFor(
+      async () => {
+        const tab = await onlyNewTab(before);
+        expect(tab.url).toBe(`${allowed}${path}`);
+        return browser.page(tab.targetId);
+      },
+      { timeout: 5000 },
+    );
+    await page.waitFor({ loadState: 'load', timeoutMs: 5000 });
+    return page;
+  };
 
   const openTab = async (html: string, policy: SsrfPolicy = strict): Promise<CrawlPage> => {
     const path = `/case-${String(pages.size)}`;
@@ -416,10 +428,8 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     const page = await openTab(button(`window.open('/framehost')`));
     const before = await tabIds();
     await page.clickBySelector('#t');
-    await sleep(800);
-    const opened = await onlyNewTab(before);
-    expect(opened.url).toBe(`${allowed}/framehost`);
-    const { snapshot } = await browser.page(opened.targetId).snapshot();
+    const opened = await loadedTab(before, '/framehost');
+    const { snapshot } = await opened.snapshot();
     expect(snapshot).toContain('host');
     expect(snapshot).not.toContain('internal admin');
     expect(secretHits()).toEqual([]);
@@ -429,10 +439,9 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     const page = await openTab(link('/framehost'));
     const before = await tabIds();
     await ctrlClick(page);
-    await sleep(800);
-    const opened = await onlyNewTab(before);
-    expect(opened.url).toBe(`${allowed}/framehost`);
-    const { snapshot } = await browser.page(opened.targetId).snapshot();
+    const opened = await loadedTab(before, '/framehost');
+    const { snapshot } = await opened.snapshot();
+    expect(snapshot).toContain('host');
     expect(snapshot).not.toContain('internal admin');
     expect(secretHits()).toEqual([]);
   });
@@ -442,10 +451,8 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     await page.evaluate('() => window.workerReady');
     const before = await tabIds();
     await actOrRefused(page, ctrlClick);
-    await sleep(800);
-    const opened = await onlyNewTab(before);
-    expect(opened.url).toBe(`${allowed}/sw/frame`);
-    const { snapshot } = await browser.page(opened.targetId).snapshot();
+    const opened = await loadedTab(before, '/sw/frame');
+    const { snapshot } = await opened.snapshot();
     expect(snapshot).toContain('worker page');
     expect(snapshot).not.toContain('internal admin');
     expect(secretHits()).toEqual([]);
@@ -483,13 +490,7 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     const page = await openTab(button(`window.open('/self-closing')`));
     const first = await tabIds();
     await page.clickBySelector('#t');
-    const popup = await vi.waitFor(async () => {
-      const found = (await newTabs(first)).find((tab) => tab.url === `${allowed}/self-closing`);
-      expect(found).toBeDefined();
-      return found?.targetId ?? '';
-    });
-    const popupPage = browser.page(popup);
-    await popupPage.waitFor({ loadState: 'load', timeoutMs: 5000 });
+    const popupPage = await loadedTab(first, '/self-closing');
     await browser.close(page.id);
     const before = await tabIds();
     const outcome = await popupPage.clickBySelector('#t').then(
@@ -497,16 +498,13 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
       (failure: unknown) => failure,
     );
     if (outcome !== undefined) expect(outcome).toBeInstanceOf(Error);
-    const opened = await vi.waitFor(
+    const opened = await loadedTab(before, '/framehost');
+    await vi.waitFor(
       async () => {
-        expect((await tabIds()).has(popup)).toBe(false);
-        const tab = await onlyNewTab(before);
-        expect(tab.url).toBe(`${allowed}/framehost`);
-        return browser.page(tab.targetId);
+        expect((await tabIds()).has(popupPage.id)).toBe(false);
       },
       { timeout: 5000 },
     );
-    await opened.waitFor({ loadState: 'load', timeoutMs: 5000 });
     const { snapshot } = await opened.snapshot();
     expect(snapshot).toContain('host');
     expect(snapshot).not.toContain('internal admin');
@@ -637,12 +635,14 @@ describe.skipIf(executablePath === undefined)('tabs a page opens (real Chromium)
     const before = await tabIds();
     const other = await connectRawCdp(browser.url);
     try {
-      await other.send('Target.createTarget', { url: `${denied}/secret-usertab` });
-      await vi.waitFor(() => {
-        expect(secretHits()).toEqual(['GET /secret-usertab']);
-      });
-      await sleep(500);
-      expect((await newTabs(before)).map(({ title, url }) => ({ title, url }))).toEqual([{ title: '', url: '' }]);
+      const { targetId } = await other.send('Target.createTarget', { url: `${denied}/secret-usertab` });
+      await vi.waitFor(
+        async () => {
+          expect(secretHits()).toEqual(['GET /secret-usertab']);
+          expect(await onlyNewTab(before)).toMatchObject({ targetId, title: '', url: '' });
+        },
+        { timeout: 5000 },
+      );
     } finally {
       other.close();
     }
