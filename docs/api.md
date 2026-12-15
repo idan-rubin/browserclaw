@@ -237,7 +237,7 @@ try {
 
 ## Snapshot (Core Feature)
 
-`maxChars` controls how much text you receive. BrowserClaw stops a capture if an intermediate tree, text or metadata collection exceeds 20,000 entries or 2 MiB of text. All stages and navigation attempts share a budget of 50,000 entries and 8 MiB of text. Structured browser responses over 8 MiB are rejected before parsing. Images, PDFs and response bodies have separate limits. A browser protocol message over 32 MiB can close the connection. A navigation retry keeps the sensitive values from the first document.
+`maxChars` controls how much text you receive. BrowserClaw stops a capture if an intermediate tree, text or metadata collection exceeds 20,000 entries or 2 MiB of text. All stages and navigation attempts share a budget of 50,000 entries and 8 MiB of text. Structured browser responses over 8 MiB are rejected before parsing. Images, PDFs and response bodies have separate limits. An incoming browser protocol message over 32 MiB can close the connection. A navigation retry keeps the sensitive values from the first document.
 
 Here's a real snapshot of a signup page — the exact text the model reads (trimmed to the interactive rows), with the `[ref=eN]` markers it points back at:
 

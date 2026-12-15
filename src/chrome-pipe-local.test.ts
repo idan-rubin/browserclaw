@@ -58,6 +58,23 @@ async function fixture(maxQueuedBytes?: number) {
   return { gateway, url, connect, commands, batches, emit };
 }
 
+it('accepts a base64 upload command larger than the incoming response limit', async () => {
+  const { connect, commands, emit } = await fixture();
+  const local = await connect();
+  const messages: object[] = [];
+  local.onmessage = (message) => messages.push(message);
+  local.send({
+    id: 1,
+    method: 'Runtime.callFunctionOn',
+    params: { arguments: [{ value: 'A'.repeat(40 * 1024 * 1024) }] },
+  });
+  await vi.waitFor(() => {
+    expect(commands.at(-1)?.method).toBe('Runtime.callFunctionOn');
+  });
+  emit({ id: commands.at(-1)?.id, result: {} });
+  expect(messages).toEqual([{ id: 1, result: {} }]);
+});
+
 it('rejects oversized accessibility replies before dispatch and keeps the session usable', async () => {
   const { connect, commands, emit } = await fixture();
   const local = await connect();
