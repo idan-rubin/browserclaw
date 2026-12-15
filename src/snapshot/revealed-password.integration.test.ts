@@ -4,11 +4,13 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright-core
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { typeViaPlaywright } from '../actions/interaction.js';
+import { startTestSite } from '../actions/real-browser.test-support.js';
 import { CrawlPage } from '../browser.js';
 import type * as Connection from '../connection.js';
 
 import { snapshotAi } from './ai-snapshot.js';
 import { snapshotAria, snapshotRole } from './aria-snapshot.js';
+import { withMainFrameTopology } from './observation-session.js';
 import { SnapshotFormChangedError } from './sensitivity-guard.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
@@ -237,6 +239,94 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     },
     15000,
   );
+
+  it('refreshes a missing context before dispatching a key once', async () => {
+    await page.setContent(
+      '<input><input autocomplete="one-time-code" oninput="this.removeAttribute(\'autocomplete\')">',
+    );
+    const target = new CrawlPage('test', 'target');
+    await page.locator('input').first().focus();
+    await target.press('a');
+    await withMainFrameTopology(page, 1000, (_session, cache) => {
+      expect.assert(cache?.focus);
+      cache.focus.contextId = 2_000_000_000;
+      return Promise.resolve();
+    });
+    const token = page.locator('input').last();
+    await token.focus();
+    await target.press('Q');
+    expect(await token.inputValue()).toBe('Q');
+    expect(await captures.ai()).not.toContain('Q');
+  });
+
+  it('stops without input when a fresh context also disappears', async () => {
+    const context = page.context();
+    const connect = context.newCDPSession.bind(context);
+    let attempts = 0;
+    vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+      const session = await connect(target);
+      const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+      session.send = (async (method: string, params?: object) => {
+        if (method === 'Runtime.callFunctionOn') {
+          attempts++;
+          throw new Error('Cannot find context with specified id');
+        }
+        return await send(method, params);
+      }) as typeof session.send;
+      return session;
+    });
+    await page.setContent('<input>');
+    await page.locator('input').focus();
+    await expect(new CrawlPage('test', 'target').insertText(SECRET)).rejects.toThrow('Cannot find context');
+    expect(attempts).toBe(2);
+    expect(await page.locator('input').inputValue()).toBe('');
+  });
+
+  it('reuses only the focused cross-site renderer and follows focus changes', async () => {
+    const site = await startTestSite();
+    try {
+      site.page(
+        '/host',
+        '<iframe src="' +
+          site.crossOrigin +
+          '/first"></iframe>' +
+          '<iframe src="' +
+          site.crossOrigin +
+          '/last"></iframe>',
+      );
+      site.page('/first', '<input autocomplete="one-time-code" oninput="this.removeAttribute(\'autocomplete\')">');
+      site.page('/last', '<input>');
+      await page.goto(site.origin + '/host');
+      const target = new CrawlPage('test', 'target', { allowedHostnames: ['127.0.0.1', 'localhost'] });
+      const first = page.locator('iframe').first().contentFrame().locator('input');
+      const last = page.locator('iframe').last().contentFrame().locator('input');
+      await last.focus();
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
+      await target.press('a');
+      const other = page.frame({ url: site.crossOrigin + '/first' });
+      expect.assert(other);
+      expect(attach).toHaveBeenCalledWith(page.frame({ url: site.crossOrigin + '/last' }));
+      attach.mockClear();
+      await target.press('b');
+      await page.evaluate(() => {
+        const unrelated = document.body.appendChild(document.createElement('iframe'));
+        unrelated.remove();
+      });
+      await target.press('c');
+      expect(attach).not.toHaveBeenCalledWith(other);
+      expect(attach.mock.calls.filter(([owner]) => owner !== page)).toHaveLength(1);
+      expect(await last.inputValue()).toBe('abc');
+      await first.focus();
+      await target.insertText(SECRET);
+      expect(await first.inputValue()).toBe(SECRET);
+      const { snapshot: output } = await target.snapshot();
+      expect(output).toContain('abc');
+      expect(output).toContain('[redacted]');
+      expect(output).not.toContain(SECRET);
+    } finally {
+      await site.close();
+    }
+  }, 15000);
 
   it('keeps keyboard input on the focused field during unrelated DOM changes', async () => {
     await page.setContent('<input><ul></ul>');

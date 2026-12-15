@@ -1,4 +1,4 @@
-import type { CDPSession, Page } from 'playwright-core';
+import type { CDPSession, Frame, Page } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
 import { newPageCdpSession } from '../cdp-session.js';
@@ -22,8 +22,19 @@ export function rememberTextNode(ids: Set<number> | undefined, nodeId: number): 
 
 export interface TopologyCache {
   revision: number;
-  focus?: { frame: { id: string; loaderId: string }; contextId: number };
+  focus?: {
+    frame: { id: string; loaderId: string };
+    contextId: number;
+    child?: { id: string; frame: Frame; session?: Promise<CDPSession> };
+  };
   topology?: ObservationTopology;
+}
+
+export function releaseFocusedChild(cache: TopologyCache): void {
+  const focus = cache.focus;
+  if (!focus?.child) return;
+  void focus.child.session?.then((session) => session.detach()).catch(() => undefined);
+  delete focus.child;
 }
 
 const sessions = new WeakMap<Page, MainRendererSession>();
@@ -68,12 +79,17 @@ class MainRendererSession {
     page.on('close', this.close);
     page.on('crash', this.close);
     page.on('frameattached', this.reset);
-    page.on('framedetached', this.reset);
+    page.on('framedetached', this.resetDocument);
     page.on('framenavigated', this.resetDocument);
   }
 
-  private resetDocument = () => {
-    delete this.cache.focus;
+  private resetDocument = (frame?: Frame) => {
+    if (!frame || frame === this.page.mainFrame()) {
+      releaseFocusedChild(this.cache);
+      delete this.cache.focus;
+    } else if (frame === this.cache.focus?.child?.frame) {
+      releaseFocusedChild(this.cache);
+    }
     this.reset();
   };
 
@@ -85,13 +101,13 @@ class MainRendererSession {
   close = () => {
     if (this.closed) return;
     this.closed = true;
-    this.reset();
+    this.resetDocument();
     clearTimeout(this.idle);
     sessions.delete(this.page);
     this.page.off('close', this.close);
     this.page.off('crash', this.close);
     this.page.off('frameattached', this.reset);
-    this.page.off('framedetached', this.reset);
+    this.page.off('framedetached', this.resetDocument);
     this.page.off('framenavigated', this.resetDocument);
     void this.session.then((session) => session.detach()).catch(() => undefined);
   };

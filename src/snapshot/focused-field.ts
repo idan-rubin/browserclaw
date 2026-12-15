@@ -1,9 +1,10 @@
 import type { CDPSession, Page } from 'playwright-core';
 
+import { newPageCdpSession } from '../cdp-session.js';
 import { withPlaywrightPageCdpSession } from '../connection.js';
 
 import { SENSITIVE_FIELD_SELECTOR } from './field-descriptor.js';
-import { withMainFrameTopology } from './observation-session.js';
+import { releaseFocusedChild, type TopologyCache, withMainFrameTopology } from './observation-session.js';
 import { passwordFieldMemory, rememberPasswordField, trimPasswordHistory } from './password-field-memory.js';
 
 interface FrameTree {
@@ -96,53 +97,82 @@ async function followFocus(
   return next;
 }
 
+async function findFocusedFrame(page: Page, session: CDPSession, cache?: TopologyCache): Promise<string | undefined> {
+  const focus = cache?.focus;
+  if (focus) {
+    const next = await checkFocus(page, session, focus, focus.contextId);
+    if (next === undefined || next === focus.child?.id) return next;
+    const { frameTree } = await session.send('Page.getFrameTree');
+    const local = frameTree.childFrames?.find((item) => item.frame.id === next);
+    return local ? await followFocus(page, session, local) : next;
+  }
+  const { frameTree } = await session.send('Page.getFrameTree');
+  const { executionContextId } = await session.send('Page.createIsolatedWorld', {
+    frameId: frameTree.frame.id,
+    worldName: 'browserclaw-field-observer',
+  });
+  if (cache)
+    cache.focus = {
+      frame: { id: frameTree.frame.id, loaderId: frameTree.frame.loaderId },
+      contextId: executionContextId,
+    };
+  return await followFocus(page, session, frameTree, executionContextId);
+}
+
+async function remoteFocus(
+  page: Page,
+  expected: string,
+  deadline: number,
+  cache?: TopologyCache,
+): Promise<string | undefined> {
+  const inspect = async (session: CDPSession) => {
+    const { frameTree } = await session.send('Page.getFrameTree');
+    if (frameTree.frame.id !== expected) return;
+    return { next: await followFocus(page, session, frameTree) };
+  };
+  const child = cache?.focus?.child;
+  if (child?.id === expected && !child.frame.isDetached()) {
+    child.session ??= newPageCdpSession(page, child.frame);
+    const result = await inspect(await child.session);
+    if (result) return result.next;
+  }
+  if (cache) releaseFocusedChild(cache);
+  for (const frame of page.frames()) {
+    if (frame === page.mainFrame()) continue;
+    const result = await withPlaywrightPageCdpSession(page, inspect, remainingTime(deadline), frame, () =>
+      Promise.resolve(undefined),
+    );
+    if (result) {
+      if (cache?.focus) cache.focus.child = { id: expected, frame };
+      return result.next;
+    }
+  }
+  throw new Error('Focused frame changed before keyboard entry.');
+}
+
+function remainingTime(deadline: number): number {
+  const ms = Math.ceil(deadline - performance.now());
+  if (ms <= 0) throw new Error('Focused frame check timed out.');
+  return ms;
+}
+
+async function lookupFocus(page: Page, deadline: number): Promise<void> {
+  await withMainFrameTopology(page, remainingTime(deadline), async (session, cache) => {
+    let target = await findFocusedFrame(page, session, cache);
+    if (target === undefined) return;
+    target = await remoteFocus(page, target, deadline, cache);
+    while (target !== undefined) target = await remoteFocus(page, target, deadline);
+  });
+}
+
 /** Remember the active field before input without observing unrelated mutations. */
 export async function rememberFocusedField(page: Page): Promise<void> {
   const deadline = performance.now() + 5000;
-  let target = await withMainFrameTopology(page, 5000, async (session, cache) => {
-    if (cache?.focus) {
-      const next = await checkFocus(page, session, cache.focus, cache.focus.contextId);
-      if (next === undefined) return;
-      const { frameTree } = await session.send('Page.getFrameTree');
-      const child = frameTree.childFrames?.find((item) => item.frame.id === next);
-      return child ? await followFocus(page, session, child) : next;
-    }
-    const { frameTree } = await session.send('Page.getFrameTree');
-    const { executionContextId } = await session.send('Page.createIsolatedWorld', {
-      frameId: frameTree.frame.id,
-      worldName: 'browserclaw-field-observer',
-    });
-    if (cache)
-      cache.focus = {
-        frame: { id: frameTree.frame.id, loaderId: frameTree.frame.loaderId },
-        contextId: executionContextId,
-      };
-    return await followFocus(page, session, frameTree, executionContextId);
-  });
-  while (target !== undefined) {
-    const expected = target;
-    let found = false;
-    for (const frame of page.frames()) {
-      if (frame === page.mainFrame()) continue;
-      const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) throw new Error('Focused frame check timed out.');
-      const result = await withPlaywrightPageCdpSession(
-        page,
-        async (session) => {
-          const { frameTree } = await session.send('Page.getFrameTree');
-          if (frameTree.frame.id !== expected) return;
-          return { next: await followFocus(page, session, frameTree) };
-        },
-        remaining,
-        frame,
-        () => Promise.resolve(undefined),
-      );
-      if (result) {
-        target = result.next;
-        found = true;
-        break;
-      }
-    }
-    if (!found) throw new Error('Focused frame changed before keyboard entry.');
+  try {
+    await lookupFocus(page, deadline);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes('Cannot find context with specified id')) throw error;
+    // The failed renderer lease has been discarded and no key has been dispatched.
+    await lookupFocus(page, deadline);
   }
 }
