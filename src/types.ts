@@ -180,6 +180,12 @@ export interface LaunchOptions {
   maxDownloadBytes?: number;
   /** Cumulative byte budget across this browser handle's tabs. Defaults to 512 MiB. */
   maxTotalDownloadBytes?: number;
+  /** Maximum recording time per trace. Defaults to 60 seconds. */
+  maxTraceDurationMs?: number;
+  /** Maximum bytes per trace, including active recording data. Defaults to 100 MiB. */
+  maxTraceBytes?: number;
+  /** Cumulative saved trace bytes across this handle's tabs. Defaults to 512 MiB. */
+  maxTotalTraceBytes?: number;
 }
 
 /** Options for connecting to an existing browser instance. */
@@ -220,6 +226,12 @@ export interface ConnectOptions {
   maxDownloadBytes?: number;
   /** Cumulative byte budget across this browser handle's tabs. Defaults to 512 MiB. */
   maxTotalDownloadBytes?: number;
+  /** Maximum recording time per trace. Defaults to 60 seconds. */
+  maxTraceDurationMs?: number;
+  /** Maximum bytes per trace, including active recording data. Defaults to 100 MiB. */
+  maxTraceBytes?: number;
+  /** Cumulative saved trace bytes across this handle's tabs. Defaults to 512 MiB. */
+  maxTotalTraceBytes?: number;
 }
 
 // ── Snapshot ──
@@ -264,7 +276,7 @@ export type RoleRefs = Record<string, RoleRefInfo>;
  * structured external-content markers for prompt-injection mitigation.
  */
 export interface UntrustedContentMeta {
-  /** The source URL of the content at the time of capture */
+  /** Snapshots report the origin only. Opaque URLs are redacted except for about:blank. */
   sourceUrl?: string;
   /** Content type identifier (e.g. `'browser-snapshot'`, `'browser-aria-tree'`) */
   contentType: string;

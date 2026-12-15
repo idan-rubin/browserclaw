@@ -17,8 +17,6 @@ export const SENSITIVE_FIELD_SELECTOR = [
   ...[...SENSITIVE_AUTOCOMPLETE_TOKENS].map((token) => `[autocomplete~="${token}" i]`),
 ].join(', ');
 
-export const UNMARKED_SENSITIVE_FIELD_SELECTOR = `:is(${SENSITIVE_FIELD_SELECTOR}):not([${PASSWORD_FIELD_MARKER_ATTRIBUTE}])`;
-
 export interface FieldDescriptor {
   tagName: string;
   type?: string | null;

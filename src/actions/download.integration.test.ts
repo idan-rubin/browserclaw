@@ -14,6 +14,7 @@ import type * as Connection from '../connection.js';
 import { createDownloadBudget } from '../download-budget.js';
 import { DEFAULT_BROWSER_TMP_DIR, DEFAULT_DOWNLOAD_DIR } from '../security.js';
 import { ensureBrowserStagingDirectory } from '../staging-directory.js';
+import { withBrowserArtifacts } from '../trace-budget.js';
 import type { SsrfPolicy } from '../types.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
@@ -63,7 +64,9 @@ describe.skipIf(executablePath === undefined)('output paths (real Chromium)', ()
     ensureBrowserStagingDirectory(DEFAULT_BROWSER_TMP_DIR, 'downloads');
     managed = await realpath(await mkdtemp(join(DEFAULT_DOWNLOAD_DIR, 'integration-')));
     outside = await realpath(await mkdtemp(join(tmpdir(), 'browserclaw-output-')));
-    browser = await chromium.launch({ headless: true, executablePath });
+    browser = await withBrowserArtifacts((artifactsDir) =>
+      chromium.launch({ headless: true, executablePath, artifactsDir }),
+    );
   }, 30_000);
   beforeEach(async () => {
     page = await browser.newPage();

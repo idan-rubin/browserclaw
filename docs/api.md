@@ -281,6 +281,8 @@ const result = await page.snapshot({
 const { nodes } = await page.ariaSnapshot({ limit: 500 });
 ```
 
+Snapshot metadata reports the origin in `contentMeta.sourceUrl`. Snapshot navigation errors also show origins only. Opaque URLs are redacted except for `about:blank`. BrowserClaw uses the full URL internally to detect navigation.
+
 Raw ARIA node IDs (`axN`) are capture-local labels for analysis, not action refs. Use an `eN` ref from `snapshot()` or a `loc=` locator for actions.
 
 > **Refs stay put while the element lives.** An element keeps its ref across snapshots, so a list that grows above it does not shift its number, and ids are never reused: an old ref can't land on a different element. When the element is gone, acting on its ref fails right away with a `StaleRefError` that says why (`removed`, `document-replaced`, `frame-detached`, `expired`), instead of waiting out a timeout. Refs inside iframes are plain `eN` too, and survive other frames navigating. The exception is a control Playwright cannot bind to an element (zero-size or `pointer-events: none`): its ref lasts only until the next snapshot.
@@ -298,7 +300,7 @@ A snapshot taken while a click's navigation commits retries once on the new docu
 
 > **Security:** All snapshot results include `untrusted: true` to signal that the content originates from an external web page. AI agents consuming snapshots should treat this content as potentially adversarial (e.g. prompt injection via page text).
 
-> **Secrets stay out of snapshots:** the value of a password, one-time-code or card field (`type="password"`, or `autocomplete` of `current-password`, `new-password`, `one-time-code`, `cc-number`, `cc-csc`) is printed as `[redacted]` in every snapshot format, so the field you just filled does not hand the secret to the model or your logs. `[redacted]` as a field's value means the field holds one. Once BrowserClaw observes a sensitive field during a snapshot or before typing, that field stays masked even if the page removes its `autocomplete` attribute or reveals the password. The options of a sensitive `<select>` are masked whether or not one is chosen. In text snapshots, `[selected]` marks a chosen option. BrowserClaw also masks matching values and joined code segments in snapshot metadata. A page can transform or display sensitive text in other ways, so treat snapshots as sensitive. If a form changes a field’s sensitivity during capture, the AI snapshot masks field values and native role and ARIA snapshots ask you to retry.
+> **Secrets stay out of snapshots:** the value of a password, one-time-code or card field (`type="password"`, or `autocomplete` of `current-password`, `new-password`, `one-time-code`, `cc-number`, `cc-csc`) is printed as `[redacted]` in every snapshot format, so the field you just filled does not hand the secret to the model or your logs. `[redacted]` as a field's value means the field holds one. Once BrowserClaw observes a sensitive field during a snapshot or before typing, that field stays masked even if the page removes its `autocomplete` attribute or reveals the password. The options of a sensitive `<select>` are masked whether or not one is chosen. In text snapshots, `[selected]` marks a chosen option. BrowserClaw also masks matching values and joined code segments in snapshot metadata. A page can transform or display sensitive text in other ways, so treat snapshots as sensitive. If a field’s sensitivity changes during capture, BrowserClaw discards the snapshot and returns an error. Take a fresh snapshot once the form settles.
 
 ## Actions
 
@@ -530,6 +532,16 @@ Screenshots and PDFs tolerate ads and other allowed child frames refreshing. If 
 ### Trace Recording
 
 Capture Playwright traces (screenshots, DOM snapshots, network) for debugging.
+
+Set limits on `launch()` or `connect()`. All tabs on the handle share the saved trace budget.
+
+| Option | Default | Scope |
+| --- | ---: | --- |
+| `maxTraceDurationMs` | 60,000 | Recording time in milliseconds |
+| `maxTraceBytes` | 100 MiB | Recording data and the saved archive, each checked against this limit |
+| `maxTotalTraceBytes` | 512 MiB | Total saved archives over the handle’s lifetime |
+
+Set any limit to zero to disable tracing. BrowserClaw discards expired or oversized traces and checks the archive before publishing it. It checks active files every 100 ms. Temporary usage can exceed the limit between checks or while Playwright finishes writing. Use a filesystem quota for a hard disk limit.
 
 ```typescript
 import { join } from 'node:path';

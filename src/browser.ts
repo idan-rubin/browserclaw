@@ -96,6 +96,7 @@ import {
   storageSetViaPlaywright,
   storageClearViaPlaywright,
 } from './storage/index.js';
+import { createTraceBudget, type TraceBudget } from './trace-budget.js';
 import type {
   LaunchOptions,
   ConnectOptions,
@@ -1372,7 +1373,7 @@ export class CrawlPage {
    * Start recording a Playwright trace.
    *
    * Traces capture screenshots, DOM snapshots, and network activity.
-   * Stop with `traceStop()` to save the trace file.
+   * Call `traceStop()` before the time and size limits to save the trace file.
    *
    * @param opts - Trace options (screenshots, snapshots, sources)
    */
@@ -2220,6 +2221,7 @@ export class BrowserClaw {
     stealth = false,
     outputRoots?: string[],
     downloads?: DownloadBudget,
+    traces?: TraceBudget,
   ) {
     this.cdpUrl = cdpUrl;
     this.chrome = chrome;
@@ -2231,6 +2233,7 @@ export class BrowserClaw {
     this.releaseConnection = lease.release;
     bindConnectionOwner(this, {
       downloads,
+      traces,
       endpoint: lease.endpoint,
       signal: lease.signal,
       cdpPolicy: chrome ? {} : (ssrfPolicy ?? {}),
@@ -2264,6 +2267,7 @@ export class BrowserClaw {
   static async launch(opts: LaunchOptions = {}): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.launch', opts);
     const downloads = createDownloadBudget(opts);
+    const traces = createTraceBudget(opts);
     const outputRoots = opts.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts.stealth === true;
@@ -2302,6 +2306,7 @@ export class BrowserClaw {
         stealth,
         outputRoots,
         downloads,
+        traces,
       );
       if (opts.url !== undefined && opts.url !== '') {
         const navT0 = Date.now();
@@ -2361,6 +2366,7 @@ export class BrowserClaw {
   static async connect(cdpUrl?: string, opts?: ConnectOptions): Promise<BrowserClaw> {
     assertKnownOptions('BrowserClaw.connect', cdpUrl, opts);
     const downloads = createDownloadBudget(opts);
+    const traces = createTraceBudget(opts);
     const outputRoots = opts?.allowedOutputRoots?.map((root) => resolve(root));
     const startedAt = new Date().toISOString();
     const stealth = opts?.stealth === true;
@@ -2405,6 +2411,7 @@ export class BrowserClaw {
         stealth,
         outputRoots,
         downloads,
+        traces,
       );
     } catch (error) {
       await lease.release().catch(() => undefined);

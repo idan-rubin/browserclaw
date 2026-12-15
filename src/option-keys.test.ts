@@ -123,7 +123,7 @@ describe('assertKnownOptions', () => {
     });
     expect(both.options).toEqual(['headles', 'ssrfPolicy.allowedHostname']);
     expect(both.expected).toMatch(
-      /^BrowserClaw\.launch\(\{ url\?, headless\?, .*allowedOutputRoots\?, maxDownloadBytes\?, maxTotalDownloadBytes\? \}\); ssrfPolicy: \{ /,
+      /^BrowserClaw\.launch\(\{ url\?, headless\?, .*allowedOutputRoots\?, maxDownloadBytes\?, maxTotalDownloadBytes\?, maxTraceDurationMs\?, maxTraceBytes\?, maxTotalTraceBytes\? \}\); ssrfPolicy: \{ /,
     );
     expect(both.message).toContain('Expected: BrowserClaw.launch({ url?, ');
   });

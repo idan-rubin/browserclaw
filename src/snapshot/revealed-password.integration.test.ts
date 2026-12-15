@@ -79,6 +79,36 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     },
   );
 
+  it.each(['Q', '83', '492'])('masks short field metadata for %s without changing other labels', async (value) => {
+    await page.setContent(
+      `<input autocomplete="cc-csc" value="${value}" aria-label="Code ${value}" aria-description="Entry ${value}"><button>Next</button>`,
+    );
+    for (const result of [
+      await snapshotAi({ cdpUrl: 'test', options: { locators: true } }),
+      await snapshotRole({ cdpUrl: 'test' }),
+      await snapshotAria({ cdpUrl: 'test' }),
+    ]) {
+      const output = JSON.stringify(result);
+      expect(output).not.toContain('Code ' + value);
+      expect(output).not.toContain('Entry ' + value);
+      expect(output).toContain('Next');
+    }
+  });
+
+  it('uses only the origin for snapshot metadata', async () => {
+    await page.route('http://93.184.216.34/**', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<p>Ready</p>' }),
+    );
+    await page.goto('http://93.184.216.34/report/section?view=summary#top');
+    for (const result of [
+      await snapshotAi({ cdpUrl: 'test' }),
+      await snapshotRole({ cdpUrl: 'test' }),
+      await snapshotAria({ cdpUrl: 'test' }),
+    ]) {
+      expect(result.contentMeta?.sourceUrl).toBe('http://93.184.216.34/');
+    }
+  });
+
   it('keeps roles and refs intact for short values and masks attributes before truncation', async () => {
     const value = 'abcdef'.repeat(25);
     await page.setContent(
@@ -133,8 +163,10 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     for (const result of [await snapshotAi({ cdpUrl: 'test' }), await snapshotRole({ cdpUrl: 'test' })]) {
       for (const text of [heading, button, total]) expect(result.snapshot).toContain(text);
       const fields = Object.values(result.refs).filter((info) => info.role === 'textbox');
-      expect(fields.map((field) => field.name)).toEqual(digits.map((_d, i) => 'Digit ' + String(i + 1)));
-      const lines = result.snapshot.split('\n').filter((line) => line.includes('textbox "Digit '));
+      expect(fields.map((field) => field.name)).toEqual(
+        digits.map((d, i) => (d === String(i + 1) ? '[redacted]' : 'Digit ' + String(i + 1))),
+      );
+      const lines = result.snapshot.split('\n').filter((line) => line.includes('textbox '));
       expect(lines).toHaveLength(6);
       for (const line of lines) expect(line).toContain('[redacted]');
     }
@@ -172,6 +204,7 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
 
   it.each(
     [
+      ['7', '', '3', '', '79'],
       ['7', '3', '7', '9'],
       ['7', '3', '7', '9', '3', '1'],
       ['1234', '4321', '1234', '7890'],
@@ -514,7 +547,7 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
   it.each(Object.keys(captures) as (keyof typeof captures)[])(
     'is not shown in a %s snapshot when the field itself drops the mark the moment it is put back',
     async (mode) => {
-      await page.setContent(strippingField("this.type === 'text'"));
+      await page.setContent(strippingField("this.type === 'text'") + '<button>Copy ' + SECRET + '</button>');
       expect(await captures[mode]()).not.toContain(SECRET);
       expect(await page.locator('input').getAttribute('data-bc-password')).toBe('');
 

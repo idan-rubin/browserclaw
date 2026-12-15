@@ -28,7 +28,6 @@ export interface TopologyCache {
 const sessions = new WeakMap<Page, MainRendererSession>();
 const structureEvents = [
   'DOM.documentUpdated',
-  'DOM.shadowRootPushed',
   'DOM.shadowRootPopped',
   'DOM.childNodeCountUpdated',
   'DOM.setChildNodes',
@@ -49,6 +48,9 @@ class MainRendererSession {
     this.session = newPageCdpSession(page).then((session) => {
       if (!this.closed) {
         for (const event of structureEvents) session.on(event, this.reset);
+        session.on('DOM.shadowRootPushed', ({ root }) => {
+          if (root.shadowRootType !== 'user-agent') this.reset();
+        });
         session.on('DOM.childNodeInserted', ({ node }) => {
           if (node.nodeType === 3 && node.nodeId > 0) rememberTextNode(this.cache.topology?.textNodeIds, node.nodeId);
           else this.reset();
@@ -94,10 +96,6 @@ class MainRendererSession {
   }
 }
 
-export function hasFrameTopology(page: Page): boolean {
-  return sessions.get(page)?.cache.topology !== undefined;
-}
-
 export async function withMainFrameTopology<T>(
   page: Page,
   timeoutMs: number,
@@ -111,17 +109,7 @@ export async function withMainFrameTopology<T>(
   clearTimeout(lease.idle);
   const deadline = AbortSignal.timeout(timeoutMs);
   try {
-    let session: CDPSession;
-    try {
-      session = await raceWithAbort(lease.session, deadline);
-    } catch {
-      lease.close();
-      deadline.throwIfAborted();
-      return await raceWithAbort(
-        withPlaywrightPageCdpSession(page, (session) => run(session), timeoutMs),
-        deadline,
-      );
-    }
+    const session = await raceWithAbort(lease.session, deadline);
     return await raceWithAbort(run(session, lease.cache), deadline);
   } catch (error) {
     lease.close();

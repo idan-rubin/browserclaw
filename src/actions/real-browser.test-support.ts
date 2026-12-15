@@ -78,7 +78,7 @@ export interface ScratchBrowser {
 export async function launchScratchBrowser(
   limits: Pick<
     LaunchOptions,
-    'maxDownloadBytes' | 'maxTotalDownloadBytes' | 'allowedOutputRoots' | 'ssrfPolicy' | 'chromeArgs'
+    'maxDownloadBytes' | 'maxTotalDownloadBytes' | 'maxTraceBytes' | 'allowedOutputRoots' | 'ssrfPolicy' | 'chromeArgs'
   > = {},
 ): Promise<ScratchBrowser> {
   const userDataDir = await mkdtemp(join(tmpdir(), 'bc-faster-actions-'));

@@ -2,7 +2,11 @@ import type { Frame, Page } from 'playwright-core';
 
 import { NavigationRaceError } from '../errors.js';
 
-import { FieldWatchHandover } from './field-watch-handover.js';
+export function snapshotOrigin(url: string): string {
+  if (!URL.canParse(url)) return '[redacted]';
+  const { origin } = new URL(url);
+  return origin === 'null' ? (url === 'about:blank' ? url : '[redacted]') : origin + '/';
+}
 
 const MIN_RETRY_BUDGET_MS = 500;
 const COMMIT_WAIT_MS = 1000;
@@ -26,14 +30,14 @@ export async function withSnapshotFrameGuard<T>(opts: {
   const captureSignal = opts.signal ? AbortSignal.any([opts.signal, documentChanged.signal]) : documentChanged.signal;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: () => void = () => undefined;
-  const raceError = (cause?: unknown) => {
+  const raceError = () => {
     const toUrl = opts.page.url();
     let message: string | undefined;
     if (changedFrame && changedFrame !== opts.page.mainFrame())
       message = 'A child frame changed during capture. Retry to capture the updated frames.';
     else if (changedFrame && sourceUrl === toUrl)
       message = 'The main document changed at the same URL during capture. Retry the capture.';
-    return new NavigationRaceError({ fromUrl: sourceUrl, toUrl, message, cause });
+    return new NavigationRaceError({ fromUrl: snapshotOrigin(sourceUrl), toUrl: snapshotOrigin(toUrl), message });
   };
   const onFrameChanged = (frame: Frame) => {
     const main = opts.page.mainFrame();
@@ -73,7 +77,7 @@ export async function withSnapshotFrameGuard<T>(opts: {
           return result;
         } catch (error) {
           if (opts.signal?.aborted === true || error instanceof NavigationRaceError) throw error;
-          if (!current) throw raceError(error);
+          if (!current) throw raceError();
           throw error;
         }
       }),
@@ -107,9 +111,9 @@ export async function withSnapshotNavigationRetry<T>(opts: {
   page: Page;
   deadline: number;
   signal?: AbortSignal;
-  attempt: (remainingMs: number, fieldWatch: FieldWatchHandover) => Promise<T>;
+  attempt: (remainingMs: number, sensitiveValues: Set<string>) => Promise<T>;
 }): Promise<T> {
-  const fieldWatch = new FieldWatchHandover();
+  const sensitiveValues = new Set<string>();
   let committed = false;
   let onCommitted: () => void = () => undefined;
   const onFrameNavigated = (frame: Frame) => {
@@ -121,7 +125,7 @@ export async function withSnapshotNavigationRetry<T>(opts: {
   try {
     let first: unknown;
     try {
-      return await opts.attempt(Math.max(1, opts.deadline - Date.now()), fieldWatch);
+      return await opts.attempt(Math.max(1, opts.deadline - Date.now()), sensitiveValues);
     } catch (error) {
       if (opts.signal?.aborted === true) throw error;
       const commitRace = error instanceof Error && COMMIT_RACE.test(error.message);
@@ -143,7 +147,7 @@ export async function withSnapshotNavigationRetry<T>(opts: {
       opts.signal?.throwIfAborted();
     }
     try {
-      return await opts.attempt(opts.deadline - Date.now(), fieldWatch);
+      return await opts.attempt(opts.deadline - Date.now(), sensitiveValues);
     } catch (error) {
       if (error instanceof Error && !(error instanceof NavigationRaceError) && COMMIT_RACE.test(error.message))
         throw asRaceError(error, first);
@@ -151,12 +155,11 @@ export async function withSnapshotNavigationRetry<T>(opts: {
     }
   } finally {
     opts.page.off('framenavigated', onFrameNavigated);
-    await fieldWatch.release();
   }
 
   function asRaceError(error: unknown, earlier?: unknown): unknown {
     if (error instanceof NavigationRaceError || !(error instanceof Error)) return error;
     const fromUrl = earlier instanceof NavigationRaceError ? earlier.fromUrl : opts.page.url();
-    return new NavigationRaceError({ fromUrl, toUrl: opts.page.url(), cause: error });
+    return new NavigationRaceError({ fromUrl: snapshotOrigin(fromUrl), toUrl: snapshotOrigin(opts.page.url()) });
   }
 }

@@ -2,10 +2,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { isAsyncFunction } from 'node:util/types';
 
 import type { DownloadBudget } from './download-budget.js';
+import type { TraceBudget } from './trace-budget.js';
 import type { SsrfPolicy } from './types.js';
 
 interface ConnectionOwner {
   downloads?: DownloadBudget;
+  traces?: TraceBudget;
   cdpPolicy: SsrfPolicy;
   endpoint: string;
   signal: AbortSignal;
@@ -22,6 +24,10 @@ export function inheritConnectionOwner<T extends object>(handle: object, child: 
   const owner = owners.get(handle);
   if (owner) owners.set(child, owner);
   return child;
+}
+
+export function currentTraceOwner() {
+  return operation.getStore();
 }
 
 export function currentDownloadBudget(): DownloadBudget | undefined {

@@ -9,7 +9,7 @@ import { NavigationRaceError, SnapshotHydrationError } from '../errors.js';
 import type { SnapshotResult, SnapshotOptions, SsrfPolicy } from '../types.js';
 
 import { captureAriaSnapshot } from './aria-capture.js';
-import { withSnapshotNavigationRetry } from './capture-guard.js';
+import { snapshotOrigin, withSnapshotNavigationRetry } from './capture-guard.js';
 import { withAllowedCapture } from './capture-policy.js';
 
 const DEFAULT_HYDRATION_BUDGET_MS = 5000;
@@ -68,7 +68,7 @@ export async function snapshotAi(opts: {
       page: firstPage,
       deadline,
       signal: opts.signal,
-      attempt: async (_remainingMs, fieldWatch) => {
+      attempt: async (_remainingMs, sensitiveValues) => {
         // Checked after the lock wait, so the check covers the document this attempt captures.
         const page = await preparePage();
         const initialUrl = page.url();
@@ -96,7 +96,7 @@ export async function snapshotAi(opts: {
                   maxChars: opts.maxChars,
                   deadline: createActionDeadline(Math.min(captureTimeoutMs, Math.max(1, deadline - Date.now()))),
                   signal: captureSignal,
-                  fieldWatch,
+                  sensitiveValues,
                   assertCurrent,
                 });
                 assertCurrent();
@@ -108,14 +108,17 @@ export async function snapshotAi(opts: {
                 // the initial resolution and the snapshot we just took, the snapshot is
                 // bound to a different document than the one they asked about.
                 if (hydrationBudgetMs > 0 && snapshotUrl !== initialUrl) {
-                  throw new NavigationRaceError({ fromUrl: initialUrl, toUrl: snapshotUrl });
+                  throw new NavigationRaceError({
+                    fromUrl: snapshotOrigin(initialUrl),
+                    toUrl: snapshotOrigin(snapshotUrl),
+                  });
                 }
 
                 const result: SnapshotResult = {
                   ...finalized,
                   untrusted: true,
                   contentMeta: {
-                    sourceUrl: snapshotUrl,
+                    sourceUrl: snapshotOrigin(snapshotUrl),
                     contentType: 'browser-snapshot',
                     capturedAt: new Date().toISOString(),
                   },
@@ -142,7 +145,7 @@ export async function snapshotAi(opts: {
               // spin on the old URL waiting for refs that will never come.
               const waitUrl = page.url();
               if (waitUrl !== initialUrl) {
-                throw new NavigationRaceError({ fromUrl: initialUrl, toUrl: waitUrl });
+                throw new NavigationRaceError({ fromUrl: snapshotOrigin(initialUrl), toUrl: snapshotOrigin(waitUrl) });
               }
             }
 

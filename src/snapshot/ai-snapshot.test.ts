@@ -5,6 +5,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 import { NavigationRaceError, SnapshotHydrationError } from '../errors.js';
 
+import { withSnapshotFrameGuard } from './capture-guard.js';
+
 vi.mock('../actions/navigation.js', () => ({
   assertPageNavigationCompletedSafely: () => Promise.resolve(),
 }));
@@ -71,6 +73,21 @@ function makeMockPage(urls: string[]): Page {
     frames: () => [main],
   }) as unknown as Page;
 }
+
+it('minimizes both URLs in capture race messages and properties', async () => {
+  const page = makeMockPage(['https://site.test/private-path', 'https://site.test/landing?query=private#private']);
+  const error: unknown = await withSnapshotFrameGuard({
+    page,
+    run: () => {
+      (page as unknown as EventEmitter).emit('framenavigated', page.mainFrame());
+      return Promise.resolve();
+    },
+  }).catch((failure: unknown) => failure);
+  expect(error).toBeInstanceOf(NavigationRaceError);
+  expect(error).toMatchObject({ fromUrl: 'https://site.test/', toUrl: 'https://site.test/' });
+  expect(String(error)).not.toContain('private');
+  expect(JSON.stringify(error)).not.toContain('private');
+});
 
 describe('snapshotAi hydration retry', () => {
   beforeEach(() => {
