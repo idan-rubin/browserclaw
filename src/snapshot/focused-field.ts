@@ -119,6 +119,8 @@ async function findFocusedFrame(page: Page, session: CDPSession, cache?: Topolog
   return await followFocus(page, session, frameTree, executionContextId);
 }
 
+class FocusedFrameNavigatedError extends Error {}
+
 async function remoteFocus(
   page: Page,
   expected: string,
@@ -133,7 +135,14 @@ async function remoteFocus(
   const child = cache?.focus?.child;
   if (child?.id === expected && !child.frame.isDetached()) {
     child.session ??= newPageCdpSession(page, child.frame);
-    const result = await inspect(await child.session);
+    let result;
+    try {
+      result = await inspect(await child.session);
+    } catch (error) {
+      if (!child.navigated) throw error;
+      throw new FocusedFrameNavigatedError('Focused frame navigated during lookup.', { cause: error });
+    }
+    if (child.navigated) throw new FocusedFrameNavigatedError('Focused frame navigated during lookup.');
     if (result) return result.next;
   }
   if (cache) releaseFocusedChild(cache);
@@ -143,7 +152,7 @@ async function remoteFocus(
       Promise.resolve(undefined),
     );
     if (result) {
-      if (cache?.focus) cache.focus.child = { id: expected, frame };
+      if (cache?.focus) cache.focus.child = { id: expected, frame, navigated: false };
       return result.next;
     }
   }
@@ -171,7 +180,11 @@ export async function rememberFocusedField(page: Page): Promise<void> {
   try {
     await lookupFocus(page, deadline);
   } catch (error) {
-    if (!(error instanceof Error) || !error.message.includes('Cannot find context with specified id')) throw error;
+    if (
+      !(error instanceof FocusedFrameNavigatedError) &&
+      !(error instanceof Error && error.message.includes('Cannot find context with specified id'))
+    )
+      throw error;
     // The failed renderer lease has been discarded and no key has been dispatched.
     await lookupFocus(page, deadline);
   }

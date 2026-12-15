@@ -328,6 +328,44 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     }
   }, 15000);
 
+  it('rechecks the new field once when the focused cross-site frame reloads during lookup', async () => {
+    const site = await startTestSite();
+    try {
+      const url = site.crossOrigin + '/entry';
+      site.page('/host', `<iframe src="${url}"></iframe>`);
+      site.page('/entry', '<input>');
+      await page.goto(site.origin + '/host');
+      const target = new CrawlPage('test', 'target', { allowedHostnames: ['127.0.0.1', 'localhost'] });
+      const frame = page.frame({ url });
+      expect.assert(frame);
+      const field = frame.locator('input');
+      await field.focus();
+      await target.press('a');
+      await target.press('b');
+      const session = await withMainFrameTopology(page, 1000, async (_main, cache) => {
+        expect.assert(cache?.focus?.child?.session);
+        return await cache.focus.child.session;
+      });
+      const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+      session.send = (async (method: string, params?: object) => {
+        const result = await send(method, params);
+        if (method === 'Page.getFrameTree') {
+          site.page('/entry', '<input autocomplete="one-time-code" oninput="this.removeAttribute(\'autocomplete\')">');
+          await frame.goto(url);
+          await field.focus();
+        }
+        return result;
+      }) as typeof session.send;
+      await target.press('Q');
+      expect(await field.inputValue()).toBe('Q');
+      const { snapshot } = await target.snapshot();
+      expect(snapshot).toContain('[redacted]');
+      expect(snapshot).not.toContain('Q');
+    } finally {
+      await site.close();
+    }
+  }, 15000);
+
   it('keeps keyboard input on the focused field during unrelated DOM changes', async () => {
     await page.setContent('<input><ul></ul>');
     const target = new CrawlPage('test', 'target');

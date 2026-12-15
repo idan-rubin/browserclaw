@@ -25,7 +25,7 @@ export interface TopologyCache {
   focus?: {
     frame: { id: string; loaderId: string };
     contextId: number;
-    child?: { id: string; frame: Frame; session?: Promise<CDPSession> };
+    child?: { id: string; frame: Frame; session?: Promise<CDPSession>; navigated: boolean };
   };
   topology?: ObservationTopology;
 }
@@ -84,10 +84,12 @@ class MainRendererSession {
   }
 
   private resetDocument = (frame?: Frame) => {
+    const child = this.cache.focus?.child;
     if (!frame || frame === this.page.mainFrame()) {
       releaseFocusedChild(this.cache);
       delete this.cache.focus;
-    } else if (frame === this.cache.focus?.child?.frame) {
+    } else if (child?.frame === frame) {
+      child.navigated = !frame.isDetached();
       releaseFocusedChild(this.cache);
     }
     this.reset();
