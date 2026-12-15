@@ -84,6 +84,7 @@ import {
 } from './connection.js';
 import { createDownloadBudget, type DownloadBudget } from './download-budget.js';
 import { assertKnownOptions } from './option-keys.js';
+import { retainOutputPublisher } from './output-publish.js';
 import { describeCdpEndpointForError } from './security.js';
 import { snapshotAi } from './snapshot/ai-snapshot.js';
 import { snapshotRole, snapshotAria } from './snapshot/aria-snapshot.js';
@@ -2231,6 +2232,7 @@ export class BrowserClaw {
     this.stealth = stealth;
     this.outputRoots = outputRoots;
     this.releaseConnection = lease.release;
+    retainOutputPublisher(lease.signal, outputRoots !== undefined && outputRoots.length > 0);
     bindConnectionOwner(this, {
       downloads,
       traces,

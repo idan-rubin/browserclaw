@@ -124,12 +124,10 @@ export async function readFieldBeforeEntry(
 ): Promise<FieldState> {
   const frames = await raceDeadline(framesHolding(page, locator), deadline, { signal });
   const state = await raceDeadline(
-    withPageFieldSensitivity(
-      page,
-      deadline.remaining(),
-      () => readFieldState(locator, deadline, label, signal),
-      frames,
-    ),
+    withPageFieldSensitivity(page, deadline.remaining(), () => readFieldState(locator, deadline, label, signal), {
+      kind: 'entry',
+      covered: frames,
+    }),
     deadline,
     { signal },
   );

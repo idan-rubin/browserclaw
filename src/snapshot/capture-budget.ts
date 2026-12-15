@@ -5,12 +5,12 @@ import type { RoleRefs } from '../types.js';
 import type { DomEnrichedElement } from './dom-enrichment.js';
 import type { AXNode } from './native-tree.js';
 
-const MAX_TEXT_BYTES = 2 * 1024 * 1024;
-const MAX_NODES = 20_000;
+const MAX_TEXT_BYTES = 8 * 1024 * 1024;
+const MAX_NODES = 200_000;
 const active = new AsyncLocalStorage<{ bytes: number; nodes: number }>();
 
 export function withinSnapshotBudget<T>(run: () => Promise<T>): Promise<T> {
-  return active.run({ bytes: 8 * 1024 * 1024, nodes: 50_000 }, run);
+  return active.run({ bytes: 24 * 1024 * 1024, nodes: 500_000 }, run);
 }
 
 export function chargeSnapshot(bytes: number, nodes: number): void {

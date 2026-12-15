@@ -5,6 +5,43 @@ import { browserEgress } from './browser-egress.js';
 import { BrowserClaw } from './browser.js';
 
 describe.skipIf(realBrowserExecutable === undefined)('browser network policy', () => {
+  it('keeps non-proxied UDP candidates out of managed WebRTC sessions', async () => {
+    const site = await startTestSite();
+    site.page('/', '<title>Local fixture</title>');
+    async function gathersUdp(managed: boolean) {
+      const { browser, stop } = await launchScratchBrowser({
+        ssrfPolicy: managed ? { allowedHostnames: ['localhost'] } : { dangerouslyAllowPrivateNetwork: true },
+      });
+      try {
+        const page = await browser.open(site.crossOrigin);
+        return await page.evaluate(
+          `async()=>{
+          const peer=new RTCPeerConnection({iceServers:[]});
+          try {
+            peer.createDataChannel('test');
+            const gathered=new Promise(resolve=>{
+              peer.onicecandidate=({candidate})=>{
+                if(!candidate || candidate.protocol==='udp')resolve(Boolean(candidate));
+              };
+            });
+            await peer.setLocalDescription(await peer.createOffer());
+            return await gathered;
+          } finally { peer.close(); }
+        }`,
+          { timeoutMs: 5000 },
+        );
+      } finally {
+        await stop();
+      }
+    }
+    try {
+      expect(await gathersUdp(false)).toBe(true);
+      expect(await gathersUdp(true)).toBe(false);
+    } finally {
+      await site.close();
+    }
+  }, 30000);
+
   it('delivers the full response when the server closes after a large write', async () => {
     const site = await startTestSite();
     const { browser, stop } = await launchScratchBrowser({ ssrfPolicy: { allowedHostnames: ['localhost'] } });

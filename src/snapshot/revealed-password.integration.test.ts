@@ -4,11 +4,13 @@ import { chromium, type Browser, type Locator, type Page } from 'playwright-core
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { typeViaPlaywright } from '../actions/interaction.js';
+import { startTestSite } from '../actions/real-browser.test-support.js';
 import { CrawlPage } from '../browser.js';
 import type * as Connection from '../connection.js';
 
 import { snapshotAi } from './ai-snapshot.js';
 import { snapshotAria, snapshotRole } from './aria-snapshot.js';
+import { withMainFrameTopology } from './observation-session.js';
 import { SnapshotFormChangedError } from './sensitivity-guard.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
@@ -46,6 +48,30 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
   });
   afterAll(async () => {
     await browser.close();
+  });
+
+  it.each(['text', 'password'])('allows %s entry during unrelated shadow root changes', async (type) => {
+    await page.setContent('<input type="' + type + '">');
+    await page.locator('input').evaluate((input) => {
+      const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      if (!value?.get) throw new Error('Missing input getter');
+      const read = value.get.bind(input) as () => string;
+      let host = document.body.appendChild(document.createElement('div'));
+      host.attachShadow({ mode: 'open' });
+      Object.defineProperty(input, 'value', {
+        configurable: true,
+        get() {
+          host.remove();
+          host = document.body.appendChild(document.createElement('div'));
+          host.attachShadow({ mode: 'open' });
+          return read();
+        },
+        set: value.set?.bind(input),
+      });
+    });
+    await typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET });
+    expect(await page.locator('input').inputValue()).toBe(SECRET);
+    if (type === 'password') expect(await page.locator('input').getAttribute('data-bc-password')).toBe('');
   });
 
   it('classifies fields before the page supplies fill verification data', async () => {
@@ -186,6 +212,236 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
       digits.map(() => '[redacted]'),
     );
     for (const text of [heading, button, total]) expect(nodes.some((node) => node.name === text)).toBe(true);
+  });
+
+  it.each(['open', 'closed', 'iframe'] as const)(
+    'protects keyboard input in a focused %s root',
+    async (kind) => {
+      await page.setContent('<div></div><iframe></iframe>');
+      await page.evaluate((mode) => {
+        const frame = document.querySelector('iframe');
+        const host = document.querySelector('div');
+        if (!host || !frame?.contentDocument) throw new Error('Missing fixture root');
+        const root = mode === 'iframe' ? frame.contentDocument.body : host.attachShadow({ mode });
+        const field = root.appendChild(document.createElement('input'));
+        field.type = 'password';
+        field.oninput = () => {
+          field.type = 'text';
+          field.removeAttribute('data-bc-password');
+          document.title = 'entered';
+        };
+        field.focus();
+      }, kind);
+      const target = new CrawlPage('test', 'target');
+      await target.insertText(SECRET);
+      expect(await page.title()).toBe('entered');
+      for (const capture of Object.values(captures)) expect(await capture()).not.toContain(SECRET);
+    },
+    15000,
+  );
+
+  it('refreshes a missing context before dispatching a key once', async () => {
+    await page.setContent(
+      '<input><input autocomplete="one-time-code" oninput="this.removeAttribute(\'autocomplete\')">',
+    );
+    const target = new CrawlPage('test', 'target');
+    await page.locator('input').first().focus();
+    await target.press('a');
+    await withMainFrameTopology(page, 1000, (_session, cache) => {
+      expect.assert(cache?.focus);
+      cache.focus.contextId = 2_000_000_000;
+      return Promise.resolve();
+    });
+    const token = page.locator('input').last();
+    await token.focus();
+    await target.press('Q');
+    expect(await token.inputValue()).toBe('Q');
+    expect(await captures.ai()).not.toContain('Q');
+  });
+
+  it('stops without input when a fresh context also disappears', async () => {
+    const context = page.context();
+    const connect = context.newCDPSession.bind(context);
+    let attempts = 0;
+    vi.spyOn(context, 'newCDPSession').mockImplementation(async (target) => {
+      const session = await connect(target);
+      const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+      session.send = (async (method: string, params?: object) => {
+        if (method === 'Runtime.callFunctionOn') {
+          attempts++;
+          throw new Error('Cannot find context with specified id');
+        }
+        return await send(method, params);
+      }) as typeof session.send;
+      return session;
+    });
+    await page.setContent('<input>');
+    await page.locator('input').focus();
+    await expect(new CrawlPage('test', 'target').insertText(SECRET)).rejects.toThrow('Cannot find context');
+    expect(attempts).toBe(2);
+    expect(await page.locator('input').inputValue()).toBe('');
+  });
+
+  it('reuses only the focused cross-site renderer and follows focus changes', async () => {
+    const site = await startTestSite();
+    try {
+      const firstUrl = site.crossOrigin + '/first';
+      const lastUrl = site.crossOrigin + '/last';
+      site.page('/host', `<iframe src="${firstUrl}"></iframe><iframe src="${lastUrl}"></iframe>`);
+      site.page('/first', '<input autocomplete="one-time-code" oninput="this.removeAttribute(\'autocomplete\')">');
+      site.page('/last', '<input>');
+      await page.goto(site.origin + '/host');
+      const target = new CrawlPage('test', 'target', { allowedHostnames: ['127.0.0.1', 'localhost'] });
+      const firstFrame = page.frame({ url: firstUrl });
+      const lastFrame = page.frame({ url: lastUrl });
+      expect.assert(firstFrame && lastFrame);
+      const first = firstFrame.locator('input');
+      const last = lastFrame.locator('input');
+      await last.focus();
+      const attach = vi.spyOn(page.context(), 'newCDPSession');
+      await target.press('a');
+      expect(attach.mock.calls.some(([owner]) => owner === lastFrame)).toBe(true);
+      attach.mockClear();
+      await target.press('b');
+      await page.evaluate(() => {
+        const unrelated = document.body.appendChild(document.createElement('iframe'));
+        unrelated.remove();
+      });
+      await target.press('c');
+      const children = attach.mock.calls.filter(([owner]) => owner !== page);
+      expect(children).toHaveLength(1);
+      expect(children[0][0]).toBe(lastFrame);
+      expect(await last.inputValue()).toBe('abc');
+      await first.focus();
+      await target.insertText(SECRET);
+      expect(await first.inputValue()).toBe(SECRET);
+      const { snapshot: output } = await target.snapshot();
+      expect(output).toContain('abc');
+      expect(output).toContain('[redacted]');
+      expect(output).not.toContain(SECRET);
+    } finally {
+      await site.close();
+    }
+  }, 15000);
+
+  it('rechecks the new field once when the focused cross-site frame reloads during lookup', async () => {
+    const site = await startTestSite();
+    try {
+      const url = site.crossOrigin + '/entry';
+      site.page('/host', `<iframe src="${url}"></iframe>`);
+      site.page('/entry', '<input>');
+      await page.goto(site.origin + '/host');
+      const target = new CrawlPage('test', 'target', { allowedHostnames: ['127.0.0.1', 'localhost'] });
+      const frame = page.frame({ url });
+      expect.assert(frame);
+      const field = frame.locator('input');
+      await field.focus();
+      await target.press('a');
+      await target.press('b');
+      const session = await withMainFrameTopology(page, 1000, async (_main, cache) => {
+        expect.assert(cache?.focus?.child?.session);
+        return await cache.focus.child.session;
+      });
+      const send = session.send.bind(session) as (method: string, params?: object) => Promise<unknown>;
+      session.send = (async (method: string, params?: object) => {
+        const result = await send(method, params);
+        if (method === 'Page.getFrameTree') {
+          site.page('/entry', '<input autocomplete="one-time-code" oninput="this.removeAttribute(\'autocomplete\')">');
+          await frame.goto(url);
+          await field.focus();
+        }
+        return result;
+      }) as typeof session.send;
+      await target.press('Q');
+      expect(await field.inputValue()).toBe('Q');
+      const { snapshot } = await target.snapshot();
+      expect(snapshot).toContain('[redacted]');
+      expect(snapshot).not.toContain('Q');
+    } finally {
+      await site.close();
+    }
+  }, 15000);
+
+  it('keeps keyboard input on the focused field during unrelated DOM changes', async () => {
+    await page.setContent('<input><ul></ul>');
+    const target = new CrawlPage('test', 'target');
+    await page.locator('input').focus();
+    await page.evaluate(() => {
+      const list = document.querySelector('ul');
+      if (!list) throw new Error('Missing list');
+      setInterval(() => {
+        list.firstChild?.remove();
+        list.appendChild(document.createElement('li')).attachShadow({ mode: 'open' });
+      }, 5);
+    });
+    for (let i = 0; i < 15; i++) {
+      await target.press('a');
+      await target.insertText('b');
+      await target.keyDown('c');
+      await target.keyUp('c');
+    }
+    expect(await page.locator('input').inputValue()).toBe('abc'.repeat(15));
+  }, 15000);
+
+  it.each(['insertText', 'press', 'keyDown', 'batch', 'nested batch'] as const)(
+    'remembers focused fields before %s without an earlier snapshot',
+    async (action) => {
+      const target = new CrawlPage('test', 'target');
+      const text = action === 'press' || action === 'keyDown' ? 'Q' : SECRET;
+      const kind = action === 'insertText' ? 'type="password"' : 'autocomplete="one-time-code"';
+      await page.setContent(
+        `<input ${kind} aria-label="Token" oninput="this.type='text'; this.removeAttribute('autocomplete'); this.removeAttribute('data-bc-password')"><button>Next</button>`,
+      );
+      await page.locator('input').focus();
+      if (action === 'insertText') await target.insertText(text);
+      else if (action === 'press') await target.press(text);
+      else if (action === 'keyDown') {
+        await target.keyDown(text);
+        await target.keyUp(text);
+      } else {
+        const entry = { kind: 'insertText', text } as const;
+        const result = await target.batch([action === 'batch' ? entry : { kind: 'batch', actions: [entry] }]);
+        expect(result.results[0].ok).toBe(true);
+      }
+      expect(await page.locator('input').inputValue()).toBe(text);
+      for (const capture of Object.values(captures)) {
+        const output = await capture();
+        expect(output).not.toContain(text);
+        expect(output).toContain('[redacted]');
+        expect(output).toContain('Next');
+      }
+    },
+    15000,
+  );
+
+  it.each([false, true])('masks short codes inside field IDs with locators=%s', async (locators) => {
+    const digits = '784629';
+    await page.setContent(
+      '<input autocomplete="cc-csc" id="cvv-492" value="492" aria-label="Card code">' +
+        Array.from(digits)
+          .map((digit) => `<input autocomplete="one-time-code" value="${digit}" id="digit-${digit}">`)
+          .join('') +
+        '<button id="order-492">Next</button>',
+    );
+    for (const result of [
+      await snapshotAi({ cdpUrl: 'test', options: { locators } }),
+      await snapshotRole({ cdpUrl: 'test' }),
+      await snapshotAria({ cdpUrl: 'test' }),
+    ]) {
+      const output = JSON.stringify(result);
+      expect(output).not.toContain('cvv-492');
+      expect(output).not.toMatch(/digit-[0-9]/);
+      expect(output).not.toContain(digits);
+      expect(output).toContain('Next');
+    }
+    const field = page.locator('input').first();
+    await field.evaluate((node) => {
+      node.removeAttribute('autocomplete');
+      node.removeAttribute('data-bc-password');
+    });
+    const next = await snapshotAi({ cdpUrl: 'test', options: { locators } });
+    expect(JSON.stringify(next)).not.toContain('cvv-492');
+    expect(JSON.stringify(next)).toContain('order-492');
   });
 
   it('keeps an OTP entered before the first snapshot masked', async () => {

@@ -68,13 +68,18 @@ async function withScreenshotRendering<T>(page: Page, signal: AbortSignal, captu
   }
 }
 
-const MAX_DIMENSION = 16_384;
-const MAX_PIXELS = 16_777_216;
+const MAX_WIDTH = 16_384;
+const MAX_HEIGHT = 131_072;
+const MAX_PIXELS = 64 * 1024 * 1024;
+const MAX_FULL_PAGE_PIXELS = 128 * 1024 * 1024;
 
-function checkDimensions(size: { width: number; height: number }, scale: number): void {
+function checkDimensions(size: { width: number; height: number }, scale: number, fullPage = false): void {
   const width = Math.ceil(size.width * scale);
   const height = Math.ceil(size.height * scale);
-  if (!(width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION && width * height <= MAX_PIXELS))
+  const limit = fullPage ? MAX_FULL_PAGE_PIXELS : MAX_PIXELS;
+  if (fullPage && size.width * size.height > MAX_PIXELS)
+    throw new Error('Screenshot dimensions exceed the capture limit.');
+  if (!(width > 0 && height > 0 && width <= MAX_WIDTH && height <= MAX_HEIGHT && width * height <= limit))
     throw new Error('Screenshot dimensions exceed the capture limit.');
 }
 
@@ -169,7 +174,7 @@ async function capturePageScreenshot(
       (options.fullPage === true || locator !== undefined) &&
       (clip.width > viewport.width || clip.height > viewport.height);
     signal.throwIfAborted();
-    checkDimensions(clip, clip.scale * scale);
+    checkDimensions(clip, clip.scale * scale, options.fullPage);
     const result = await session.send('Page.captureScreenshot', {
       format: options.type,
       clip,

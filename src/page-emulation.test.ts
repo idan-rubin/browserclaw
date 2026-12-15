@@ -228,6 +228,30 @@ describe('emulation-safe screenshot', () => {
     expect(f.screenshot).not.toHaveBeenCalled();
   });
 
+  it.each([20000, 30000])('bounds full-page screenshots at 2x with %i CSS pixels of height', async (height) => {
+    const f = screenshotFixture();
+    getPageEmulationState(f.page).metricsOwner = {
+      session: f.session,
+      viewport: { width: 1280, height: 720 },
+      deviceScaleFactor: 2,
+    };
+    f.send.mockResolvedValueOnce({
+      cssContentSize: { x: 0, y: 0, width: 1280, height },
+      cssVisualViewport: { scale: 1 },
+    });
+    const capture = captureScreenshotWithEmulation(f.page, { type: 'png', fullPage: true });
+    if (height === 20000) {
+      await capture;
+      expect(f.send).toHaveBeenCalledWith(
+        'Page.captureScreenshot',
+        expect.objectContaining({ clip: { x: 0, y: 0, width: 1280, height, scale: 1 } }),
+      );
+    } else {
+      await expect(capture).rejects.toThrow(/screenshot.*limit/i);
+      expect(f.commands).not.toContain('Page.captureScreenshot');
+    }
+  });
+
   it('checks scaled element pixels before capturing', async () => {
     const f = screenshotFixture();
     getPageEmulationState(f.page).metricsOwner = {
@@ -241,7 +265,7 @@ describe('emulation-safe screenshot', () => {
         Promise.resolve({
           scrollIntoViewIfNeeded: vi.fn(),
           evaluate: () => Promise.resolve(),
-          boundingBox: () => Promise.resolve({ x: 0, y: 0, width: 1800, height: 1400 }),
+          boundingBox: () => Promise.resolve({ x: 0, y: 0, width: 3600, height: 2800 }),
           dispose,
         }),
     } as unknown as Locator;
@@ -254,7 +278,7 @@ describe('emulation-safe screenshot', () => {
 
   it('checks the actual device scale of an externally configured viewport', async () => {
     const f = screenshotFixture();
-    f.page.viewportSize = () => ({ width: 3000, height: 2000 });
+    f.page.viewportSize = () => ({ width: 6000, height: 4000 });
     f.send
       .mockResolvedValueOnce({ frameTree: { frame: { id: 'main' } } })
       .mockResolvedValueOnce({ executionContextId: 1 })

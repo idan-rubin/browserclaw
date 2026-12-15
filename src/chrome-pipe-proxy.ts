@@ -5,7 +5,7 @@ import type { Duplex, Readable, Writable } from 'node:stream';
 
 import WebSocket, { type RawData, WebSocketServer } from 'ws';
 
-import { MAX_CDP_MESSAGE_BYTES, oversizedReply } from './cdp-limits.js';
+import { MAX_CDP_MESSAGE_BYTES, checkCdpMessage } from './cdp-limits.js';
 
 // Remote uploads can send nearly 50 MiB of files as one base64 command.
 const MAX_CDP_COMMAND_BYTES = 256 * 1024 * 1024;
@@ -503,7 +503,8 @@ export async function startChromePipeProxy(
     let text: string | undefined;
     let parsed: Record<string, unknown>;
     try {
-      const failure = oversizedReply(message, pendingCommands);
+      const failure = checkCdpMessage(message, pendingCommands);
+      if (failure === null) return;
       if (!failure) text = message.toString('utf8');
       const value: unknown = text === undefined ? failure : JSON.parse(text);
       if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('invalid message');

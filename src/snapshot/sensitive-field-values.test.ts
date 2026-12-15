@@ -23,14 +23,14 @@ vi.mock(import('./sensitivity-guard.js'), async (original) => ({
 describe('snapshot capture budget', () => {
   it('rejects too many nodes or lines even with short labels', () => {
     expect(() => {
-      checkSnapshotNodes(Array<AXNode>(20001).fill({ nodeId: '1' }));
+      checkSnapshotNodes(Array<AXNode>(200001).fill({ nodeId: '1' }));
     }).toThrow(/node limit/);
     expect(() => {
-      checkSnapshotText('x\n'.repeat(20000));
+      checkSnapshotText('x\n'.repeat(200000));
     }).toThrow(/size limit/);
   });
   it('shares the limit across stages and resets it for the next snapshot', async () => {
-    const text = 'x'.repeat(2 * 1024 * 1024);
+    const text = 'x'.repeat(8 * 1024 * 1024);
     const step = async () => {
       checkSnapshotText(text);
       await Promise.resolve();
@@ -311,7 +311,7 @@ describe('takeRedactedAiSnapshotText', () => {
   );
 
   it('rejects oversized snapshot text before parsing fields', async () => {
-    const page = singleFramePage({ ariaSnapshot: () => Promise.resolve('x'.repeat(2 * 1024 * 1024 + 1)) });
+    const page = singleFramePage({ ariaSnapshot: () => Promise.resolve('x'.repeat(8 * 1024 * 1024 + 1)) });
     await expect(takeRedactedAiSnapshotText(page, 1000)).rejects.toThrow(/snapshot.*limit/i);
   });
 
