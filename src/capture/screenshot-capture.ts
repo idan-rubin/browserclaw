@@ -1,35 +1,28 @@
 import type { CDPSession, Page } from 'playwright-core';
 
 import { raceWithAbort } from '../abort.js';
+import { MAX_SCREENSHOT_BYTES } from '../cdp-limits.js';
 import { newPageCdpSession } from '../cdp-session.js';
-import { getPageEmulationState, runPageEmulationTransition } from '../page-emulation.js';
+import { getPageEmulationSession, getPageEmulationState, runPageEmulationTransition } from '../page-emulation.js';
 import { isHeadlessContext } from '../page-utils.js';
 import type { RefTarget } from '../ref-target.js';
 
 interface CaptureOptions {
   type: 'png' | 'jpeg';
   fullPage?: boolean;
-  timeoutMs?: number;
+  timeoutMs?: number | 'page';
   signal?: AbortSignal;
 }
 
 /** Keep the target rendering for the capture without focusing a headed browser. */
-export async function withScreenshotRendering<T>(
-  page: Page,
-  signal: AbortSignal | undefined,
-  capture: () => Promise<T>,
-  renderingTimeoutMs?: number,
-): Promise<T> {
-  const renderDeadline = () =>
-    signal ?? (renderingTimeoutMs === undefined ? undefined : AbortSignal.timeout(renderingTimeoutMs));
-  let stageSignal = renderDeadline();
-  stageSignal?.throwIfAborted();
+async function withScreenshotRendering<T>(page: Page, signal: AbortSignal, capture: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
   if (isHeadlessContext(page.context())) {
     await raceWithAbort(
       page.bringToFront().catch(() => undefined),
-      stageSignal,
+      signal,
     );
-    stageSignal?.throwIfAborted();
+    signal.throwIfAborted();
     return await capture();
   }
 
@@ -41,10 +34,10 @@ export async function withScreenshotRendering<T>(
   const onAbort = () => {
     void detach();
   };
-  signal?.addEventListener('abort', onAbort, { once: true });
+  signal.addEventListener('abort', onAbort, { once: true });
   try {
-    session = await raceWithAbort(pending, stageSignal);
-    stageSignal?.throwIfAborted();
+    session = await raceWithAbort(pending, signal);
+    signal.throwIfAborted();
     if (session) {
       const cdp = session;
       cdp.on('Page.screencastFrame', ({ sessionId }) => {
@@ -54,29 +47,56 @@ export async function withScreenshotRendering<T>(
         cdp
           .send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 1, maxHeight: 1 })
           .catch(() => undefined),
-        stageSignal,
+        signal,
       );
     }
-    stageSignal?.throwIfAborted();
-    // The native screenshot can have its own page/context timeout. Only an
-    // explicit caller deadline spans both the native capture and CDP cleanup.
-    stageSignal = signal;
+    signal.throwIfAborted();
     return await capture();
   } finally {
-    const cleanupSignal = stageSignal ?? renderDeadline();
     try {
-      if (session && cleanupSignal?.aborted !== true) {
+      if (session && !signal.aborted) {
         await raceWithAbort(
           session.send('Page.stopScreencast').catch(() => undefined),
-          cleanupSignal,
+          signal,
         );
       }
     } finally {
-      signal?.removeEventListener('abort', onAbort);
+      signal.removeEventListener('abort', onAbort);
       const released = detach();
-      if (cleanupSignal?.aborted !== true) await raceWithAbort(released, cleanupSignal);
+      if (!signal.aborted) await raceWithAbort(released, signal);
     }
   }
+}
+
+const MAX_DIMENSION = 16_384;
+const MAX_PIXELS = 16_777_216;
+
+function checkDimensions(size: { width: number; height: number }, scale: number): void {
+  const width = Math.ceil(size.width * scale);
+  const height = Math.ceil(size.height * scale);
+  if (!(width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION && width * height <= MAX_PIXELS))
+    throw new Error('Screenshot dimensions exceed the capture limit.');
+}
+
+function checkImageSize(bytes: number): void {
+  if (bytes > MAX_SCREENSHOT_BYTES) throw new Error('Screenshot exceeds the capture byte limit.');
+}
+
+async function readDeviceScale(session: CDPSession): Promise<number> {
+  const { frameTree } = await session.send('Page.getFrameTree');
+  const { executionContextId } = await session.send('Page.createIsolatedWorld', {
+    frameId: frameTree.frame.id,
+    worldName: 'browserclaw-screenshot',
+  });
+  const { result } = await session.send('Runtime.evaluate', {
+    expression: 'window.devicePixelRatio',
+    contextId: executionContextId,
+    returnByValue: true,
+  });
+  const scale: unknown = result.value;
+  if (typeof scale !== 'number' || !Number.isFinite(scale) || scale <= 0)
+    throw new Error('Cannot determine screenshot pixel scale.');
+  return scale;
 }
 
 /** Use the session that owns device metrics so capture does not reset mobile emulation. */
@@ -95,17 +115,31 @@ async function capturePageScreenshot(
   try {
     await element?.scrollIntoViewIfNeeded({ timeout: remaining(), signal });
     signal.throwIfAborted();
-    if (!owner) {
-      return await (element
-        ? element.screenshot({ type: options.type, timeout: remaining() })
-        : page.screenshot({ type: options.type, fullPage: Boolean(options.fullPage), timeout: remaining() }));
+    const session = owner?.session ?? (await getPageEmulationSession(page));
+    const scale = owner?.deviceScaleFactor ?? (await readDeviceScale(session));
+    signal.throwIfAborted();
+    if (!owner && !locator && options.fullPage !== true) {
+      const viewport = page.viewportSize();
+      if (viewport) {
+        checkDimensions(viewport, scale);
+        const buffer = await page.screenshot({
+          type: options.type,
+          timeout: options.timeoutMs === 'page' ? undefined : remaining(),
+        });
+        checkImageSize(buffer.byteLength);
+        return buffer;
+      }
     }
     const box = element ? await element.boundingBox() : undefined;
     if (locator && (box === null || box === undefined || box.width === 0 || box.height === 0)) {
       throw new Error('Cannot take a screenshot of an element that is not visible or has no size');
     }
-    const metrics = await owner.session.send('Page.getLayoutMetrics');
+    const metrics = await session.send('Page.getLayoutMetrics');
     const visual = metrics.cssVisualViewport;
+    const viewport = owner?.viewport ?? {
+      width: visual.clientWidth * visual.scale,
+      height: visual.clientHeight * visual.scale,
+    };
     let clip = { ...metrics.cssContentSize, scale: 1 };
     if (box) {
       const x = Math.floor(box.x + visual.pageX);
@@ -121,20 +155,22 @@ async function capturePageScreenshot(
       clip = {
         x: visual.pageX,
         y: visual.pageY,
-        width: Math.ceil(owner.viewport.width / visual.scale),
-        height: Math.ceil(owner.viewport.height / visual.scale),
+        width: Math.ceil(viewport.width / visual.scale),
+        height: Math.ceil(viewport.height / visual.scale),
         scale: visual.scale,
       };
     }
     const captureBeyondViewport =
       (options.fullPage === true || locator !== undefined) &&
-      (clip.width > owner.viewport.width || clip.height > owner.viewport.height);
+      (clip.width > viewport.width || clip.height > viewport.height);
     signal.throwIfAborted();
-    const result = await owner.session.send('Page.captureScreenshot', {
+    checkDimensions(clip, clip.scale * scale);
+    const result = await session.send('Page.captureScreenshot', {
       format: options.type,
       clip,
       captureBeyondViewport,
     });
+    checkImageSize(Buffer.byteLength(result.data, 'base64'));
     return Buffer.from(result.data, 'base64');
   } finally {
     try {
@@ -159,7 +195,7 @@ export async function captureScreenshotWithEmulation(
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
   signal.throwIfAborted();
-  const timeoutMs = options.timeoutMs ?? 20_000;
+  const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : 20_000;
   const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : undefined;
   const timer =
     timeoutMs > 0

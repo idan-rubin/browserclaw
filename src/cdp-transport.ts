@@ -2,8 +2,9 @@ import { chromium, type Browser, type ConnectOverCDPTransport } from 'playwright
 
 import { createPopupFence } from './actions/popup-fence.js';
 import { createHistoryRestore, type FrameTree } from './cdp-history.js';
+import { oversizedReply } from './cdp-limits.js';
 import { cdpNetworkLogs, createCdpNetworkLog, type ReadFrameTree } from './cdp-network-log.js';
-import { cdpMessageText, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
+import { cdpMessageBuffer, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { connectLocalChromePipe } from './chrome-pipe-proxy.js';
 import { DownloadProgress } from './download-budget.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
@@ -174,10 +175,18 @@ export async function connectOverPinnedCdp(
     if (local) local.send(message);
     else socket?.send(JSON.stringify(message));
   };
+  const socketCommands = new Map<number, { method: string; sessionId?: string }>();
   const write = (message: object): void => {
     const command = record(message);
     const id = command?.id;
     const sessionId = command?.sessionId;
+    if (socket && typeof id === 'number' && typeof command?.method === 'string') {
+      if (socketCommands.size >= 10_000) throw new Error('Too many pending CDP commands');
+      socketCommands.set(id, {
+        method: command.method,
+        sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+      });
+    }
     if (initializing && typeof id === 'number' && id > 0 && typeof sessionId === 'string' && sessionId !== '')
       pendingSessionCommands.set(id, { sessionId, sentAt: Date.now() });
     try {
@@ -431,7 +440,9 @@ export async function connectOverPinnedCdp(
   socket?.on('message', (raw) => {
     if (closeReason !== undefined) return;
     try {
-      const message = record(JSON.parse(cdpMessageText(raw)) as unknown);
+      const data = cdpMessageBuffer(raw);
+      const message = oversizedReply(data, socketCommands) ?? record(JSON.parse(data.toString('utf8')) as unknown);
+      if (typeof message?.id === 'number') socketCommands.delete(message.id);
       if (!message) throw new Error('Invalid CDP message');
       receive(message);
     } catch {

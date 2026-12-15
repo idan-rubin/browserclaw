@@ -32,6 +32,9 @@ function fixture() {
   const commands: string[] = [];
   const send = vi.fn((method: string) => {
     commands.push(method);
+    if (method === 'Page.getFrameTree') return Promise.resolve({ frameTree: { frame: { id: 'main' } } });
+    if (method === 'Page.createIsolatedWorld') return Promise.resolve({ executionContextId: 1 });
+    if (method === 'Runtime.evaluate') return Promise.resolve({ result: { value: 1 } });
     if (method === 'Page.getLayoutMetrics')
       return Promise.resolve({
         cssVisualViewport: { pageX: 4, pageY: 12, scale: 2 },
@@ -51,6 +54,7 @@ function fixture() {
   const screenshot = vi.fn(() => Promise.resolve(Buffer.from('plain')));
   const page = Object.assign(events, {
     context: () => ({ newCDPSession: attach }),
+    viewportSize: () => ({ width: 800, height: 600 }),
     setViewportSize: viewport,
     addInitScript: vi.fn(() => Promise.resolve()),
     screenshot,
@@ -109,7 +113,7 @@ describe('page-owned emulation', () => {
   it('clears device metrics only when resizing away from their owning viewport', async () => {
     const f = fixture();
     const state = getPageEmulationState(f.page);
-    state.metricsOwner = { session: f.session, viewport: { width: 390, height: 664 } };
+    state.metricsOwner = { session: f.session, deviceScaleFactor: 1, viewport: { width: 390, height: 664 } };
     await setViewportSizeOnPage(f.page, { width: 390, height: 664 });
     expect(f.send).not.toHaveBeenCalled();
     await setViewportSizeOnPage(f.page, { width: 900, height: 700 });
@@ -157,13 +161,31 @@ describe('emulation-safe screenshot', () => {
       detach: vi.fn(() => Promise.resolve()),
     });
     f.attach.mockResolvedValue(rendering as unknown as CDPSession);
+    getPageEmulationState(f.page).session = Promise.resolve(f.session);
     return { ...f, rendering };
   }
+
+  it('rejects an excessive screenshot area before requesting pixels', async () => {
+    const f = screenshotFixture();
+    getPageEmulationState(f.page).metricsOwner = {
+      session: f.session,
+      deviceScaleFactor: 1,
+      viewport: { width: 800, height: 600 },
+    };
+    f.send.mockResolvedValueOnce({
+      cssContentSize: { x: 0, y: 0, width: 10000, height: 10000 },
+      cssVisualViewport: { scale: 1 },
+    });
+    await expect(captureScreenshotWithEmulation(f.page, { type: 'png', fullPage: true })).rejects.toThrow(
+      /screenshot.*limit/i,
+    );
+    expect(f.send.mock.calls.some(([method]) => method === 'Page.captureScreenshot')).toBe(false);
+  });
 
   it('captures via the metrics-owning session with visual viewport scale and restores touch', async () => {
     const f = screenshotFixture();
     const state = getPageEmulationState(f.page);
-    state.metricsOwner = { session: f.session, viewport: { width: 390, height: 664 } };
+    state.metricsOwner = { session: f.session, deviceScaleFactor: 1, viewport: { width: 390, height: 664 } };
     state.touch = { session: f.session, enabled: true, maxTouchPoints: 5 };
     expect(await captureScreenshotWithEmulation(f.page, { type: 'png' })).toEqual(Buffer.from('image'));
     expect(f.send).toHaveBeenCalledWith('Page.captureScreenshot', {
@@ -175,17 +197,62 @@ describe('emulation-safe screenshot', () => {
     expect(f.screenshot).not.toHaveBeenCalled();
   });
 
-  it('uses native Playwright capture when no device metrics are owned', async () => {
+  it('pins a full page clip on the page emulation session', async () => {
     const f = screenshotFixture();
-    expect(await captureScreenshotWithEmulation(f.page, { type: 'jpeg', fullPage: true })).toEqual(
-      Buffer.from('plain'),
+    await captureScreenshotWithEmulation(f.page, { type: 'jpeg', fullPage: true });
+    expect(f.send).toHaveBeenCalledWith(
+      'Page.captureScreenshot',
+      expect.objectContaining({ clip: { x: 0, y: 0, width: 800, height: 1400, scale: 1 } }),
     );
+    f.events.emit('close');
+    await Promise.resolve();
+    expect(f.detach).toHaveBeenCalledOnce();
+    expect(f.screenshot).not.toHaveBeenCalled();
+  });
+
+  it('checks scaled element pixels before capturing', async () => {
+    const f = screenshotFixture();
+    getPageEmulationState(f.page).metricsOwner = {
+      session: f.session,
+      viewport: { width: 800, height: 600 },
+      deviceScaleFactor: 3,
+    };
+    const dispose = vi.fn();
+    const locator = {
+      elementHandle: () =>
+        Promise.resolve({
+          scrollIntoViewIfNeeded: vi.fn(),
+          boundingBox: () => Promise.resolve({ x: 0, y: 0, width: 1800, height: 1400 }),
+          dispose,
+        }),
+    } as unknown as Locator;
+    await expect(captureScreenshotWithEmulation(f.page, { type: 'png' }, locator)).rejects.toThrow(
+      /screenshot.*limit/i,
+    );
+    expect(f.commands).toEqual(['Page.getLayoutMetrics']);
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('checks the actual device scale of an externally configured viewport', async () => {
+    const f = screenshotFixture();
+    f.page.viewportSize = () => ({ width: 3000, height: 2000 });
+    f.send
+      .mockResolvedValueOnce({ frameTree: { frame: { id: 'main' } } })
+      .mockResolvedValueOnce({ executionContextId: 1 })
+      .mockResolvedValueOnce({ result: { value: 2 } });
+    await expect(captureScreenshotWithEmulation(f.page, { type: 'png' })).rejects.toThrow(/screenshot.*limit/i);
+    expect(f.screenshot).not.toHaveBeenCalled();
+  });
+
+  it('uses native Playwright capture for a configured viewport', async () => {
+    const f = screenshotFixture();
+    expect(await captureScreenshotWithEmulation(f.page, { type: 'jpeg' })).toEqual(Buffer.from('plain'));
     expect(f.screenshot).toHaveBeenCalledOnce();
     const timeout = (f.screenshot.mock.calls[0] as unknown as [{ timeout: number }])[0].timeout;
     expect(timeout).toBeGreaterThan(0);
     expect(timeout).toBeLessThanOrEqual(20_000);
     expect(f.rendering.detach).toHaveBeenCalledOnce();
-    expect(f.send).not.toHaveBeenCalled();
+    expect(f.commands).not.toContain('Page.captureScreenshot');
   });
 
   it('keeps a timed-out capture fenced until its underlying work settles', async () => {

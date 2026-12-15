@@ -15,12 +15,18 @@ function deferred<T>() {
 
 function fixture() {
   const cdp = Object.assign(new EventEmitter(), {
-    send: vi.fn<(method: string, params?: unknown) => Promise<void>>().mockResolvedValue(undefined),
+    send: vi.fn<(method: string, params?: unknown) => Promise<unknown>>((method) => {
+      if (method === 'Page.getFrameTree') return Promise.resolve({ frameTree: { frame: { id: 'main' } } });
+      if (method === 'Page.createIsolatedWorld') return Promise.resolve({ executionContextId: 1 });
+      if (method === 'Runtime.evaluate') return Promise.resolve({ result: { value: 1 } });
+      return Promise.resolve();
+    }),
     detach: vi.fn(() => Promise.resolve()),
   });
   const context = { newCDPSession: vi.fn(() => Promise.resolve(cdp)) };
   const page = Object.assign(new EventEmitter(), {
     context: () => context,
+    viewportSize: () => ({ width: 800, height: 600 }),
     screenshot: vi.fn(() => Promise.resolve(Buffer.from('image'))),
     bringToFront: vi.fn(),
   });
