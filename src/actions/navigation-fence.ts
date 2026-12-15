@@ -91,6 +91,7 @@ export interface FenceOwner {
 }
 
 export interface PopupOpener {
+  detached: () => boolean;
   claimers: () => FenceInvocation[];
   standingPolicy: () => BrowserNavigationPolicyOptions | undefined;
   reportClosedPopup: (error: unknown) => void;
@@ -335,24 +336,31 @@ export function decideOpenedDocument(
       return;
     }
     const [invocation, ...rest] = remaining;
+    const next = async (): Promise<void> => {
+      if (opener.detached()) {
+        if (!standing.current()) {
+          await settle.stop();
+          return;
+        }
+        for (const { policy } of remaining) await assertBrowserNavigationAllowed({ url: document.url, ...policy });
+        await decideStanding();
+        return;
+      }
+      invocation.assertTargetCurrent();
+      await chain(rest);
+    };
     try {
-      if (invocation.isOpen()) {
-        const next = async (): Promise<void> => {
-          invocation.assertTargetCurrent();
-          await chain(rest);
-        };
-        if (invocation.handleDocument) {
-          await invocation.handleDocument(
-            { continue: next, fallback: next, abort: settle.stop, preserve: settle.stop },
-            { url: () => document.url, isTopLevel: () => false },
-          );
-          return;
-        }
+      if (invocation.isOpen() && invocation.handleDocument) {
+        await invocation.handleDocument(
+          { continue: next, fallback: next, abort: settle.stop, preserve: settle.stop },
+          { url: () => document.url, isTopLevel: () => false },
+        );
+        return;
+      }
+      if (invocation.isOpen() || opener.detached()) {
         await assertBrowserNavigationAllowed({ url: document.url, ...invocation.policy });
-        if (invocation.isOpen()) {
-          await chain(rest);
-          return;
-        }
+        await next();
+        return;
       }
     } catch (error) {
       invocation.fail(error);
@@ -434,7 +442,8 @@ const WORKER_POLICY = `(() => {
 })();`;
 
 function requiresWorkerGuard(policy: BrowserNavigationPolicyOptions): boolean {
-  return !usesBrowserEgress(policy.standingSsrfPolicy ?? policy.ssrfPolicy) && !unrestrictedNetwork(policy);
+  const destinations = policy.standingSsrfPolicy ?? policy.ssrfPolicy;
+  return destinations?.blockWorkers ?? (!usesBrowserEgress(destinations) && !unrestrictedNetwork(policy));
 }
 
 function unrestrictedNetwork(policy: BrowserNavigationPolicyOptions): boolean {
@@ -1118,6 +1127,7 @@ export function createTabFence(
   };
   let stopOwning = owner.onClose(onPageClose);
   const opener: PopupOpener = {
+    detached: () => !states.has(rootTarget),
     claimers: () => {
       const own = [...invocations].filter((invocation) => invocation.admitsDocuments());
       return own.length > 0 || !birth || committed ? own : birth.opener.claimers();

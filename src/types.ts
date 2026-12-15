@@ -54,6 +54,13 @@ export interface SsrfPolicy {
    */
   requireAllowlistedHostnames?: boolean;
   /**
+   * Block new workers in managed HTML documents. Defaults to true on restricted
+   * connections without BrowserClaw's launch proxy. When false on an external
+   * browser, worker requests need network-level controls. Does not change page
+   * navigation checks or stop workers that are already running.
+   */
+  blockWorkers?: boolean;
+  /**
    * Allow navigation to the RFC 2544 benchmark testing range (198.18.0.0/15).
    * This range is blocked by default. Enable only in proxy/fake-IP networking
    * environments where this range is used for legitimate routing.

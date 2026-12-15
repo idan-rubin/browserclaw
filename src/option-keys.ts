@@ -63,6 +63,7 @@ const SSRF_POLICY_KEYS: OptionKeys<SsrfPolicy> = {
   hostnameAllowlist: '?',
   blockedHostnames: '?',
   requireAllowlistedHostnames: '?',
+  blockWorkers: '?',
   allowRfc2544BenchmarkRange: '?',
   allowIpv6UniqueLocalRange: '?',
 };

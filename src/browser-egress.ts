@@ -10,7 +10,7 @@ export function usesBrowserEgress(policy?: SsrfPolicy): boolean {
   return policy !== undefined && protectedPolicies.has(policy);
 }
 
-const active = new Map<string, { port: number; policy: SsrfPolicy }>();
+const active = new Map<string, { port: number; policy: SsrfPolicy; defaultPolicy: boolean }>();
 
 export function browserEgress(cdpUrl: string) {
   return active.get(cdpUrl.replace(/\/$/, ''));
@@ -41,7 +41,6 @@ async function connectDestination(client: Socket, policy: SsrfPolicy): Promise<v
   const upstream = new Socket();
   client.once('close', () => upstream.destroy());
   upstream.once('error', () => client.destroy());
-  upstream.once('close', () => client.destroy());
   upstream.setNoDelay();
   upstream.connect({ host: pin.hostname, port, lookup: pin.lookup });
   await once(upstream, 'connect');
@@ -69,10 +68,10 @@ export async function startBrowserEgress(policy: SsrfPolicy) {
   let endpoint: string | undefined;
   return {
     args: [`--proxy-server=socks5://127.0.0.1:${String(port)}`, '--proxy-bypass-list=<-loopback>', '--disable-quic'],
-    bind(cdpUrl: string) {
+    bind(cdpUrl: string, defaultPolicy: boolean) {
       protectedPolicies.add(policy);
       endpoint = cdpUrl;
-      active.set(cdpUrl, { port, policy });
+      active.set(cdpUrl, { port, policy, defaultPolicy });
     },
     close: () => {
       protectedPolicies.delete(policy);

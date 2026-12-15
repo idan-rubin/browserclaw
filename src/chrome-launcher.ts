@@ -1567,7 +1567,7 @@ export async function launchChrome(opts: LaunchOptions = {}, policy?: SsrfPolicy
   const egress = await startBrowserEgress(policy);
   try {
     const chrome = await startChrome(opts, egress.args);
-    egress.bind(chrome.cdpUrl);
+    egress.bind(chrome.cdpUrl, opts.ssrfPolicy === undefined);
     chrome.proc.once('exit', egress.close);
     if (chrome.proc.exitCode !== null || chrome.proc.signalCode !== null) egress.close();
     return chrome;

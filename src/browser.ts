@@ -2341,6 +2341,9 @@ export class BrowserClaw {
    * Connect to an already-running Chrome instance via its CDP endpoint.
    *
    * The Chrome instance must have been started with `--remote-debugging-port`.
+   * By default, list trusted hosts in `ssrfPolicy.hostnameAllowlist` and expect
+   * new workers to be blocked in managed HTML documents. Set `ssrfPolicy.blockWorkers`
+   * to false only if the browser's network controls cover worker traffic.
    *
    * @param cdpUrl - CDP endpoint URL (e.g. `'http://localhost:9222'`)
    * @returns A connected BrowserClaw instance

@@ -95,7 +95,7 @@ describe('assertKnownOptions', () => {
       assertKnownOptions('BrowserClaw.launch', { headless: true, ssrfPolicy: { hostnameAllowList: ['example.com'] } });
     });
     expect(err.message).toBe(
-      'BrowserClaw.launch() got unknown option "ssrfPolicy.hostnameAllowList". Expected ssrfPolicy: { dangerouslyAllowPrivateNetwork?, allowPrivateNetwork?, allowedHostnames?, hostnameAllowlist?, blockedHostnames?, requireAllowlistedHostnames?, allowRfc2544BenchmarkRange?, allowIpv6UniqueLocalRange? }. Details: npx browserclaw help BrowserClaw.launch',
+      'BrowserClaw.launch() got unknown option "ssrfPolicy.hostnameAllowList". Expected ssrfPolicy: { dangerouslyAllowPrivateNetwork?, allowPrivateNetwork?, allowedHostnames?, hostnameAllowlist?, blockedHostnames?, requireAllowlistedHostnames?, blockWorkers?, allowRfc2544BenchmarkRange?, allowIpv6UniqueLocalRange? }. Details: npx browserclaw help BrowserClaw.launch',
     );
   });
 

@@ -134,7 +134,7 @@ It prints the page the way your model reads it. These are the lines for the to-d
     - textbox "What needs to be done?" [active] [ref=e6]
 ```
 
-In 0.23, `launch()` checks the destination IP when Chrome connects. With `connect()`, Chrome controls DNS, so the default policy requires trusted hostnames. Include the CDP endpoint, website and asset hosts in `ssrfPolicy.hostnameAllowlist`. See the [navigation policy](docs/api.md#ssrf-policy-navigating-agent-supplied-urls).
+In 0.23, `launch()` checks the destination IP when Chrome connects. With `connect()`, Chrome controls DNS, so the default policy requires trusted hostnames. Include the CDP endpoint, website and asset hosts in `ssrfPolicy.hostnameAllowlist`. Restricted connections also block new workers by default. If network controls cover worker traffic, set `ssrfPolicy.blockWorkers: false` to allow them. See the [navigation policy](docs/api.md#ssrf-policy-navigating-agent-supplied-urls).
 
 Pointing it at your own dev server? Private-network addresses are blocked by default, and `localhost` is one of them. Allow it by name:
 

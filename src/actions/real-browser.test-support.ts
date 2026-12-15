@@ -87,13 +87,13 @@ export async function launchScratchBrowser(
     const cdpPort = 19000 + Math.floor(Math.random() * 900);
     try {
       const browser = await BrowserClaw.launch({
+        ssrfPolicy: { dangerouslyAllowPrivateNetwork: true },
         ...limits,
         headless: true,
         noSandbox: process.platform === 'linux',
         executablePath: realBrowserExecutable,
         userDataDir,
         cdpPort,
-        ssrfPolicy: limits.ssrfPolicy ?? { dangerouslyAllowPrivateNetwork: true },
       });
       return {
         browser,

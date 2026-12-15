@@ -6,6 +6,55 @@ import { expect, it } from 'vitest';
 
 import { launchScratchBrowser, realBrowserExecutable, startTestSite } from './real-browser.test-support.js';
 
+it.skipIf(realBrowserExecutable === undefined).each([undefined, {}])(
+  'handles page-generated downloads with launch policy %j',
+  async (ssrfPolicy) => {
+    const root = await mkdtemp(join(tmpdir(), 'bc-exports-'));
+    const { browser, stop } = await launchScratchBrowser({ ssrfPolicy, allowedOutputRoots: [root] });
+    try {
+      const page = await browser.currentPage();
+      await page.evaluate(`() => {
+        const link = document.createElement('a');
+        link.textContent = 'Export';
+        link.download = 'report.txt';
+        link.href = URL.createObjectURL(new Blob(['report']));
+        document.body.append(link);
+      }`);
+      const { refs } = await page.snapshot();
+      const ref = Object.keys(refs).find((key) => refs[key].name === 'Export');
+      if (ref === undefined) throw new Error('Missing export link');
+      const blob = join(root, 'blob.txt');
+      const clicked = page.download(ref, blob, { timeoutMs: 5000 });
+      if (ssrfPolicy === undefined) {
+        await clicked;
+        expect(await readFile(blob, 'utf8')).toBe('report');
+      } else {
+        await expect(clicked).rejects.toThrow('Navigation result blocked');
+      }
+      const path = join(root, 'data.txt');
+      const pending = Promise.all([
+        page.waitForDownload({ path, timeoutMs: 5000 }),
+        page.evaluate(`() => {
+          const link = document.querySelector('a');
+          link.href = 'data:text/plain,report';
+          link.click();
+        }`),
+      ]);
+      if (ssrfPolicy === undefined) {
+        await pending;
+        expect(await readFile(path, 'utf8')).toBe('report');
+      } else {
+        await expect(pending).rejects.toThrow('Navigation result blocked');
+        expect(await readdir(root)).toEqual([]);
+      }
+    } finally {
+      await stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30000,
+);
+
 it.skipIf(realBrowserExecutable === undefined)(
   'limits streamed downloads during staging and shares the quota across tabs',
   async () => {
