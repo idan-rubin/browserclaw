@@ -130,6 +130,11 @@ async function capturePageScreenshot(
         return buffer;
       }
     }
+    const waitForFonts = async () => {
+      await document.fonts.ready;
+    };
+    await raceWithAbort(element ? element.evaluate(waitForFonts) : page.evaluate(waitForFonts), signal);
+    signal.throwIfAborted();
     const box = element ? await element.boundingBox() : undefined;
     if (locator && (box === null || box === undefined || box.width === 0 || box.height === 0)) {
       throw new Error('Cannot take a screenshot of an element that is not visible or has no size');

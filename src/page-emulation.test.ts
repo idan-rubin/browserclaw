@@ -54,6 +54,7 @@ function fixture() {
   const screenshot = vi.fn(() => Promise.resolve(Buffer.from('plain')));
   const page = Object.assign(events, {
     context: () => ({ newCDPSession: attach }),
+    evaluate: vi.fn(() => Promise.resolve()),
     viewportSize: () => ({ width: 800, height: 600 }),
     setViewportSize: viewport,
     addInitScript: vi.fn(() => Promise.resolve()),
@@ -197,6 +198,23 @@ describe('emulation-safe screenshot', () => {
     expect(f.screenshot).not.toHaveBeenCalled();
   });
 
+  it('cancels a font wait before measuring the full page', async () => {
+    vi.useFakeTimers();
+    const f = screenshotFixture();
+    const fonts = deferred<undefined>();
+    const evaluate = vi.fn(() => fonts.promise);
+    Object.assign(f.page, { evaluate });
+    const capture = captureScreenshotWithEmulation(f.page, { type: 'png', fullPage: true, timeoutMs: 25 });
+    const rejected = expect(capture).rejects.toThrow('timed out');
+    await vi.advanceTimersByTimeAsync(25);
+    await rejected;
+    expect(evaluate).toHaveBeenCalledOnce();
+    fonts.resolve(undefined);
+    await getPageEmulationState(f.page).transitionTail;
+    expect(f.commands).not.toContain('Page.getLayoutMetrics');
+    expect(f.commands).not.toContain('Page.captureScreenshot');
+  });
+
   it('pins a full page clip on the page emulation session', async () => {
     const f = screenshotFixture();
     await captureScreenshotWithEmulation(f.page, { type: 'jpeg', fullPage: true });
@@ -222,6 +240,7 @@ describe('emulation-safe screenshot', () => {
       elementHandle: () =>
         Promise.resolve({
           scrollIntoViewIfNeeded: vi.fn(),
+          evaluate: () => Promise.resolve(),
           boundingBox: () => Promise.resolve({ x: 0, y: 0, width: 1800, height: 1400 }),
           dispose,
         }),
