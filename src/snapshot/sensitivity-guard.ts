@@ -118,7 +118,7 @@ function frameDocuments(tree: FrameTree, documents = new Map<string, string>()):
   return documents;
 }
 
-const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, expectedRoots, closedRoots, sharedDocuments, ...nodes) {
+const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, expectedRoots, closedRoots, sharedDocuments, readValues, ...nodes) {
   const select = (root, selector) => (root.nodeType === 1 ? Element : root.nodeType === 9 ? Document : DocumentFragment)
     .prototype.querySelectorAll.call(root, selector);
   const roots = [document, ...nodes.slice(0, closedRoots)];
@@ -139,7 +139,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
     for (const root of roots) {
       for (const frame of select(root, 'iframe')) {
         const doc = content.call(frame);
-        if (!doc || roots.length >= sharedDocuments || select(doc, selector).length) return false;
+        if (!doc || roots.length >= sharedDocuments || Document.prototype.querySelector.call(doc, selector)) return false;
         roots.push(doc);
       }
     }
@@ -223,8 +223,11 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
       return '';
     };
     for (const root of roots) {
+      if (sharedDocuments > 1 && root !== document) {
+        if (!protect && Document.prototype.querySelector.call(root, selector)) throw new Error('Child form changed');
+        continue;
+      }
       const fields = new Set(select(root, selector));
-      if (sharedDocuments > 1 && root !== document && fields.size) throw new Error('Child form changed');
       const previous = fields.size;
       for (const field of pending) if (field.getRootNode() === root) fields.add(field);
       const ordered = [...fields];
@@ -233,7 +236,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
       let segments = '';
       for (const field of ordered) {
         pending.delete(field);
-        const value = collectValue(field);
+        const value = readValues ? collectValue(field) : '';
         if (value && value.length < 6) segments += value;
         else if (value) {
           if (segments.length >= 4) values.add(segments);
@@ -247,7 +250,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
       }
       if (segments.length >= 4) values.add(segments);
     }
-    for (const field of pending) collectValue(field);
+    if (readValues) for (const field of pending) collectValue(field);
   };
   collect(true);
   for (const field of [...known, ...fresh]) mark(field);
@@ -263,7 +266,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
       clearTimeout(timer);
       inspect(observer.takeRecords());
       observer.disconnect();
-      collect();
+      if (readValues) collect();
       return { values: [...values], sensitivityChanged, elementsAdded, detached: detached.size, fresh: fresh.length };
     }
   };
@@ -481,6 +484,7 @@ async function observeFieldSensitivity<T>(
           { value: groupRoots.length },
           { value: closedRoots.length },
           { value: shared ? rootsByFrame.size : 1 },
+          { value: values !== undefined },
           ...closedRoots,
           ...known.flat(),
         ],
@@ -525,7 +529,9 @@ async function observeFieldSensitivity<T>(
     session.off('DOM.distributedNodesUpdated', onDistribution);
     session.off('DOM.childNodeInserted', onAddedDuringSetup);
     await finish().catch(() => undefined);
-    await session.send('Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => undefined);
+    // On a reused session CDP queues the release before the next capture.
+    const released = session.send('Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => undefined);
+    if (!cache) await released;
   }
 }
 
