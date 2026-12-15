@@ -171,28 +171,28 @@ export async function connectOverPinnedCdp(
         : undefined,
     );
   };
-  const send = (message: object): void => {
-    if (local) local.send(message);
-    else socket?.send(JSON.stringify(message));
-  };
   const socketCommands = new Map<number, { method: string; sessionId?: string }>();
   const write = (message: object): void => {
     const command = record(message);
     const id = command?.id;
     const sessionId = command?.sessionId;
-    if (socket && typeof id === 'number' && typeof command?.method === 'string') {
-      if (socketCommands.size >= 10_000) throw new Error('Too many pending CDP commands');
-      socketCommands.set(id, {
-        method: command.method,
-        sessionId: typeof sessionId === 'string' ? sessionId : undefined,
-      });
-    }
-    if (initializing && typeof id === 'number' && id > 0 && typeof sessionId === 'string' && sessionId !== '')
-      pendingSessionCommands.set(id, { sessionId, sentAt: Date.now() });
     try {
-      send(message);
+      if (socket && typeof id === 'number' && typeof command?.method === 'string') {
+        if (socketCommands.size >= 10_000) throw new Error('Too many pending CDP commands');
+        socketCommands.set(id, {
+          method: command.method,
+          sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+        });
+      }
+      if (initializing && typeof id === 'number' && id > 0 && typeof sessionId === 'string' && sessionId !== '')
+        pendingSessionCommands.set(id, { sessionId, sentAt: Date.now() });
+      if (local) local.send(message);
+      else socket?.send(JSON.stringify(message));
     } catch (error) {
-      if (typeof id === 'number') pendingSessionCommands.delete(id);
+      if (typeof id === 'number') {
+        pendingSessionCommands.delete(id);
+        socketCommands.delete(id);
+      }
       close();
       throw error;
     }
@@ -276,7 +276,7 @@ export async function connectOverPinnedCdp(
   ): number => {
     const id = nextInternalId--;
     if (onReply) internalReplies.set(id, onReply);
-    send({ id, method, ...(sessionId !== undefined ? { sessionId } : {}), params });
+    write({ id, method, ...(sessionId !== undefined ? { sessionId } : {}), params });
     return id;
   };
   const popupFence = createPopupFence({
