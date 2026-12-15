@@ -85,6 +85,8 @@ interface TargetLog {
   sessionId: string;
   state: Pick<PageState, 'requests' | 'nextRequestId'>;
   pending: Map<string, NetworkRequest>;
+  historyBytes: number;
+  inFlightBytes: number;
   requestKeys: WeakMap<NetworkRequest, string>;
   inFlight: Map<string, InFlightRequest>;
   frameParents: Map<string, string | undefined>;
@@ -101,12 +103,56 @@ interface TargetLog {
 }
 
 const MAX_IN_FLIGHT = 1000;
+const MAX_URL_BYTES = 8192;
+const MAX_REQUEST_BYTES = 1024 * 1024;
+const OMITTED_URL = '[URL exceeds limit]';
+
 const MAX_POPUPS = 20;
 const MAX_QUEUED_BASE64_CHARS = Math.ceil(RESPONSE_BODY_MAX_BYTES / 3) * 4;
 // A popup's attach trails its windowOpen by a few milliseconds; anything older is not that popup.
 const POPUP_PAIRING_WINDOW_MS = 1000;
 
-const pendingByState = new WeakMap<PageState, Map<string, NetworkRequest>>();
+function loggedUrl(url: string): string {
+  return url.length <= MAX_URL_BYTES && Buffer.byteLength(url) <= MAX_URL_BYTES ? url : OMITTED_URL;
+}
+
+function cacheFrame(log: TargetLog, frame: FrameTree['frame']): void {
+  if (
+    [frame.url, frame.urlFragment, frame.unreachableUrl].some(
+      (value) => value !== undefined && loggedUrl(value) !== value,
+    )
+  ) {
+    delete log.committed;
+    return;
+  }
+  log.committed = frame;
+}
+
+function requestBytes(request: Pick<NetworkRequest, 'method' | 'url' | 'failureText'>): number {
+  return (
+    Buffer.byteLength(request.url) + Buffer.byteLength(request.method) + Buffer.byteLength(request.failureText ?? '')
+  );
+}
+
+function removeInFlight(log: TargetLog, id: string): boolean {
+  const request = log.inFlight.get(id);
+  if (!request) return false;
+  log.inFlightBytes -= requestBytes(request);
+  return log.inFlight.delete(id);
+}
+
+function trimHistory(log: TargetLog): void {
+  const rows = log.state.requests;
+  const limit = rows.length > 550 ? 501 : 550;
+  while (rows.length > limit || log.historyBytes > MAX_REQUEST_BYTES) {
+    const row = rows.shift();
+    if (!row) break;
+    log.historyBytes -= requestBytes(row);
+    const key = log.requestKeys.get(row);
+    if (key !== undefined && log.pending.get(key) === row) log.pending.delete(key);
+  }
+}
+
 const logByState = new WeakMap<PageState, { log: TargetLog; isOpen: (targetId: string) => boolean }>();
 
 function settleBodyCapture(
@@ -176,7 +222,7 @@ export function documentReader(state: PageState | undefined):
         cancel = read(log.sessionId, resolve);
         signal.addEventListener('abort', cancel, { once: true });
       });
-      if (!changed() && tree?.frame.id === log.targetId) log.committed = tree.frame;
+      if (!changed() && tree?.frame.id === log.targetId) cacheFrame(log, tree.frame);
       return tree?.frame;
     } finally {
       if (cancel) signal.removeEventListener('abort', cancel);
@@ -226,7 +272,11 @@ export function watchFrameHistory(state: PageState) {
 
 export function clearNetworkRequests(state: PageState): void {
   state.requests = [];
-  pendingByState.get(state)?.clear();
+  const entry = logByState.get(state);
+  if (entry) {
+    entry.log.historyBytes = 0;
+    entry.log.pending.clear();
+  }
 }
 
 /** In-flight requests of the page, its iframes and workers, or undefined when no CDP tap observes it. */
@@ -495,7 +545,7 @@ function matchResponseBodyCaptures(
   response?: Record<string, unknown>,
 ): void {
   // Playwright does not emit a page response for Chromium's CORS preflight.
-  if (!request || request.preflight || log.responseBodyCaptures.size === 0) return;
+  if (!request || request.url === OMITTED_URL || request.preflight || log.responseBodyCaptures.size === 0) return;
   const captures: PendingBodyCapture[] = [];
   for (const capture of [...log.responseBodyCaptures]) {
     try {
@@ -565,7 +615,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
       if (drop(request)) {
         const stream = log.responseBodyStreams.get(request);
         if (stream) failResponseBodyStream(log, stream, new Error('Request ended before its response body completed.'));
-        log.inFlight.delete(id);
+        removeInFlight(log, id);
         dropped = true;
       }
     if (dropped) log.lastActivityAt = Date.now();
@@ -581,7 +631,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
   };
 
   const recordPopup = (log: TargetLog, targetId: string, url: string): void => {
-    log.popups.push({ seq: ++log.popupSeq, targetId, url });
+    log.popups.push({ seq: ++log.popupSeq, targetId, url: loggedUrl(url) });
     if (log.popups.length > MAX_POPUPS) log.popups.splice(0, log.popups.length - MAX_POPUPS);
   };
 
@@ -642,6 +692,8 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
         sessionId: id,
         state: { requests: [], nextRequestId: 0 },
         pending: new Map(),
+        historyBytes: 0,
+        inFlightBytes: 0,
         requestKeys: new WeakMap(),
         inFlight: new Map(),
         frameParents: new Map(),
@@ -706,13 +758,13 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
         log.revision++;
         const url = optionalString(frame?.url);
         if (frameId === log.targetId && loaderId !== undefined && url !== undefined)
-          log.committed = {
+          cacheFrame(log, {
             id: frameId,
             loaderId,
             url,
             urlFragment: optionalString(frame?.urlFragment),
             unreachableUrl: optionalString(frame?.unreachableUrl),
-          };
+          });
         else delete log.committed;
       }
       log.frameParents.set(frameId, parentId);
@@ -733,13 +785,13 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
     }
     // Only Playwright's own sessions are mapped, so a second session on the same tab does not double-count.
     if (method === 'Page.windowOpen') {
-      log.pendingOpens.push({ url: typeof params.url === 'string' ? params.url : '', at: Date.now() });
+      log.pendingOpens.push({ url: typeof params.url === 'string' ? loggedUrl(params.url) : '', at: Date.now() });
       if (log.pendingOpens.length > MAX_POPUPS) log.pendingOpens.shift();
       return;
     }
     if (method === 'Page.frameRequestedNavigation') {
       if (params.disposition !== 'newTab' && params.disposition !== 'newWindow') return;
-      log.dispositions.push({ url: typeof params.url === 'string' ? params.url : '', at: Date.now() });
+      log.dispositions.push({ url: typeof params.url === 'string' ? loggedUrl(params.url) : '', at: Date.now() });
       if (log.dispositions.length > MAX_POPUPS) log.dispositions.shift();
     }
   }
@@ -819,10 +871,12 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
         const row: NetworkRequest = {
           id: 'r' + String(++log.state.nextRequestId),
           timestamp: new Date().toISOString(),
-          method: request.method,
-          url: request.url,
+          method: request.method.length <= 128 ? request.method : '[method exceeds limit]',
+          url: loggedUrl(request.url),
           resourceType: resourceType(params.type),
         };
+        const bytes = requestBytes(row);
+        log.historyBytes += bytes;
         log.state.requests.push(observe(row, observation?.source));
         log.pending.set(id, row);
         log.requestKeys.set(row, id);
@@ -830,7 +884,8 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
         for (const stream of [...log.responseBodyStreams.values()])
           if (stream.requestId === id)
             failResponseBodyStream(log, stream, new Error('Request changed before its response body completed.'));
-        log.inFlight.delete(id);
+        removeInFlight(log, id);
+        log.inFlightBytes += bytes;
         log.inFlight.set(
           id,
           observe(
@@ -849,26 +904,20 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
             observation?.source,
           ),
         );
-        if (log.inFlight.size > MAX_IN_FLIGHT) {
+        while (log.inFlight.size > MAX_IN_FLIGHT || log.inFlightBytes > MAX_REQUEST_BYTES) {
           const oldest = log.inFlight.keys().next().value;
-          if (oldest !== undefined) {
-            const request = log.inFlight.get(oldest);
-            const stream = request === undefined ? undefined : log.responseBodyStreams.get(request);
-            if (stream)
-              failResponseBodyStream(
-                log,
-                stream,
-                new Error('Request tracking limit reached while streaming a response body.'),
-              );
-            log.inFlight.delete(oldest);
-          }
+          if (oldest === undefined) break;
+          const request = log.inFlight.get(oldest);
+          const stream = request === undefined ? undefined : log.responseBodyStreams.get(request);
+          if (stream)
+            failResponseBodyStream(
+              log,
+              stream,
+              new Error('Request tracking limit reached while streaming a response body.'),
+            );
+          removeInFlight(log, oldest);
         }
-        if (log.state.requests.length > 550) {
-          for (const evicted of log.state.requests.splice(0, 50)) {
-            const key = log.requestKeys.get(evicted);
-            if (key !== undefined && log.pending.get(key) === evicted) log.pending.delete(key);
-          }
-        }
+        trimHistory(log);
       } else if (method === 'Network.responseReceived') {
         const response = record(params.response);
         const status = response?.status;
@@ -889,11 +938,15 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
           const failure =
             typeof params.errorText === 'string' && params.errorText !== '' ? params.errorText : params.blockedReason;
           previous.failureText =
-            typeof failure === 'string' && failure !== '' ? truncateUtf16Safe(failure, 2048) : undefined;
+            typeof failure === 'string' && failure !== ''
+              ? Buffer.from(truncateUtf16Safe(failure, 2048)).toString()
+              : undefined;
+          log.historyBytes += Buffer.byteLength(previous.failureText ?? '');
+          trimHistory(log);
           previous.ok = false;
         }
         log.pending.delete(id);
-        if (log.inFlight.delete(id)) log.lastActivityAt = Date.now();
+        if (removeInFlight(log, id)) log.lastActivityAt = Date.now();
       }
       return observation;
     },
@@ -903,7 +956,6 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
       state.requests = log.state.requests;
       state.nextRequestId = log.state.nextRequestId;
       log.state = state;
-      pendingByState.set(state, log.pending);
       logByState.set(state, { log, isOpen });
     },
     hasPage: isOpen,
@@ -914,6 +966,7 @@ export function createCdpNetworkLog(readTree?: ReadFrameTree, send?: SendCdpComm
         failResponseBodies(log, new Error('CDP transport closed while streaming a response body.'));
         log.pending.clear();
         log.inFlight.clear();
+        log.inFlightBytes = 0;
       }
       sessions.clear();
       targets.clear();

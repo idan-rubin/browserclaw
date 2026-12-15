@@ -49,6 +49,34 @@ function fixture(
   return { log, state, attach, request, event };
 }
 
+it('bounds retained URLs in history and pending requests without altering ordinary URLs', () => {
+  const { request, log, state } = fixture();
+  log.bind('tab', state);
+  const url = 'https://example.test/article';
+  request('main', 'long', url + '?q=' + 'a'.repeat(12000));
+  request('main', 'normal', url);
+  for (const entries of [state.requests, pendingRequestsForState(state)]) {
+    expect(entries.at(-1)?.url).toBe(url);
+    expect(entries.every((entry) => Buffer.byteLength(entry.url) <= 8192)).toBe(true);
+  }
+});
+
+it('evicts large URLs by bytes in both queues and accounts for a history clear', () => {
+  const { request, log, state, event } = fixture();
+  log.bind('tab', state);
+  for (let i = 0; i < 180; i++)
+    request('main', String(i), 'https://example.test/' + String(i) + '?' + 'é'.repeat(3800));
+  for (const entries of [state.requests, pendingRequestsForState(state)]) {
+    expect(entries.reduce((total, entry) => total + Buffer.byteLength(entry.url), 0)).toBeLessThanOrEqual(1024 * 1024);
+    expect(entries.at(-1)?.url).toContain('/179?');
+  }
+  clearNetworkRequests(state);
+  for (let i = 0; i < 180; i++) event('Network.loadingFinished', 'main', String(i), {});
+  request('main', 'next', 'https://example.test/next');
+  expect(state.requests).toHaveLength(1);
+  expect(pendingRequestsForState(state)).toHaveLength(1);
+});
+
 function pendingCdpReply() {
   let resolve!: (reply: Record<string, unknown>) => void;
   let reject!: (error: unknown) => void;
