@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { insertTextViaPlaywright, pressKeyViaPlaywright } from './keyboard.js';
 
 const mocks = vi.hoisted(() => ({ getPage: vi.fn(), guard: vi.fn(), insert: vi.fn(), classify: vi.fn() }));
-vi.mock('../snapshot/sensitivity-guard.js', () => ({ withPageFieldSensitivity: mocks.classify }));
+vi.mock('../snapshot/focused-field.js', () => ({ rememberFocusedField: mocks.classify }));
 vi.mock('../connection.js', () => ({ getPageForTargetId: mocks.getPage, ensurePageState: vi.fn() }));
 vi.mock('./navigation.js', () => ({ assertInteractionNavigationCompletedSafely: mocks.guard }));
 

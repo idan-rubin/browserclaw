@@ -22,6 +22,7 @@ export function rememberTextNode(ids: Set<number> | undefined, nodeId: number): 
 
 export interface TopologyCache {
   revision: number;
+  focus?: { frame: { id: string; loaderId: string }; contextId: number };
   topology?: ObservationTopology;
 }
 
@@ -68,8 +69,13 @@ class MainRendererSession {
     page.on('crash', this.close);
     page.on('frameattached', this.reset);
     page.on('framedetached', this.reset);
-    page.on('framenavigated', this.reset);
+    page.on('framenavigated', this.resetDocument);
   }
+
+  private resetDocument = () => {
+    delete this.cache.focus;
+    this.reset();
+  };
 
   private reset = () => {
     this.cache.revision++;
@@ -86,7 +92,7 @@ class MainRendererSession {
     this.page.off('crash', this.close);
     this.page.off('frameattached', this.reset);
     this.page.off('framedetached', this.reset);
-    this.page.off('framenavigated', this.reset);
+    this.page.off('framenavigated', this.resetDocument);
     void this.session.then((session) => session.detach()).catch(() => undefined);
   };
 

@@ -533,7 +533,7 @@ const { buffer, labels, skipped } = await page.screenshotWithLabels(['e1', 'e2',
 
 In headed Chrome, screenshots capture background tabs while the user's active tab keeps focus. In detected headless Chrome, screenshots activate the target tab to render it.
 
-Screenshots are limited to 16,384 pixels wide, 131,072 pixels high, 67,108,864 pixels total and 32 MiB of PNG or JPEG data. These limits include device scaling. For a large page, capture the viewport or an individual element.
+Screenshots are limited to 16,384 pixels wide, 131,072 pixels high, and 32 MiB of PNG or JPEG data. A full page can cover up to 67,108,864 CSS pixels and up to 134,217,728 device pixels after scaling. Viewport and element captures allow up to 67,108,864 device pixels. For a large page, capture the viewport or an individual element.
 
 Screenshots and PDFs tolerate ads and other allowed child frames refreshing. If the main document navigates during capture, they discard the result and raise `NavigationRaceError`. You can retry on the new document. Both `screenshot()` and `pdf()` return a `Buffer`. Write to file with `fs.writeFileSync('out.png', screenshot)`.
 
@@ -638,7 +638,7 @@ await page.storageGet('local', undefined, { timeoutMs: 15000 }); // storage call
 
 ## Downloads
 
-Downloads and trace archives are staged privately. BrowserClaw uses a short-lived Node process to publish the file in the verified destination directory. A directory change during staging prevents publication.
+Downloads and trace archives are staged privately. BrowserClaw uses one Node helper to publish files in verified destination directories. With explicit output directories the helper starts when the browser handle is created. Otherwise it starts on demand. It exits once the last handle closes and pending saves finish. A directory change during staging prevents publication.
 
 BrowserClaw cancels downloads with no active waiter or navigation capture and removes their temporary files. Arm `waitForDownload()` before triggering a download, or use `download()`. This also applies to other tabs in the same observed browser context.
 

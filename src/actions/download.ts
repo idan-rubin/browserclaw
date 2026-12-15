@@ -26,6 +26,7 @@ import {
   type DownloadBudget,
 } from '../download-budget.js';
 import { currentDownloadProgress } from '../observation-source.js';
+import { prepareOutputPublisher } from '../output-publish.js';
 import { withRefTarget } from '../ref-target.js';
 import {
   DEFAULT_BROWSER_TMP_DIR,
@@ -375,6 +376,7 @@ export async function downloadViaPlaywright(opts: {
   const outPath = opts.path;
   if (!outPath.trim()) throw new Error('path is required');
   await resolveConfinedOutputRoot(outPath, opts);
+  prepareOutputPublisher();
 
   const page = await getPageForTargetId(opts);
   const state = ensurePageState(page);

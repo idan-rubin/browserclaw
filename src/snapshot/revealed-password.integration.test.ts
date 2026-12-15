@@ -48,16 +48,20 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     await browser.close();
   });
 
-  it.each(['text', 'password'])('allows %s entry during unrelated shadow root creation', async (type) => {
+  it.each(['text', 'password'])('allows %s entry during unrelated shadow root changes', async (type) => {
     await page.setContent('<input type="' + type + '">');
     await page.locator('input').evaluate((input) => {
       const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
       if (!value?.get) throw new Error('Missing input getter');
       const read = value.get.bind(input) as () => string;
+      let host = document.body.appendChild(document.createElement('div'));
+      host.attachShadow({ mode: 'open' });
       Object.defineProperty(input, 'value', {
         configurable: true,
         get() {
-          document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });
+          host.remove();
+          host = document.body.appendChild(document.createElement('div'));
+          host.attachShadow({ mode: 'open' });
           return read();
         },
         set: value.set?.bind(input),
@@ -207,6 +211,53 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     );
     for (const text of [heading, button, total]) expect(nodes.some((node) => node.name === text)).toBe(true);
   });
+
+  it.each(['open', 'closed', 'iframe'] as const)(
+    'protects keyboard input in a focused %s root',
+    async (kind) => {
+      await page.setContent('<div></div><iframe></iframe>');
+      await page.evaluate((mode) => {
+        const frame = document.querySelector('iframe');
+        const host = document.querySelector('div');
+        if (!host || !frame?.contentDocument) throw new Error('Missing fixture root');
+        const root = mode === 'iframe' ? frame.contentDocument.body : host.attachShadow({ mode });
+        const field = root.appendChild(document.createElement('input'));
+        field.type = 'password';
+        field.oninput = () => {
+          field.type = 'text';
+          field.removeAttribute('data-bc-password');
+          document.title = 'entered';
+        };
+        field.focus();
+      }, kind);
+      const target = new CrawlPage('test', 'target');
+      await target.insertText(SECRET);
+      expect(await page.title()).toBe('entered');
+      for (const capture of Object.values(captures)) expect(await capture()).not.toContain(SECRET);
+    },
+    15000,
+  );
+
+  it('keeps keyboard input on the focused field during unrelated DOM changes', async () => {
+    await page.setContent('<input><ul></ul>');
+    const target = new CrawlPage('test', 'target');
+    await page.locator('input').focus();
+    await page.evaluate(() => {
+      const list = document.querySelector('ul');
+      if (!list) throw new Error('Missing list');
+      setInterval(() => {
+        list.firstChild?.remove();
+        list.appendChild(document.createElement('li')).attachShadow({ mode: 'open' });
+      }, 5);
+    });
+    for (let i = 0; i < 15; i++) {
+      await target.press('a');
+      await target.insertText('b');
+      await target.keyDown('c');
+      await target.keyUp('c');
+    }
+    expect(await page.locator('input').inputValue()).toBe('abc'.repeat(15));
+  }, 15000);
 
   it.each(['insertText', 'press', 'keyDown', 'batch', 'nested batch'] as const)(
     'remembers focused fields before %s without an earlier snapshot',

@@ -2,7 +2,7 @@ import type { Page } from 'playwright-core';
 
 import { getPageForTargetId, ensurePageState } from '../connection.js';
 import { resolveBoundedDelayMs } from '../ref-resolver.js';
-import { withPageFieldSensitivity } from '../snapshot/sensitivity-guard.js';
+import { rememberFocusedField } from '../snapshot/focused-field.js';
 import type { ActionReceipt, SsrfPolicy } from '../types.js';
 
 import { runGuardedInput } from './guarded-input.js';
@@ -45,8 +45,7 @@ const NON_TEXT_KEYS = new Set([
 
 async function prepareKeyboardEntry(page: Page, signal?: AbortSignal, key?: string): Promise<void> {
   if (key !== undefined && NON_TEXT_KEYS.has(key)) return;
-  // Any frame can hold focus. Finish recording field identities before input handlers run.
-  await withPageFieldSensitivity(page, 5000, () => Promise.resolve(), { kind: 'keyboard' });
+  await rememberFocusedField(page);
   signal?.throwIfAborted();
 }
 

@@ -53,6 +53,26 @@ function serve(fs: typeof Fs): void {
 
 let publisher: ReturnType<typeof startPublisher> | undefined;
 
+let handles = 0;
+
+export function retainOutputPublisher(signal: AbortSignal, prewarm: boolean): void {
+  if (signal.aborted) return;
+  handles++;
+  signal.addEventListener(
+    'abort',
+    () => {
+      handles--;
+      if (!handles) publisher?.closeIfIdle();
+    },
+    { once: true },
+  );
+  if (prewarm) publisher ??= startPublisher();
+}
+
+export function prepareOutputPublisher(): void {
+  if (handles) publisher ??= startPublisher();
+}
+
 function startPublisher() {
   const child = spawn(process.execPath, ['--input-type=commonjs', '-e', `(${serve.toString()})(require('node:fs'))`], {
     cwd: tmpdir(),
@@ -61,10 +81,9 @@ function startPublisher() {
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   });
   const pending = new Map<string, (status: Result) => void>();
-  let idle: NodeJS.Timeout | undefined;
+  child.channel?.unref();
   const send = (job: Publication) =>
     new Promise<Result>((resolve) => {
-      clearTimeout(idle);
       child.channel?.ref();
       pending.set(job.temporary, resolve);
       child.send(job, (error) => {
@@ -72,8 +91,7 @@ function startPublisher() {
       });
     });
   function stop(): void {
-    if (publisher === send) publisher = undefined;
-    clearTimeout(idle);
+    if (publisher?.send === send) publisher = undefined;
     for (const finish of pending.values()) finish('failed');
     pending.clear();
     if (child.connected) child.disconnect();
@@ -83,13 +101,18 @@ function startPublisher() {
     pending.delete(id);
     if (pending.size === 0) {
       child.channel?.unref();
-      idle = setTimeout(stop, 5000).unref();
+      if (!handles) stop();
     }
   });
   child.once('error', stop);
   child.once('disconnect', stop);
   child.unref();
-  return send;
+  return {
+    send,
+    closeIfIdle() {
+      if (!pending.size) stop();
+    },
+  };
 }
 
 export async function publishOutput(
@@ -107,7 +130,7 @@ export async function publishOutput(
     const source = join(staging, 'content.part');
     await write(source);
     if ((await realpath(parent)) !== parent) throw new Error(changed);
-    const send = (publisher ??= startPublisher());
+    const { send } = (publisher ??= startPublisher());
     const result = await send({
       parent,
       source,
