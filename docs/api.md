@@ -541,7 +541,7 @@ Set limits on `launch()` or `connect()`. All tabs on the handle share the saved 
 | `maxTraceBytes` | 100 MiB | Recording data and the saved archive, each checked against this limit |
 | `maxTotalTraceBytes` | 512 MiB | Total saved archives over the handle’s lifetime |
 
-Set any limit to zero to disable tracing. BrowserClaw discards expired or oversized traces and checks the archive before publishing it. It checks active files every 100 ms. Temporary usage can exceed the limit between checks or while Playwright finishes writing. Use a filesystem quota for a hard disk limit.
+Set any limit to zero to disable tracing. BrowserClaw discards expired or oversized traces and checks the archive before publishing it. It checks active files every 100 ms. Temporary usage can exceed the limit between checks or while Playwright finishes writing. Use a filesystem quota for a hard disk limit. Each recording starts with a fresh resource cache. If the installed Playwright version cannot reset that cache safely, `traceStart()` returns an error.
 
 ```typescript
 import { join } from 'node:path';

@@ -11,6 +11,7 @@ import {
   clearTraceStorage,
   createTraceBudget,
   traceDirectory,
+  traceResourceCache,
   type TraceBudget,
 } from '../trace-budget.js';
 import type { SsrfPolicy } from '../types.js';
@@ -20,6 +21,7 @@ const busy = new Set<string>();
 const defaults = new WeakMap<BrowserContext, TraceBudget>();
 
 function recording(context: BrowserContext, directory: string, budget: TraceBudget, signal?: AbortSignal) {
+  const resources = traceResourceCache(context.tracing);
   const name = randomUUID();
   const state = ensureContextState(context);
   const expires = performance.now() + budget.maxTraceDurationMs;
@@ -45,13 +47,14 @@ function recording(context: BrowserContext, directory: string, budget: TraceBudg
     }
     assertCurrent();
   };
-  const release = async (discard: boolean) => {
+  const release = async () => {
     clearTimeout(timer);
     clearInterval(interval);
     signal?.removeEventListener('abort', abort);
     context.off('close', abort);
     await checking;
-    await clearTraceStorage(directory, name, discard).catch((error: unknown) => {
+    resources.clear();
+    await clearTraceStorage(directory, name).catch((error: unknown) => {
       if (context.browser()?.isConnected() === true) console.warn('[browserclaw] could not clean trace storage', error);
     });
     busy.delete(directory);
@@ -65,7 +68,7 @@ function recording(context: BrowserContext, directory: string, budget: TraceBudg
     } catch (error) {
       if (context.browser()?.isConnected() === true) console.warn('[browserclaw] could not discard trace', error);
     } finally {
-      await release(true);
+      await release();
     }
   };
   const expire = (error: unknown) => {
@@ -99,7 +102,7 @@ function recording(context: BrowserContext, directory: string, budget: TraceBudg
       } catch (error) {
         if (!stopping) {
           stopping = true;
-          await release(true);
+          await release();
         }
         throw error;
       }
@@ -135,7 +138,7 @@ function recording(context: BrowserContext, directory: string, budget: TraceBudg
       } finally {
         if (!saved) refund?.();
         if (!status.stopped) await discard();
-        else await release(!saved);
+        else await release();
       }
     },
   };
@@ -162,9 +165,9 @@ export async function traceStartViaPlaywright(opts: {
   if (!owner?.traces) defaults.set(context, budget);
   budget.check(1);
   if (budget.maxTraceDurationMs === 0) throw new Error('Trace exceeds maxTraceDurationMs');
+  const trace = recording(context, directory, budget, owner?.signal);
   busy.add(directory);
   state.traceActive = true;
-  const trace = recording(context, directory, budget, owner?.signal);
   active.set(context, trace);
   await trace.start({
     screenshots: opts.screenshots ?? true,

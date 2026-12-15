@@ -2,7 +2,7 @@ import { mkdtemp, opendir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Browser } from 'playwright-core';
+import type { Browser, Tracing } from 'playwright-core';
 
 import type { LaunchOptions } from './types.js';
 
@@ -66,13 +66,23 @@ export function traceDirectory(browser: Browser | null): string {
   return directory;
 }
 
-const transient = new Set(['screencast', 'screenshots', 'aria']);
+// Playwright deduplicates resources for the lifetime of the context, even across discarded recordings.
+export function traceResourceCache(tracing: Tracing): Set<string> {
+  const client = tracing as Tracing & {
+    _connection?: { toImpl?: (client: Tracing) => { _allResources?: Set<string> } | undefined };
+  };
+  const resources = client._connection?.toImpl?.(tracing)?._allResources;
+  if (!(resources instanceof Set)) throw new Error('This Playwright version cannot reset trace resources safely');
+  return resources;
+}
+
+const transient = new Set(['screencast', 'screenshots', 'aria', 'resources']);
 
 export async function checkTraceStorage(directory: string, name: string, budget: TraceBudget) {
   let bytes = 0;
   const visit = async (path: string, top: boolean): Promise<void> => {
     for await (const item of await opendir(path)) {
-      if (top && !item.name.startsWith(name) && !transient.has(item.name) && item.name !== 'resources') continue;
+      if (top && !item.name.startsWith(name) && !transient.has(item.name)) continue;
       const file = join(path, item.name);
       if (item.isDirectory()) await visit(file, false);
       else if (item.isFile()) {
@@ -84,9 +94,9 @@ export async function checkTraceStorage(directory: string, name: string, budget:
   await visit(directory, true);
 }
 
-export async function clearTraceStorage(directory: string, name: string, discard: boolean) {
+export async function clearTraceStorage(directory: string, name: string) {
   for await (const item of await opendir(directory)) {
-    if (item.name.startsWith(name) || transient.has(item.name) || (discard && item.name === 'resources'))
+    if (item.name.startsWith(name) || transient.has(item.name))
       await rm(join(directory, item.name), { force: true, recursive: true });
   }
 }
