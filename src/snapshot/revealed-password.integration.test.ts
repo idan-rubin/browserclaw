@@ -285,27 +285,22 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
   it('reuses only the focused cross-site renderer and follows focus changes', async () => {
     const site = await startTestSite();
     try {
-      site.page(
-        '/host',
-        '<iframe src="' +
-          site.crossOrigin +
-          '/first"></iframe>' +
-          '<iframe src="' +
-          site.crossOrigin +
-          '/last"></iframe>',
-      );
+      const firstUrl = site.crossOrigin + '/first';
+      const lastUrl = site.crossOrigin + '/last';
+      site.page('/host', `<iframe src="${firstUrl}"></iframe><iframe src="${lastUrl}"></iframe>`);
       site.page('/first', '<input autocomplete="one-time-code" oninput="this.removeAttribute(\'autocomplete\')">');
       site.page('/last', '<input>');
       await page.goto(site.origin + '/host');
       const target = new CrawlPage('test', 'target', { allowedHostnames: ['127.0.0.1', 'localhost'] });
-      const first = page.locator('iframe').first().contentFrame().locator('input');
-      const last = page.locator('iframe').last().contentFrame().locator('input');
+      const firstFrame = page.frame({ url: firstUrl });
+      const lastFrame = page.frame({ url: lastUrl });
+      expect.assert(firstFrame && lastFrame);
+      const first = firstFrame.locator('input');
+      const last = lastFrame.locator('input');
       await last.focus();
       const attach = vi.spyOn(page.context(), 'newCDPSession');
       await target.press('a');
-      const other = page.frame({ url: site.crossOrigin + '/first' });
-      expect.assert(other);
-      expect(attach).toHaveBeenCalledWith(page.frame({ url: site.crossOrigin + '/last' }));
+      expect(attach.mock.calls.some(([owner]) => owner === lastFrame)).toBe(true);
       attach.mockClear();
       await target.press('b');
       await page.evaluate(() => {
@@ -313,8 +308,9 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
         unrelated.remove();
       });
       await target.press('c');
-      expect(attach).not.toHaveBeenCalledWith(other);
-      expect(attach.mock.calls.filter(([owner]) => owner !== page)).toHaveLength(1);
+      const children = attach.mock.calls.filter(([owner]) => owner !== page);
+      expect(children).toHaveLength(1);
+      expect(children[0][0]).toBe(lastFrame);
       expect(await last.inputValue()).toBe('abc');
       await first.focus();
       await target.insertText(SECRET);
