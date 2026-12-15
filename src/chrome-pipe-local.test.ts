@@ -58,7 +58,7 @@ async function fixture(maxQueuedBytes?: number) {
   return { gateway, url, connect, commands, batches, emit };
 }
 
-it('accepts a base64 upload command larger than the incoming response limit', async () => {
+it('accepts a large base64 upload command', async () => {
   const { connect, commands, emit } = await fixture();
   const local = await connect();
   const messages: object[] = [];
@@ -84,7 +84,7 @@ it('rejects oversized accessibility replies before dispatch and keeps the sessio
   await vi.waitFor(() => {
     expect(commands.at(-1)?.method).toBe('Accessibility.getFullAXTree');
   });
-  emit({ id: commands.at(-1)?.id, result: { nodes: [{ name: 'x'.repeat(8 * 1024 * 1024) }] } });
+  emit({ id: commands.at(-1)?.id, result: { nodes: [{ name: 'x'.repeat(64 * 1024 * 1024) }] } });
   expect(messages[0]).toMatchObject({ id: 1, error: { code: -32000 } });
   local.send({ id: 2, method: 'Page.getFrameTree' });
   await vi.waitFor(() => {

@@ -48,6 +48,26 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     await browser.close();
   });
 
+  it.each(['text', 'password'])('allows %s entry during unrelated shadow root creation', async (type) => {
+    await page.setContent('<input type="' + type + '">');
+    await page.locator('input').evaluate((input) => {
+      const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      if (!value?.get) throw new Error('Missing input getter');
+      const read = value.get.bind(input) as () => string;
+      Object.defineProperty(input, 'value', {
+        configurable: true,
+        get() {
+          document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });
+          return read();
+        },
+        set: value.set?.bind(input),
+      });
+    });
+    await typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET });
+    expect(await page.locator('input').inputValue()).toBe(SECRET);
+    if (type === 'password') expect(await page.locator('input').getAttribute('data-bc-password')).toBe('');
+  });
+
   it('classifies fields before the page supplies fill verification data', async () => {
     await page.setContent('<input autocomplete="one-time-code" aria-label="Code">');
     const field = page.locator('input');

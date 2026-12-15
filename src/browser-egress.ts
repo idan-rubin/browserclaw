@@ -71,7 +71,7 @@ export async function startBrowserEgress(policy: SsrfPolicy) {
       `--proxy-server=socks5://127.0.0.1:${String(port)}`,
       '--proxy-bypass-list=<-loopback>',
       '--disable-quic',
-      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--profile-directory=Default',
     ],
     bind(cdpUrl: string, defaultPolicy: boolean) {
       protectedPolicies.add(policy);

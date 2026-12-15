@@ -11,7 +11,6 @@ vi.mock('node:child_process', async (original) => ({
   spawn: spawnMock,
 }));
 
-import { startBrowserEgress } from './browser-egress.js';
 import { launchChrome } from './chrome-launcher.js';
 
 const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -36,13 +35,21 @@ afterEach(() => {
 });
 
 describe('Chrome spawn policy', () => {
-  it('disables non-proxied WebRTC UDP on managed launches', async () => {
-    const egress = await startBrowserEgress({});
-    try {
-      expect(egress.args).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
-    } finally {
-      egress.close();
-    }
+  it('sets the WebRTC preference on the managed profile before launch', async () => {
+    await expect(launchChrome({ executablePath, userDataDir, headless: true }, {})).rejects.toThrow('spawn captured');
+    expect(spawnMock.mock.calls[0][1]).toContain('--profile-directory=Default');
+    const prefs: unknown = JSON.parse(fs.readFileSync(path.join(userDataDir, 'Default', 'Preferences'), 'utf8'));
+    expect(prefs).toMatchObject({ webrtc: { ip_handling_policy: 'disable_non_proxied_udp' } });
+  });
+
+  it('rejects a conflicting WebRTC URL policy without rewriting the profile', async () => {
+    const preferences = path.join(userDataDir, 'Default', 'Preferences');
+    const contents = JSON.stringify({ webrtc: { ip_handling_url: [{ url: 'https://example.test' }] } });
+    fs.mkdirSync(path.dirname(preferences));
+    fs.writeFileSync(preferences, contents);
+    await expect(launchChrome({ executablePath, userDataDir, headless: true }, {})).rejects.toThrow('WebRTC URL');
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(fs.readFileSync(preferences, 'utf8')).toBe(contents);
   });
 
   it.each([
@@ -139,6 +146,8 @@ describe('Chrome spawn policy', () => {
     '--no-proxy-server',
     '--proxy-server=http://proxy.test',
     '--proxy-bypass-list=*',
+    '--profile-directory=Other',
+    '--user-data-dir=/other',
     '--force-webrtc-ip-handling-policy=default',
   ])('refuses %s before spawning a browser with managed DNS', async (arg) => {
     await expect(launchChrome({ executablePath, userDataDir, chromeArgs: [arg] }, {})).rejects.toThrow(

@@ -713,7 +713,9 @@ export function createTabFence(
             : settleInterception(target, 'Fetch.continueResponse', {
                 requestId,
                 responseCode: responseStatusCode,
-                responsePhrase: responseStatusText,
+                ...(responseStatusText !== undefined && responseStatusText !== ''
+                  ? { responsePhrase: responseStatusText }
+                  : {}),
                 responseHeaders: [
                   ...(responseHeaders ?? []),
                   { name: 'Content-Security-Policy', value: "worker-src 'none'" },

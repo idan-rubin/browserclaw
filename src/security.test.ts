@@ -2188,6 +2188,19 @@ describe('security.ts', () => {
       expect(await readFile(targetPath, 'utf8')).toBe('existing');
     });
 
+    it('publishes concurrent requests in their own verified directories', async () => {
+      await Promise.all(
+        ['first', 'second', 'third'].map(async (name) => {
+          const parent = join(tempRoot, name);
+          await mkdir(parent);
+          const targetPath = join(parent, 'same.txt');
+          await writeViaSiblingTempPath({ rootDir: tempRoot, targetPath, writeTemp: (file) => writeFile(file, name) });
+          expect(await readFile(targetPath, 'utf8')).toBe(name);
+          expect(await readdir(parent)).toEqual(['same.txt']);
+        }),
+      );
+    });
+
     it('stages output privately until the destination directory is verified', async () => {
       const parent = join(tempRoot, 'destination');
       await mkdir(parent);

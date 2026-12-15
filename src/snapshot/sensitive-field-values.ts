@@ -320,7 +320,6 @@ export async function takeRedactedAiSnapshotText(
         }
       });
     },
-    undefined,
-    values,
+    { kind: 'snapshot', values },
   );
 }

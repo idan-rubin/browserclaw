@@ -2,7 +2,7 @@ import { chromium, type Browser, type ConnectOverCDPTransport } from 'playwright
 
 import { createPopupFence } from './actions/popup-fence.js';
 import { createHistoryRestore, type FrameTree } from './cdp-history.js';
-import { oversizedReply } from './cdp-limits.js';
+import { checkCdpMessage } from './cdp-limits.js';
 import { cdpNetworkLogs, createCdpNetworkLog, type ReadFrameTree } from './cdp-network-log.js';
 import { cdpMessageBuffer, closeCdpSocket, openPinnedCdpSocket, type CdpEndpoint } from './cdp-network.js';
 import { connectLocalChromePipe } from './chrome-pipe-proxy.js';
@@ -441,7 +441,9 @@ export async function connectOverPinnedCdp(
     if (closeReason !== undefined) return;
     try {
       const data = cdpMessageBuffer(raw);
-      const message = oversizedReply(data, socketCommands) ?? record(JSON.parse(data.toString('utf8')) as unknown);
+      const failure = checkCdpMessage(data, socketCommands);
+      if (failure === null) return;
+      const message = failure ?? record(JSON.parse(data.toString('utf8')) as unknown);
       if (typeof message?.id === 'number') socketCommands.delete(message.id);
       if (!message) throw new Error('Invalid CDP message');
       receive(message);

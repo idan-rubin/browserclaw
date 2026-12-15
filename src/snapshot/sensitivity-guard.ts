@@ -122,7 +122,7 @@ function frameDocuments(tree: FrameTree, documents = new Map<string, string>()):
   return documents;
 }
 
-const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, expectedRoots, closedRoots, sharedDocuments, readValues, ...nodes) {
+const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, expectedRoots, closedRoots, sharedDocuments, readValues, entering, ...nodes) {
   const select = (root, selector) => (root.nodeType === 1 ? Element : root.nodeType === 9 ? Document : DocumentFragment)
     .prototype.querySelectorAll.call(root, selector);
   const roots = [document, ...nodes.slice(0, closedRoots)];
@@ -137,7 +137,7 @@ const OBSERVE_FIELDS = `function(selector, tokens, marker, timeout, openHosts, e
       }
     }
   }
-  if (roots.length !== expectedRoots) return null;
+  if (entering ? roots.length < expectedRoots : roots.length !== expectedRoots) return null;
   if (sharedDocuments > 1) {
     const content = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument').get;
     for (const root of roots) {
@@ -347,6 +347,7 @@ async function observeFieldSensitivity<T>(
   mainDocumentOnly = false,
   values?: Set<string>,
   reportCoverage?: (count: number) => void,
+  entering = false,
 ): Promise<T> {
   // Flush prior DOM events before consulting the cached document.
   if (cache) await session.send('DOM.enable');
@@ -356,8 +357,9 @@ async function observeFieldSensitivity<T>(
   const invalidate = () => {
     state.treeChanged = true;
   };
+  // Only snapshots depend on the complete tree. Entry observes the already pinned field.
   const onShadowRoot = ({ root }: { root: { shadowRootType?: string } }) => {
-    if (root.shadowRootType !== 'user-agent') invalidate();
+    if (!entering && root.shadowRootType !== 'user-agent') invalidate();
   };
   const events = ['DOM.documentUpdated', 'DOM.shadowRootPopped'] as const;
   let ordinarySlots = new Set<number>();
@@ -490,6 +492,7 @@ async function observeFieldSensitivity<T>(
           { value: closedRoots.length },
           { value: shared ? rootsByFrame.size : 1 },
           { value: values !== undefined },
+          { value: entering },
           ...closedRoots,
           ...known.flat(),
         ],
@@ -507,7 +510,7 @@ async function observeFieldSensitivity<T>(
       const installed = await Promise.allSettled(Array.from(rootsByFrame, install));
       for (const entry of installed) if (entry.status === 'rejected') throw entry.reason;
     }
-    if (cached && cache.revision !== revision) throw new SnapshotTreeChangedError();
+    if (!entering && cached && cache.revision !== revision) throw new SnapshotTreeChangedError();
     reportCoverage?.(rootsByFrame.size);
     session.off('DOM.childNodeInserted', onAddedDuringSetup);
     session.on('DOM.distributedNodesUpdated', onDistribution);
@@ -516,7 +519,7 @@ async function observeFieldSensitivity<T>(
     session.off('DOM.distributedNodesUpdated', onDistribution);
     if (sensitivity.sensitivityChanged)
       throw new SnapshotFormChangedError('Field sensitivity changed during the snapshot. Take a fresh snapshot.');
-    if (state.elementsAdded && !state.treeChanged) {
+    if (!entering && state.elementsAdded && !state.treeChanged) {
       // A shadow tree may have been attached to a subtree before that subtree entered the document.
       if (cache) delete cache.topology;
       const current = await session.send('DOM.getDocument', { depth: -1, pierce: true });
@@ -559,9 +562,12 @@ export async function withPageFieldSensitivity<T>(
   page: Page,
   timeoutMs: number,
   capture: () => Promise<T>,
-  covered?: ReadonlySet<Frame>,
-  values?: Set<string>,
+  options: { kind: 'entry'; covered?: ReadonlySet<Frame> } | { kind: 'snapshot'; values?: Set<string> } = {
+    kind: 'snapshot',
+  },
 ): Promise<T> {
+  const covered = options.kind === 'entry' ? options.covered : undefined;
+  const values = options.kind === 'snapshot' ? options.values : undefined;
   const deadline = performance.now() + timeoutMs;
   const fields = passwordFieldMemory(page);
   const sensitivity = sensitivityState();
@@ -593,6 +599,7 @@ export async function withPageFieldSensitivity<T>(
           (count) => {
             coveredDocuments += count;
           },
+          options.kind === 'entry',
         );
       const check =
         frame === page.mainFrame()

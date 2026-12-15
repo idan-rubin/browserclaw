@@ -241,7 +241,7 @@ describe('emulation-safe screenshot', () => {
         Promise.resolve({
           scrollIntoViewIfNeeded: vi.fn(),
           evaluate: () => Promise.resolve(),
-          boundingBox: () => Promise.resolve({ x: 0, y: 0, width: 1800, height: 1400 }),
+          boundingBox: () => Promise.resolve({ x: 0, y: 0, width: 3600, height: 2800 }),
           dispose,
         }),
     } as unknown as Locator;
@@ -254,7 +254,7 @@ describe('emulation-safe screenshot', () => {
 
   it('checks the actual device scale of an externally configured viewport', async () => {
     const f = screenshotFixture();
-    f.page.viewportSize = () => ({ width: 3000, height: 2000 });
+    f.page.viewportSize = () => ({ width: 6000, height: 4000 });
     f.send
       .mockResolvedValueOnce({ frameTree: { frame: { id: 'main' } } })
       .mockResolvedValueOnce({ executionContextId: 1 })

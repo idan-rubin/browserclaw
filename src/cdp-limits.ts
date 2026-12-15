@@ -1,27 +1,43 @@
-export const MAX_CDP_MESSAGE_BYTES = 32 * 1024 * 1024;
-export const MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024;
+export const MAX_CDP_MESSAGE_BYTES = 128 * 1024 * 1024;
+export const MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024;
 const MAX_STRUCTURED_BYTES = 8 * 1024 * 1024;
+const MAX_CAPTURE_BYTES = 64 * 1024 * 1024;
 
 interface Command {
   method?: string;
   sessionId?: string;
 }
 
-export function oversizedReply(
+// Drop only oversized diagnostics. Control events must still reach the session.
+export function checkCdpMessage(
   data: Buffer,
   commands: ReadonlyMap<number, Command>,
-): Record<string, unknown> | undefined {
+): Record<string, unknown> | null | undefined {
   if (data.byteLength <= MAX_STRUCTURED_BYTES) return undefined;
-  // Chrome serializes the command id before its result. Never parse an oversized unknown envelope.
-  const match = /^\s*\{\s*"id"\s*:\s*(-?\d+)\s*,/.exec(data.toString('ascii', 0, 128));
-  const id = Number(match?.[1]);
+  const prefix = data.toString('utf8', 0, 256);
+  const match = /^\s*\{\s*"id"\s*:\s*(-?\d+)\s*,/.exec(prefix);
+  if (!match) {
+    if (/^\s*\{\s*"method"\s*:\s*"(Runtime\.consoleAPICalled|Log\.entryAdded|Runtime\.exceptionThrown)"/.test(prefix))
+      return null;
+    return undefined;
+  }
+  const id = Number(match[1]);
   const command = commands.get(id);
-  if (!command) throw new Error('CDP message exceeds the size limit');
+  if (!command) return null;
   switch (command.method ?? '') {
+    case 'Accessibility.getFullAXTree':
+    case 'Accessibility.queryAXTree':
+    case 'Accessibility.getPartialAXTree':
+    case 'DOM.getDocument':
+    case 'Runtime.evaluate':
+    case 'Runtime.callFunctionOn':
+      if (data.byteLength <= MAX_CAPTURE_BYTES) return undefined;
+      break;
     case 'Network.getResponseBody':
     case 'Network.streamResourceContent':
     case 'Page.printToPDF':
-      return undefined;
+      if (data.byteLength <= 32 * 1024 * 1024) return undefined;
+      break;
     case 'Page.captureScreenshot':
       if (data.byteLength <= 4 * Math.ceil(MAX_SCREENSHOT_BYTES / 3) + 1024) return undefined;
   }

@@ -926,6 +926,22 @@ function ensureCleanExit(userDataDir: string): void {
   wipeChromeSessionState(userDataDir);
 }
 
+function configureWebRtc(preferencesPath: string): void {
+  const prefs = fileExists(preferencesPath) ? readProfileJson(preferencesPath) : {};
+  if (!prefs) throw new Error('Cannot read the Chrome profile for WebRTC configuration.');
+  const settings = prefs.webrtc;
+  if (settings !== undefined && (typeof settings !== 'object' || settings === null || Array.isArray(settings)))
+    throw new Error('Invalid Chrome WebRTC preferences.');
+  if (
+    settings &&
+    'ip_handling_url' in settings &&
+    (!Array.isArray(settings.ip_handling_url) || settings.ip_handling_url.length > 0)
+  )
+    throw new Error('Chrome WebRTC URL overrides conflict with the browser network policy.');
+  setDeep(prefs, ['webrtc', 'ip_handling_policy'], 'disable_non_proxied_udp');
+  writeProfileJson(preferencesPath, prefs);
+}
+
 function ensureProfileNetworkPredictionDisabled(userDataDir: string): void {
   const preferencesPath = path.join(userDataDir, 'Default', 'Preferences');
   const prefs = safeReadJson(preferencesPath) ?? {};
@@ -1565,9 +1581,13 @@ export async function launchChrome(opts: LaunchOptions = {}, policy?: SsrfPolicy
   if (
     hasChromeProxyControlArg(extraArgs) ||
     extraArgs.some((arg) =>
-      ['--proxy-bypass-list', '--force-webrtc-ip-handling-policy', '--webrtc-ip-handling-policy'].includes(
-        chromeArgName(arg),
-      ),
+      [
+        '--proxy-bypass-list',
+        '--user-data-dir',
+        '--profile-directory',
+        '--force-webrtc-ip-handling-policy',
+        '--webrtc-ip-handling-policy',
+      ].includes(chromeArgName(arg)),
     )
   )
     throw new Error('chromeArgs cannot bypass the browser network policy.');
@@ -1609,6 +1629,8 @@ async function startChrome(opts: LaunchOptions, networkArgs?: string[]): Promise
   const useMockKeychain =
     process.platform === 'darwin' &&
     (usesBrowserclawMockKeychain(userDataDir) || (profileIsNew && opts.headless === true));
+
+  if (networkArgs) configureWebRtc(preferencesPath);
 
   const spawnChrome = async (spawnOpts?: { detached?: boolean }, runOpts?: { forceHeadless?: boolean }) => {
     const args = buildChromeLaunchArgs({

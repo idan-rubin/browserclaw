@@ -68,13 +68,14 @@ async function withScreenshotRendering<T>(page: Page, signal: AbortSignal, captu
   }
 }
 
-const MAX_DIMENSION = 16_384;
-const MAX_PIXELS = 16_777_216;
+const MAX_WIDTH = 16_384;
+const MAX_HEIGHT = 131_072;
+const MAX_PIXELS = 64 * 1024 * 1024;
 
 function checkDimensions(size: { width: number; height: number }, scale: number): void {
   const width = Math.ceil(size.width * scale);
   const height = Math.ceil(size.height * scale);
-  if (!(width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION && width * height <= MAX_PIXELS))
+  if (!(width > 0 && height > 0 && width <= MAX_WIDTH && height <= MAX_HEIGHT && width * height <= MAX_PIXELS))
     throw new Error('Screenshot dimensions exceed the capture limit.');
 }
 

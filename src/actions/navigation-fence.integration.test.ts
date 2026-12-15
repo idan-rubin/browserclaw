@@ -92,6 +92,10 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
       const to = targets.get(url.searchParams.get('to') ?? '') ?? '';
       const quiet = url.searchParams.has('quiet') ? '<meta name="referrer" content="no-referrer">' : '';
       switch (url.pathname) {
+        case '/no-reason':
+          res.writeHead(200, '', { 'content-type': 'text/html', 'content-security-policy': "object-src 'none'" });
+          res.end('<title>No reason</title>');
+          return;
         case '/headers':
           res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': "object-src 'none'" });
           res.end('<title>Document</title>');
@@ -218,6 +222,15 @@ describe.skipIf(executablePath === undefined)('navigation authority fence (real 
       );
       expect(hits.secret).toBe(0);
     }
+  });
+
+  it('handles a document with an empty HTTP reason phrase without losing either policy', async () => {
+    const response = page.waitForResponse(allowed + '/no-reason');
+    await navigateViaPlaywright({ cdpUrl, url: allowed + '/no-reason', ssrfPolicy: strict });
+    const headers = (await response).headers()['content-security-policy'];
+    expect(headers).toContain("object-src 'none'");
+    expect(headers).toContain("worker-src 'none'");
+    expect(await page.title()).toBe('No reason');
   });
 
   it('applies the worker policy on document responses and preserves existing policies', async () => {
