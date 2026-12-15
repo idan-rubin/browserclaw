@@ -2,6 +2,7 @@ import type { CDPSession } from 'playwright-core';
 
 import type { RoleRefInfo, RoleRefs, SnapshotOptions } from '../types.js';
 
+import { checkSnapshotNodes } from './capture-budget.js';
 import { finalizeSnapshot } from './finalize.js';
 import { CONTENT_ROLES, INTERACTIVE_ROLES, STRUCTURAL_ROLES } from './ref-map.js';
 
@@ -26,14 +27,17 @@ export function axValue(value: { value?: unknown } | undefined): string {
 /** queryAXTree omits ignored roots; recover only their descendants, never the surrounding document. */
 export async function readScopedAXNodes(session: CDPSession, backendNodeId: number): Promise<AXNode[]> {
   const queried = await session.send('Accessibility.queryAXTree', { backendNodeId });
+  checkSnapshotNodes(queried.nodes);
   if (queried.nodes.some((node) => node.backendDOMNodeId === backendNodeId)) return queried.nodes;
   const partial = await session.send('Accessibility.getPartialAXTree', { backendNodeId, fetchRelatives: true });
+  checkSnapshotNodes(partial.nodes);
   const root = partial.nodes.find((node) => node.backendDOMNodeId === backendNodeId);
   if (root?.ignored !== true) throw new Error('Snapshot root is no longer present in the accessibility tree; retry.');
   if ((root.childIds?.length ?? 0) === 0) return [root];
   const frameId = partial.nodes.find((node) => node.frameId !== undefined && node.frameId !== '')?.frameId;
   if (frameId === undefined || frameId === '') throw new Error('Snapshot frame identity is unavailable; retry.');
   const full = await session.send('Accessibility.getFullAXTree', { frameId });
+  checkSnapshotNodes(full.nodes);
   const byId = new Map(full.nodes.map((node) => [node.nodeId, node]));
   const nodes = [root];
   const included = new Set([root.nodeId]);

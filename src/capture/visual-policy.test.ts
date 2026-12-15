@@ -17,7 +17,6 @@ vi.mock('../connection.js', async (original) => ({
 }));
 vi.mock('./screenshot-capture.js', () => ({
   captureScreenshotWithEmulation: (page: Page) => page.screenshot(),
-  withScreenshotRendering: <T>(_page: Page, _signal: AbortSignal, capture: () => Promise<T>) => capture(),
 }));
 
 const cdpUrl = 'http://localhost:9222';

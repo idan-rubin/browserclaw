@@ -13,6 +13,11 @@ const mocks = vi.hoisted(() => ({
   send: vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(),
 }));
 
+vi.mock(import('../snapshot/sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withPageFieldSensitivity: (_page, _timeout, capture) => capture(),
+}));
+
 vi.mock('../connection.js', async (importOriginal) => {
   const actual = await importOriginal<typeof ConnectionModule>();
   return {
@@ -40,10 +45,18 @@ describe('native action cancellation', () => {
   });
 
   function setLocator(locator: Partial<Locator>, info?: { role: string; name?: string }) {
-    mocks.locator.mockResolvedValue({ locator, ...(info ? { info } : {}) });
+    const element = {
+      asElement: vi.fn(),
+      dispose: vi.fn(),
+      evaluate: () => Promise.resolve({ kind: 'other' }),
+      ...locator,
+    };
+    const target = { ...locator, elementHandle: () => Promise.resolve(element) };
+    mocks.locator.mockResolvedValue({ locator: target, ...(info ? { info } : {}) });
     mocks.getPage.mockResolvedValue({
       url: () => 'about:blank',
-      locator: () => locator,
+      locator: () => target,
+      frames: () => [{}],
     } as unknown as Page);
   }
 

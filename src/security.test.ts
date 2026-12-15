@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rename, writeFile, symlink, rm, realpath } from 'node:fs/promises';
+import { mkdir, rename, writeFile, symlink, rm, realpath, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve, join } from 'node:path';
 
@@ -2153,6 +2153,54 @@ describe('security.ts', () => {
           },
         }),
       ).rejects.toThrow('parent changed');
+    });
+
+    it('rejects a replacement directory with the same canonical name', async () => {
+      const parent = join(tempRoot, 'destination');
+      await mkdir(parent);
+      const targetPath = join(parent, 'document.txt');
+      await expect(
+        writeViaSiblingTempPath({
+          rootDir: tempRoot,
+          targetPath,
+          writeTemp: async (path) => {
+            await writeFile(path, 'content');
+            await rename(parent, join(tempRoot, 'old'));
+            await mkdir(parent);
+          },
+        }),
+      ).rejects.toThrow('parent changed');
+      expect(await readdir(parent)).toEqual([]);
+    });
+
+    it('rejects a non-file staged output and leaves the destination intact', async () => {
+      const targetPath = join(tempRoot, 'document.txt');
+      await writeFile(targetPath, 'existing');
+      await expect(
+        writeViaSiblingTempPath({
+          rootDir: tempRoot,
+          targetPath,
+          writeTemp: async (path) => {
+            await mkdir(path);
+          },
+        }),
+      ).rejects.toThrow('Unsafe temporary output file');
+      expect(await readFile(targetPath, 'utf8')).toBe('existing');
+    });
+
+    it('stages output privately until the destination directory is verified', async () => {
+      const parent = join(tempRoot, 'destination');
+      await mkdir(parent);
+      const targetPath = join(parent, 'document.txt');
+      await writeViaSiblingTempPath({
+        rootDir: tempRoot,
+        targetPath,
+        writeTemp: async (path) => {
+          await writeFile(path, 'content', { flag: 'wx' });
+          expect(await readdir(parent)).toEqual([]);
+        },
+      });
+      expect(await readFile(targetPath, 'utf8')).toBe('content');
     });
 
     it('should write file atomically', async () => {

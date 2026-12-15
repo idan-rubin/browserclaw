@@ -691,6 +691,20 @@ export async function hoverViaPlaywright(opts: {
   }
 }
 
+async function withEntryField<T>(
+  target: RefTarget,
+  deadline: ActionDeadline,
+  run: (field: ElementHandle) => Promise<T>,
+): Promise<T> {
+  if ('asElement' in target) return await run(target);
+  const field = await target.elementHandle({ timeout: deadline.remaining() });
+  try {
+    return await run(field);
+  } finally {
+    await field.dispose();
+  }
+}
+
 export async function typeViaPlaywright(opts: {
   cdpUrl: string;
   targetId?: string;
@@ -720,23 +734,23 @@ export async function typeViaPlaywright(opts: {
         opts.signal?.throwIfAborted();
         const target = await resolveLocator(page, resolved, { deadline, signal: opts.signal });
         await awaitTargetPresence(page, target.locator, presenceTarget(resolved), deadline, opts.signal);
-        await withRefTarget(target, async (locator, pinned) => {
-          if (opts.slowly === true) {
-            await readFieldBeforeEntry(page, locator, deadline, label, opts.signal);
-            await locator.click({ timeout: deadline.remaining(), signal: opts.signal });
-            opts.signal?.throwIfAborted();
-            const options = { timeout: deadline.remaining(), delay: 75, signal: opts.signal };
-            if (pinned) {
+        await withRefTarget(target, (targetField) =>
+          withEntryField(targetField, deadline, async (locator) => {
+            if (opts.slowly === true) {
+              await readFieldBeforeEntry(page, locator, deadline, label, opts.signal);
+              await locator.click({ timeout: deadline.remaining(), signal: opts.signal });
+              opts.signal?.throwIfAborted();
+              const options = { timeout: deadline.remaining(), delay: 75, signal: opts.signal };
               // eslint-disable-next-line @typescript-eslint/no-deprecated -- ElementHandle has no pressSequentially.
-              await pinned.element.type(text, options);
-            } else await target.locator.pressSequentially(text, options);
-          } else {
-            await fillAndVerify({ page, locator, text, label, deadline, signal: opts.signal });
-          }
-          opts.signal?.throwIfAborted();
-          if (opts.submit === true)
-            await locator.press('Enter', { timeout: deadline.remaining(), signal: opts.signal });
-        });
+              await locator.type(text, options);
+            } else {
+              await fillAndVerify({ page, locator, text, label, deadline, signal: opts.signal });
+            }
+            opts.signal?.throwIfAborted();
+            if (opts.submit === true)
+              await locator.press('Enter', { timeout: deadline.remaining(), signal: opts.signal });
+          }),
+        );
       },
       cdpUrl: opts.cdpUrl,
       page,
@@ -958,7 +972,9 @@ export async function fillFormViaPlaywright(opts: {
                 }
                 return;
               }
-              await fillAndVerify({ page, locator, text: value, label: ref, deadline, signal: opts.signal });
+              await withEntryField(locator, deadline, (field) =>
+                fillAndVerify({ page, locator: field, text: value, label: ref, deadline, signal: opts.signal }),
+              );
             });
           } catch (err) {
             throw prefixFieldError(interactionError(err, ref, opts.signal, deadline.timeoutMs), prefix);

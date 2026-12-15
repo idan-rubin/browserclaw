@@ -11,6 +11,7 @@ vi.mock('node:child_process', async (original) => ({
   spawn: spawnMock,
 }));
 
+import { startBrowserEgress } from './browser-egress.js';
 import { launchChrome } from './chrome-launcher.js';
 
 const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -35,6 +36,15 @@ afterEach(() => {
 });
 
 describe('Chrome spawn policy', () => {
+  it('disables non-proxied WebRTC UDP on managed launches', async () => {
+    const egress = await startBrowserEgress({});
+    try {
+      expect(egress.args).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+    } finally {
+      egress.close();
+    }
+  });
+
   it.each([
     { localState: false, preferences: false, marker: false, headless: true, mock: true },
     { localState: true, preferences: false, marker: false, headless: true, mock: false },
@@ -125,15 +135,17 @@ describe('Chrome spawn policy', () => {
     expect(process.env.MALLOC_CONF).toBe('background_thread:true');
   });
 
-  it.each(['--no-proxy-server', '--proxy-server=http://proxy.test', '--proxy-bypass-list=*'])(
-    'refuses %s before spawning a browser with managed DNS',
-    async (arg) => {
-      await expect(launchChrome({ executablePath, userDataDir, chromeArgs: [arg] }, {})).rejects.toThrow(
-        'cannot bypass the browser network policy',
-      );
-      expect(spawnMock).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    '--no-proxy-server',
+    '--proxy-server=http://proxy.test',
+    '--proxy-bypass-list=*',
+    '--force-webrtc-ip-handling-policy=default',
+  ])('refuses %s before spawning a browser with managed DNS', async (arg) => {
+    await expect(launchChrome({ executablePath, userDataDir, chromeArgs: [arg] }, {})).rejects.toThrow(
+      'cannot bypass the browser network policy',
+    );
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
 
   it('strips child proxy environment while preserving the parent, unrelated env and explicit proxy args', async () => {
     const keys = [

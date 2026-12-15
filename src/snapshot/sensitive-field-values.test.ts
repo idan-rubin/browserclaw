@@ -1,6 +1,7 @@
 import type { CDPSession, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
+import { checkSnapshotNodes, checkSnapshotText, withinSnapshotBudget } from './capture-budget.js';
 import type { AXNode } from './native-tree.js';
 import {
   isSensitiveFieldDescriptor,
@@ -18,6 +19,30 @@ vi.mock(import('./sensitivity-guard.js'), async (original) => ({
     return capture();
   },
 }));
+
+describe('snapshot capture budget', () => {
+  it('rejects too many nodes or lines even with short labels', () => {
+    expect(() => {
+      checkSnapshotNodes(Array<AXNode>(20001).fill({ nodeId: '1' }));
+    }).toThrow(/node limit/);
+    expect(() => {
+      checkSnapshotText('x\n'.repeat(20000));
+    }).toThrow(/size limit/);
+  });
+  it('shares the limit across stages and resets it for the next snapshot', async () => {
+    const text = 'x'.repeat(2 * 1024 * 1024);
+    const step = async () => {
+      checkSnapshotText(text);
+      await Promise.resolve();
+    };
+    await expect(
+      withinSnapshotBudget(async () => {
+        for (let i = 0; i < 5; i++) await step();
+      }),
+    ).rejects.toThrow('size limit');
+    await expect(withinSnapshotBudget(step)).resolves.toBeUndefined();
+  });
+});
 
 describe('isSensitiveFieldDescriptor', () => {
   it.each([
@@ -284,6 +309,11 @@ describe('takeRedactedAiSnapshotText', () => {
       expect(guarded).toHaveBeenCalledTimes(2);
     },
   );
+
+  it('rejects oversized snapshot text before parsing fields', async () => {
+    const page = singleFramePage({ ariaSnapshot: () => Promise.resolve('x'.repeat(2 * 1024 * 1024 + 1)) });
+    await expect(takeRedactedAiSnapshotText(page, 1000)).rejects.toThrow(/snapshot.*limit/i);
+  });
 
   it('does not take an unobserved sample if arming fails', async () => {
     const sample = vi.fn(() => Promise.resolve(snapshot));

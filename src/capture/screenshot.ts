@@ -4,7 +4,7 @@ import { getPageForTargetId, ensurePageState, resolveRefLocator, interactionDead
 import { withRefTarget, type RefTarget } from '../ref-target.js';
 import type { SsrfPolicy } from '../types.js';
 
-import { captureScreenshotWithEmulation, withScreenshotRendering } from './screenshot-capture.js';
+import { captureScreenshotWithEmulation } from './screenshot-capture.js';
 import { withAllowedVisualCapture } from './visual-policy.js';
 
 export async function takeScreenshotViaPlaywright(opts: {
@@ -155,19 +155,11 @@ export async function screenshotWithLabelsViaPlaywright(opts: {
             labels.map((l) => ({ index: l.index, box: l.box })),
           );
         }
-        const timeout = opts.timeoutMs;
-        const deadline = timeout !== undefined && timeout > 0 ? performance.now() + timeout : undefined;
-        const signal = deadline === undefined ? undefined : captureSignal;
-        const buffer = await withScreenshotRendering(
-          page,
-          signal,
-          () =>
-            page.screenshot({
-              type,
-              timeout: deadline === undefined ? timeout : Math.max(1, deadline - performance.now()),
-            }),
-          timeout === undefined ? 20_000 : undefined,
-        );
+        const buffer = await captureScreenshotWithEmulation(page, {
+          type,
+          timeoutMs: opts.timeoutMs ?? 'page',
+          signal: captureSignal,
+        });
         return {
           buffer,
           labels,

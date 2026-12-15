@@ -3,6 +3,7 @@ import https from 'node:https';
 
 import WebSocket, { type RawData } from 'ws';
 
+import { MAX_CDP_MESSAGE_BYTES } from './cdp-limits.js';
 import { CdpRateLimitError } from './cdp-rate-limit.js';
 import {
   cdpEndpointAuthority,
@@ -25,9 +26,13 @@ export interface CdpEndpoint {
   filePathStyle?: 'posix' | 'windows';
 }
 
+export function cdpMessageBuffer(raw: RawData): Buffer {
+  if (Array.isArray(raw)) return Buffer.concat(raw);
+  return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+}
+
 export function cdpMessageText(raw: RawData): string {
-  if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8');
-  return (Buffer.isBuffer(raw) ? raw : Buffer.from(raw)).toString('utf8');
+  return cdpMessageBuffer(raw).toString('utf8');
 }
 
 let nextCommandId = 1;
@@ -218,7 +223,7 @@ export async function openPinnedCdpSocket(
         lookup: endpoint.lookup,
         handshakeTimeout: remaining,
         followRedirects: false,
-        maxPayload: opts.playwrightDefaults === true ? 256 * 1024 * 1024 : JSON_MAX_BYTES,
+        maxPayload: opts.playwrightDefaults === true ? MAX_CDP_MESSAGE_BYTES : JSON_MAX_BYTES,
         perMessageDeflate:
           opts.playwrightDefaults === true
             ? {

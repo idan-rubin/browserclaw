@@ -1,10 +1,15 @@
-import type { Locator, Page } from 'playwright-core';
+import type { ElementHandle, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
 import { FieldValueRejectedError } from '../errors.js';
 import { createActionDeadline } from '../ref-resolver.js';
 
 import { classifyFillOutcome, fillAndVerify, type FieldState } from './fill-verification.js';
+
+vi.mock(import('../snapshot/sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withPageFieldSensitivity: (_page, _timeout, capture) => capture(),
+}));
 
 const input = (value = '', maxLength = -1, type = 'text'): FieldState => ({ kind: 'input', type, value, maxLength });
 
@@ -43,15 +48,16 @@ function field(readings: string[], before: Partial<FieldState> = {}, focus: bool
   });
   const fill = vi.fn(() => Promise.resolve());
   const locator = {
+    asElement: vi.fn(),
     evaluate,
     fill,
     click: vi.fn(() => Promise.resolve()),
-  } as unknown as Locator;
+  } as unknown as ElementHandle;
   const keyboard = {
     press: vi.fn<(key: string) => Promise<void>>(() => Promise.resolve()),
     type: vi.fn<(text: string) => Promise<void>>(() => Promise.resolve()),
   };
-  const page = { keyboard } as unknown as Page;
+  const page = { keyboard, frames: () => [{}] } as unknown as Page;
   return { locator, page, keyboard, evaluate, fill };
 }
 

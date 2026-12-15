@@ -1,18 +1,22 @@
 import type * as DnsPromises from 'node:dns/promises';
+import { EventEmitter } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 
+import type { Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 
 import { BrowserClaw } from './browser.js';
+import { cdpNetworkLogs, streamResponseBodyForState } from './cdp-network-log.js';
 import { closeCdpSocket, fetchCdpJson, openPinnedCdpSocket } from './cdp-network.js';
 import { connectOverPinnedCdp } from './cdp-transport.js';
 import { getChromeWebSocketEndpoint, getChromeWebSocketUrl, isChromeReachable } from './chrome-launcher.js';
 import { startConnectionCdpServer } from './connection-cdp.test-support.js';
 import { connectBrowser, disconnectBrowser } from './connection.js';
 import { UnresponsiveCdpTargetError } from './errors.js';
+import { ensurePageState } from './page-utils.js';
 import { RESPONSE_BODY_MAX_BYTES } from './response-body.js';
 import { BrowserCdpEndpointBlockedError, createPinnedLookup } from './security.js';
 
@@ -203,6 +207,40 @@ describe('pinned CDP network', () => {
       );
       expect(browser.isConnected()).toBe(true);
       expect(cdp.authSeen).toContain(`Basic ${Buffer.from('user:pass').toString('base64')}`);
+      await browser.close();
+    } finally {
+      await cdp.close();
+    }
+  });
+
+  it('accepts a large internal response body over a direct WebSocket', async () => {
+    const cdp = await startConnectionCdpServer({ bufferedData: Buffer.alloc(7 * 1024 * 1024, 97).toString('base64') });
+    try {
+      const browser = await connectOverPinnedCdp(
+        { url: cdp.httpUrl.replace('http:', 'ws:') + '/devtools/browser/x' },
+        { timeoutMs: 3000 },
+      );
+      const log = cdpNetworkLogs.get(browser);
+      if (!log) throw new Error('Expected a network log');
+      const state = ensurePageState(new EventEmitter() as unknown as Page);
+      const sessionId = 'main';
+      log.receive({
+        method: 'Target.attachedToTarget',
+        params: { sessionId, targetInfo: { type: 'page', targetId: 'tab' } },
+      });
+      log.bind('tab', state);
+      const capture = streamResponseBodyForState(state, { maxChars: 16, matches: () => true });
+      if (!capture) throw new Error('Expected body capture');
+      const requestId = 'body';
+      log.receive({
+        method: 'Network.requestWillBeSent',
+        sessionId,
+        params: { requestId, request: { method: 'GET', url: 'https://example.test/body' }, type: 'XHR' },
+      });
+      log.receive({ method: 'Network.responseReceived', sessionId, params: { requestId, response: { status: 200 } } });
+      log.receive({ method: 'Network.loadingFinished', sessionId, params: { requestId } });
+      await expect(capture.result).resolves.toEqual({ body: 'a'.repeat(16), truncated: true });
+      expect(browser.isConnected()).toBe(true);
       await browser.close();
     } finally {
       await cdp.close();

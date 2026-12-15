@@ -40,6 +40,7 @@ import {
 } from '../ref-resolver.js';
 import type { RoleRefs } from '../types.js';
 
+import { checkEnrichment } from './capture-budget.js';
 import { PASSWORD_FIELD_MARKER_ATTRIBUTE } from './field-descriptor.js';
 import { isSensitiveFieldDescriptor, ORDINARY_FIELD_SELECTOR, REDACTED_FIELD_VALUE } from './sensitive-field-values.js';
 
@@ -487,6 +488,7 @@ export async function enrichSnapshotFromDom(
   // it must be a stamp this document may keep, carried once, or a later placeholder the scan was told to write; a
   // data value is kept only when a selector, matched outside that world, finds an ordinary element that carries this
   // stamp and that value. A stamp alone can be stale or shared.
+  checkEnrichment(scanned);
   const reusableSet = new Set(reusable);
   const kept = new Set<string>();
   let nextPlaceholder = 0;

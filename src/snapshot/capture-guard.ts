@@ -2,6 +2,8 @@ import type { Frame, Page } from 'playwright-core';
 
 import { NavigationRaceError } from '../errors.js';
 
+import { withinSnapshotBudget } from './capture-budget.js';
+
 export function snapshotOrigin(url: string): string {
   if (!URL.canParse(url)) return '[redacted]';
   const { origin } = new URL(url);
@@ -105,14 +107,20 @@ export async function withSnapshotFrameGuard<T>(opts: {
   }
 }
 
-// Adapted from ego lite (MIT): src/page-model.ts
-/** Capture once more when a document commit lands inside the first capture. */
-export async function withSnapshotNavigationRetry<T>(opts: {
+interface SnapshotAttempts<T> {
   page: Page;
   deadline: number;
   signal?: AbortSignal;
   attempt: (remainingMs: number, sensitiveValues: Set<string>) => Promise<T>;
-}): Promise<T> {
+}
+
+// Adapted from ego lite (MIT): src/page-model.ts
+/** Capture once more when a document commit lands inside the first capture. */
+export function withSnapshotNavigationRetry<T>(opts: SnapshotAttempts<T>): Promise<T> {
+  return withinSnapshotBudget(() => captureAcrossNavigation(opts));
+}
+
+async function captureAcrossNavigation<T>(opts: SnapshotAttempts<T>): Promise<T> {
   const sensitiveValues = new Set<string>();
   let committed = false;
   let onCommitted: () => void = () => undefined;

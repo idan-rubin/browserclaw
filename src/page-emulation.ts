@@ -9,7 +9,7 @@ interface Viewport {
 
 interface PageEmulationState {
   session?: Promise<CDPSession>;
-  metricsOwner?: { session: CDPSession; viewport: Viewport };
+  metricsOwner?: { session: CDPSession; viewport: Viewport; deviceScaleFactor: number };
   touch?: { session: CDPSession; enabled: boolean; maxTouchPoints: number };
   transitionTail?: Promise<void>;
   transitionAbort?: AbortController;

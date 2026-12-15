@@ -2,6 +2,7 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 
 import { withPlaywrightPageCdpSession } from '../connection.js';
 
+import { chargeSnapshot, checkSnapshotValues } from './capture-budget.js';
 import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
@@ -65,7 +66,9 @@ function observationTree(root: DomNode, mainFrame: string, textNodeIds?: Set<num
     host?: ShadowHost;
     openHost?: string;
   }[] = [{ node: root, frame: mainFrame, observe: true, insideField: false }];
+  let visited = 0;
   for (let item = pending.pop(); item; item = pending.pop()) {
+    visited++;
     const { node, frame, observe } = item;
     if (node.nodeType === 3) rememberTextNode(textNodeIds, node.nodeId);
     const attrs = node.attributes ?? [];
@@ -104,6 +107,7 @@ function observationTree(root: DomNode, mainFrame: string, textNodeIds?: Set<num
     if (node.contentDocument && node.frameId !== undefined)
       pending.push({ node: node.contentDocument, frame: node.frameId, observe: true, insideField: false });
   }
+  chargeSnapshot(0, visited);
   return { roots, ordinarySlots: new Set(hosts.flatMap((host) => (host.sensitive ? [] : host.slots))) };
 }
 
@@ -386,6 +390,7 @@ async function observeFieldSensitivity<T>(
         if (values) {
           if (!Array.isArray(flags.values) || !flags.values.every((v: unknown) => typeof v === 'string'))
             throw new SnapshotFormChangedError('Field values could not be verified.');
+          checkSnapshotValues(flags.values);
           for (const value of flags.values) values.add(value);
         }
         sensitivity.sensitivityChanged ||= flags.sensitivityChanged;
@@ -627,14 +632,4 @@ export async function withPageFieldSensitivity<T>(
     page.off('framedetached', onFrameChanged);
     if (covered) page.off('framenavigated', onFrameChanged);
   }
-}
-
-/** Keep sensitive fields masked after the page changes or drops their attributes. */
-export async function rememberPasswordFields(
-  page: Page,
-  timeoutMs: number,
-  frames?: ReadonlySet<Frame>,
-  values?: Set<string>,
-): Promise<void> {
-  await withPageFieldSensitivity(page, timeoutMs, () => Promise.resolve(), frames, values);
 }

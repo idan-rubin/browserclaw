@@ -5,7 +5,10 @@ import type { Duplex, Readable, Writable } from 'node:stream';
 
 import WebSocket, { type RawData, WebSocketServer } from 'ws';
 
-const MAX_PIPE_MESSAGE_BYTES = 256 * 1024 * 1024;
+import { MAX_CDP_MESSAGE_BYTES, oversizedReply } from './cdp-limits.js';
+
+// Remote uploads can send nearly 50 MiB of files as one base64 command.
+const MAX_CDP_COMMAND_BYTES = 256 * 1024 * 1024;
 const MAX_PENDING_COMMANDS = 10_000;
 
 export interface LocalChromePipe {
@@ -61,10 +64,10 @@ export async function startChromePipeProxy(
   chromeInput: Writable,
   chromeOutput: Readable,
   requestedPort: number,
-  maxQueuedBytes = MAX_PIPE_MESSAGE_BYTES,
+  maxQueuedBytes = MAX_CDP_COMMAND_BYTES,
   maxPendingCommands = MAX_PENDING_COMMANDS,
 ): Promise<ChromePipeProxy> {
-  if (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 1 || maxQueuedBytes > MAX_PIPE_MESSAGE_BYTES)
+  if (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 1 || maxQueuedBytes > MAX_CDP_COMMAND_BYTES)
     throw new RangeError('Invalid CDP gateway queue limit.');
   if (!Number.isSafeInteger(maxPendingCommands) || maxPendingCommands < 1 || maxPendingCommands > MAX_PENDING_COMMANDS)
     throw new RangeError('Invalid CDP gateway command limit.');
@@ -81,6 +84,7 @@ export async function startChromePipeProxy(
   let nextProbeId = -1;
   let nextForwardedId = 1_000_000_000;
   let chromeBackpressured = false;
+  const maxReplyBytes = Math.min(maxQueuedBytes, MAX_CDP_MESSAGE_BYTES);
   let queuedClientBytes = 0;
   const internalCommands = new Map<number, (message?: Record<string, unknown>) => void>();
   const clients = new Set<Client>();
@@ -260,7 +264,7 @@ export async function startChromePipeProxy(
   const webSocketServer = new WebSocketServer({
     noServer: true,
     perMessageDeflate: false,
-    maxPayload: MAX_PIPE_MESSAGE_BYTES,
+    maxPayload: MAX_CDP_COMMAND_BYTES,
   });
   const server = http.createServer((request, response) => {
     let pathname: string;
@@ -478,7 +482,7 @@ export async function startChromePipeProxy(
     const data = original ?? JSON.stringify(message);
     let queuedBytes = 0;
     for (const connected of sockets.keys()) queuedBytes += connected.bufferedAmount;
-    if (Buffer.byteLength(data) > maxQueuedBytes - queuedBytes) {
+    if (Buffer.byteLength(data) > maxReplyBytes - queuedBytes) {
       closeForLimit('client output queue');
       return;
     }
@@ -496,10 +500,12 @@ export async function startChromePipeProxy(
   };
 
   const dispatchPipeMessage = (message: Buffer): void => {
-    const text = message.toString('utf8');
+    let text: string | undefined;
     let parsed: Record<string, unknown>;
     try {
-      const value: unknown = JSON.parse(text);
+      const failure = oversizedReply(message, pendingCommands);
+      if (!failure) text = message.toString('utf8');
+      const value: unknown = text === undefined ? failure : JSON.parse(text);
       if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('invalid message');
       parsed = value as Record<string, unknown>;
       if (typeof parsed.id === 'number' && internalCommands.has(parsed.id)) {
@@ -604,7 +610,7 @@ export async function startChromePipeProxy(
       const delimiter = incoming.indexOf(0, start);
       const part = incoming.subarray(start, delimiter < 0 ? incoming.length : delimiter);
       bufferedBytes += part.length;
-      if (bufferedBytes > maxQueuedBytes) {
+      if (bufferedBytes > maxReplyBytes) {
         closeForLimit('Chrome output message size');
         return;
       }

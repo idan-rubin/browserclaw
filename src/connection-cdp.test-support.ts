@@ -16,6 +16,7 @@ export async function startConnectionCdpServer(
     attachGate?: Promise<void>;
     onAttach?: () => void;
     browserCommandLine?: string;
+    bufferedData?: string;
     gpuDevices?: { subSysId?: number }[];
     userAgent?: string;
     filePathStyle?: string;
@@ -199,7 +200,9 @@ export async function startConnectionCdpServer(
               ? { sessionId: `metadata-session-${String(++browserSessions)}` }
               : message.method === 'Target.getTargetInfo'
                 ? { targetInfo: { targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.com/' } }
-                : {};
+                : message.method === 'Network.streamResourceContent'
+                  ? { bufferedData: opts.bufferedData }
+                  : {};
       const reply = JSON.stringify({ id: message.id, sessionId: message.sessionId, result });
       if (message.method === 'SystemInfo.getInfo' && message.sessionId === undefined && opts.rootBrowserInfoGate) {
         void opts.rootBrowserInfoGate.then(() => {

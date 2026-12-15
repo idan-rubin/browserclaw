@@ -81,7 +81,11 @@ export async function setDeviceViaPlaywright(opts: {
             ? { angle: 0, type: 'portraitPrimary' }
             : { angle: device.isMobile ? 90 : 0, type: 'landscapePrimary' },
         });
-        getPageEmulationState(page).metricsOwner = { session, viewport: { ...device.viewport } };
+        getPageEmulationState(page).metricsOwner = {
+          session,
+          viewport: { ...device.viewport },
+          deviceScaleFactor: device.deviceScaleFactor,
+        };
       }
       await send('Emulation.setTouchEmulationEnabled', { enabled: device.hasTouch, maxTouchPoints: TOUCH_MAX_POINTS });
       getPageEmulationState(page).touch = { session, enabled: device.hasTouch, maxTouchPoints: TOUCH_MAX_POINTS };

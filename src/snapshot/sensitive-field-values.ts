@@ -3,6 +3,7 @@ import type { CDPSession, Page } from 'playwright-core';
 
 import { takeAiSnapshotText } from '../connection.js';
 
+import { checkSnapshotText } from './capture-budget.js';
 import {
   isSensitiveFieldDescriptor,
   PASSWORD_FIELD_MARKER_ATTRIBUTE,
@@ -290,6 +291,7 @@ export async function takeRedactedAiSnapshotText(
     remaining(),
     async () => {
       const raw = await takeAiSnapshotText(page, remaining(), opts);
+      checkSnapshotText(raw);
       opts.signal?.throwIfAborted();
       return await redactAiSnapshotFieldValues(raw, async (ref) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
