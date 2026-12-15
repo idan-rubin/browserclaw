@@ -10,6 +10,11 @@ const { mockGetRestoredPageForTarget, mockRefLocator, mockResolveTimeout } = vi.
   mockResolveTimeout: vi.fn<() => number>(() => 5000),
 }));
 
+vi.mock(import('../snapshot/sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withPageFieldSensitivity: (_page, _timeout, capture) => capture(),
+}));
+
 vi.mock('../connection.js', async (importOriginal) => {
   const actual = await importOriginal<typeof ConnectionModule>();
   return {
@@ -35,11 +40,19 @@ describe('fillFormViaPlaywright — mid-fill navigation', () => {
       on: () => undefined,
       off: () => undefined,
       mainFrame: () => ({}),
+      frames: () => [{}],
     } as unknown as Page;
     mockGetRestoredPageForTarget.mockResolvedValue(page);
 
     let fillCalls = 0;
     const locator = {
+      elementHandle: () =>
+        Promise.resolve({
+          ...locator,
+          asElement: vi.fn(),
+          dispose: vi.fn(),
+          evaluate: () => Promise.resolve({ kind: 'other' }),
+        }),
       fill: vi.fn(() => {
         fillCalls += 1;
         if (fillCalls === 1) url = 'http://93.184.216.34/done';

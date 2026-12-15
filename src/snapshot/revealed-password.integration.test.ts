@@ -48,6 +48,17 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     await browser.close();
   });
 
+  it('classifies fields before the page supplies fill verification data', async () => {
+    await page.setContent('<input autocomplete="one-time-code" aria-label="Code">');
+    const field = page.locator('input');
+    await field.evaluate((el) => {
+      Object.defineProperty(el, 'getAttribute', { value: () => null });
+    });
+    await typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET });
+    expect(await field.inputValue()).toBe(SECRET);
+    expect(await field.getAttribute('data-bc-password')).toBe('');
+  });
+
   it.each(['password', 'one-time-code'])(
     'masks %s copies in names, descriptions, refs and enrichment',
     async (kind) => {
@@ -687,7 +698,7 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
   );
 
   it.each(['type', 'type slowly'] as const)(
-    'is not shown when the page drops the mark and shows the field as soon as browserclaw goes to enter it with %s',
+    'refuses %s each time a field removes the mark before entry',
     async (entry) => {
       await page.setContent('<input aria-label="Password" type="password">');
       await page.locator('input').evaluate((input) => {
@@ -697,14 +708,10 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
         }).observe(input, { attributes: true, attributeFilter: ['data-bc-password'] });
       });
       const enter = () =>
-        typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly: entry === 'type slowly' }).catch(
-          (error: unknown) => String(error),
-        );
-      await enter();
-      if ((await page.locator('input').inputValue()) !== SECRET) await enter();
-
-      expect(await page.locator('input').inputValue()).toBe(SECRET);
-      for (const mode of Object.keys(captures) as (keyof typeof captures)[]) expectNotShown(await captured(mode));
+        typeViaPlaywright({ cdpUrl: 'test', selector: 'input', text: SECRET, slowly: entry === 'type slowly' });
+      await expect(enter()).rejects.toThrow(/sensitivity/i);
+      await expect(enter()).rejects.toThrow(/sensitivity/i);
+      expect(await page.locator('input').inputValue()).toBe('');
     },
     30_000,
   );

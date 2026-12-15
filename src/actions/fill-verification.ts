@@ -1,10 +1,9 @@
-import type { Frame, Page } from 'playwright-core';
+import type { ElementHandle, Frame, Page } from 'playwright-core';
 
 import { FieldValueRejectedError, type FieldValueOutcome } from '../errors.js';
 import { isDeadlineExceededError, raceDeadline, type ActionDeadline } from '../ref-resolver.js';
 import { evaluateTarget, type RefTarget } from '../ref-target.js';
-import { isSensitiveFieldDescriptor } from '../snapshot/field-descriptor.js';
-import { rememberPasswordFields } from '../snapshot/sensitivity-guard.js';
+import { withPageFieldSensitivity } from '../snapshot/sensitivity-guard.js';
 
 const VERIFY_READS = 5;
 const VERIFY_INTERVAL_MS = 50;
@@ -14,7 +13,6 @@ const UNVERIFIED_INPUT_TYPES = new Set(['date', 'time', 'datetime-local', 'month
 export interface FieldState {
   kind: 'input' | 'textarea' | 'contenteditable' | 'other';
   type: string;
-  autocomplete?: string | null;
   value: string;
   /** -1 when the field has no maxlength. */
   maxLength: number;
@@ -81,17 +79,15 @@ async function readFieldState(
         locator,
         (el: Element) => {
           const tag = el.tagName.toLowerCase();
-          const autocomplete = el.getAttribute('autocomplete');
           if (tag === 'input' || tag === 'textarea') {
             const field = el as HTMLInputElement | HTMLTextAreaElement;
             const type = tag === 'input' ? (field as HTMLInputElement).type.toLowerCase() : '';
-            return { kind: tag, type, autocomplete, value: field.value, maxLength: field.maxLength };
+            return { kind: tag, type, value: field.value, maxLength: field.maxLength };
           }
           if ((el as HTMLElement).isContentEditable)
             return {
               kind: 'contenteditable',
               type: '',
-              autocomplete,
               value: (el as HTMLElement).innerText,
               maxLength: -1,
             };
@@ -103,59 +99,41 @@ async function readFieldState(
     );
     if (!outcome.timedOut) return outcome.value as FieldState;
     console.warn(`[browserclaw] could not verify field "${label}": the read did not answer before the action timeout`);
-  } catch (error) {
+  } catch {
     signal?.throwIfAborted();
-    console.warn(
-      `[browserclaw] could not verify field "${label}": ${error instanceof Error ? error.message : String(error)}`,
-    );
+    console.warn(`[browserclaw] could not verify field "${label}"`);
   }
   return undefined;
 }
 
-async function framesHolding(
-  page: Page,
-  locator: RefTarget,
-  deadline: ActionDeadline,
-): Promise<Set<Frame> | undefined> {
+async function framesHolding(page: Page, field: ElementHandle): Promise<Set<Frame> | undefined> {
   if (page.frames().length === 1) return undefined;
-  try {
-    const field = 'elementHandle' in locator ? await locator.elementHandle({ timeout: deadline.remaining() }) : locator;
-    try {
-      const frames = new Set<Frame>();
-      for (let frame = await field.ownerFrame(); frame; frame = frame.parentFrame()) frames.add(frame);
-      return frames.size > 0 ? frames : undefined;
-    } finally {
-      if (field !== locator) void field.dispose().catch(() => undefined);
-    }
-  } catch (error) {
-    console.warn(
-      `[browserclaw] could not tell the frame of a password field: ${error instanceof Error ? error.message.split('\n', 1)[0] : String(error)}`,
-    );
-    return undefined;
-  }
+  const frames = new Set<Frame>();
+  for (let frame = await field.ownerFrame(); frame; frame = frame.parentFrame()) frames.add(frame);
+  if (!frames.size) throw new Error('Field is no longer attached to a document.');
+  return frames;
 }
 
-/** Remember sensitive fields before input handlers can change their attributes. */
+/** Classify fields in the isolated observer before reading page-supplied verification data. */
 export async function readFieldBeforeEntry(
   page: Page,
-  locator: RefTarget,
+  locator: ElementHandle,
   deadline: ActionDeadline,
   label: string,
   signal?: AbortSignal,
-): Promise<FieldState | undefined> {
-  const state = await readFieldState(locator, deadline, label, signal);
-  if (
-    state?.type === 'password' ||
-    (state?.autocomplete != null &&
-      isSensitiveFieldDescriptor({ tagName: state.kind, autocomplete: state.autocomplete }))
-  )
-    await raceDeadline(
-      framesHolding(page, locator, deadline).then((frames) =>
-        rememberPasswordFields(page, deadline.remaining(), frames),
-      ),
-      deadline,
-      { signal },
-    );
+): Promise<FieldState> {
+  const frames = await raceDeadline(framesHolding(page, locator), deadline, { signal });
+  const state = await raceDeadline(
+    withPageFieldSensitivity(
+      page,
+      deadline.remaining(),
+      () => readFieldState(locator, deadline, label, signal),
+      frames,
+    ),
+    deadline,
+    { signal },
+  );
+  if (!state) throw new Error('Could not verify the field before entry.');
   return state;
 }
 
@@ -235,7 +213,7 @@ async function fieldHasFocus(locator: RefTarget, deadline: ActionDeadline, signa
 
 export async function fillAndVerify(opts: {
   page: Page;
-  locator: RefTarget;
+  locator: ElementHandle;
   text: string;
   label: string;
   deadline: ActionDeadline;
@@ -244,7 +222,7 @@ export async function fillAndVerify(opts: {
   const { page, locator, text, label, deadline, signal } = opts;
   const before = await readFieldBeforeEntry(page, locator, deadline, label, signal);
   await locator.fill(text, { timeout: deadline.remaining(), signal });
-  if (before === undefined || before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
+  if (before.kind === 'other' || UNVERIFIED_INPUT_TYPES.has(before.type)) return;
   const first = await settledOutcome(locator, before, text, deadline, label, signal);
   if (first === undefined || !isRejected(first)) return;
   const { maxLength } = before;

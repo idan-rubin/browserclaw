@@ -1,5 +1,6 @@
 import type { RoleRefs, SnapshotResult, SnapshotStats } from '../types.js';
 
+import { checkSnapshotRefs, checkSnapshotText } from './capture-budget.js';
 import { getRoleSnapshotStats, parseSnapshotLine } from './ref-map.js';
 
 const TRUNCATION_MARKER = '[...TRUNCATED - page too large]';
@@ -10,6 +11,8 @@ export function finalizeSnapshot(
   refs: RoleRefs,
   maxChars?: number,
 ): SnapshotResult & { stats: SnapshotStats } {
+  checkSnapshotText(snapshot);
+  checkSnapshotRefs(refs);
   const limit =
     typeof maxChars === 'number' && Number.isFinite(maxChars) && maxChars >= 1 ? Math.floor(maxChars) : undefined;
   const lines = snapshot.split('\n');

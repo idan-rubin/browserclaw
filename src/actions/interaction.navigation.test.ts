@@ -24,6 +24,11 @@ vi.mock('node:dns/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof DnsModule>()),
   lookup: mocks.lookup,
 }));
+vi.mock(import('../snapshot/sensitivity-guard.js'), async (original) => ({
+  ...(await original()),
+  withPageFieldSensitivity: (_page, _timeout, capture) => capture(),
+}));
+
 vi.mock('../connection.js', async (importOriginal) => ({
   ...(await importOriginal<typeof ConnectionModule>()),
   getPageForTargetId: mocks.page,
@@ -116,7 +121,9 @@ function fixture(
     elementHandle: () =>
       Promise.resolve({
         ownerFrame: () => Promise.resolve(frame),
-        evaluate: () => Promise.resolve(true),
+        asElement: vi.fn(),
+        fill: dispatch,
+        evaluate: () => Promise.resolve({ kind: 'other' }),
         dispose: () => Promise.resolve(),
       }),
     click: chooserOnly ? () => Promise.resolve() : dispatch,
@@ -149,6 +156,7 @@ describe('fallback role click identity', () => {
     let checked = false;
     const stale = new StaleRefError('e1', undefined, 'document-replaced');
     const element = {
+      asElement: vi.fn(),
       hover: vi.fn().mockResolvedValue(undefined),
       click: vi.fn(() => {
         checked = true;

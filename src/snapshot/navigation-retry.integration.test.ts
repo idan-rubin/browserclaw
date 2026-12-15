@@ -16,6 +16,7 @@ vi.mock('../connection.js', async (importOriginal) => ({
 
 import { snapshotAi } from './ai-snapshot.js';
 import { snapshotAria, snapshotRole } from './aria-snapshot.js';
+import * as markers from './native-markers.js';
 
 const executablePath = [chromium.executablePath(), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(
   existsSync,
@@ -35,6 +36,10 @@ describe.skipIf(executablePath === undefined)('snapshot retry across navigation 
     server = createServer((req, res) => {
       const path = new URL(req.url ?? '/', 'http://localhost').pathname;
       res.writeHead(200, { 'content-type': 'text/html' });
+      if (path === '/next') {
+        res.end('<button>Continue previous-field-value</button>');
+        return;
+      }
       const label = path === '/b' ? 'Landed' : 'Leaving';
       const loop = path === '/loop' ? `<script>setTimeout(() => location.reload(), 40)</script>` : '';
       res.end(`<!doctype html><title>stable refs</title><button>${label}</button><ul>${rows}</ul>${loop}`);
@@ -52,6 +57,23 @@ describe.skipIf(executablePath === undefined)('snapshot retry across navigation 
   afterAll(async () => {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));
+  });
+
+  it.each(['role', 'aria'])('keeps field redaction across a %s navigation retry', async (mode) => {
+    await page.setContent('<input type="password" value="previous-field-value"><button>Next</button>');
+    const mark = vi.spyOn(markers, 'markNativeRefs').mockImplementationOnce(async () => {
+      await page.goto(base + '/next');
+      throw new Error('Document changed before marking');
+    });
+    try {
+      const result = await (mode === 'role' ? snapshotRole(localFixture) : snapshotAria(localFixture));
+      const output = JSON.stringify(result);
+      expect(output).toContain('Continue');
+      expect(output).not.toContain('previous-field-value');
+      expect(mark).toHaveBeenCalledTimes(2);
+    } finally {
+      mark.mockRestore();
+    }
   });
 
   const navigateSoon = async () => {

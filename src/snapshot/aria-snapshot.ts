@@ -22,6 +22,7 @@ import type {
 } from '../types.js';
 
 import { captureAriaSnapshot } from './aria-capture.js';
+import { checkSnapshotNodes } from './capture-budget.js';
 import { snapshotOrigin, withSnapshotFrameGuard, withSnapshotNavigationRetry } from './capture-guard.js';
 import { withAllowedCapture } from './capture-policy.js';
 import { enrichSnapshotFromDom, mergeSnapshotWithEnrichment } from './dom-enrichment.js';
@@ -248,7 +249,6 @@ export async function snapshotRole(
               );
               return { ...empty, ...meta() };
             }
-            const sensitiveValues = new Set<string>();
             const built = await captureNativeRoleSnapshot({
               sensitiveValues,
               page,
@@ -317,7 +317,7 @@ const TEXT_AX_ROLES = new Set(['StaticText', 'InlineTextBox', 'LineBreak', 'Root
 export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number }): Promise<AriaSnapshotResult> {
   const timeoutMs = snapshotTimeout(opts.timeoutMs);
   const limit = Math.max(1, Math.min(2000, Math.floor(opts.limit ?? 500)));
-  return await withSnapshotAttempts(opts, timeoutMs, async (page, remainingMs) => {
+  return await withSnapshotAttempts(opts, timeoutMs, async (page, remainingMs, sensitiveValues) => {
     const registry = refRegistryFor(page);
     const frame = page.mainFrame();
     return await withAllowedCapture({
@@ -338,12 +338,12 @@ export async function snapshotAria(opts: SnapshotPageOptions & { limit?: number 
             async (session) => {
               await session.send('Accessibility.enable');
               assertCurrent();
-              const sensitiveValues = new Set<string>();
               const response = await withStableFieldSensitivity(
                 session,
                 deadline.remaining(),
                 async () => {
                   const response = await session.send('Accessibility.getFullAXTree');
+                  checkSnapshotNodes(response.nodes);
                   await redactSensitiveAXNodeValues(session, response.nodes);
                   return response;
                 },
