@@ -46,4 +46,6 @@ The code originates in OpenClaw's browser tool. Mirrored low-level functions (`*
 
 ## Releases
 
-OpenClaw sync PRs that change shipped code or runtime dependencies include the BrowserClaw version bump, unless `package.json` is already ahead of the version on npm. Follow the [sync checklist](CONTRIBUTING.md#openclaw-sync-code-docs-and-skills). The maintainer handles other version bumps and npm publishing.
+Every PR that changes shipped code or runtime dependencies must meet the [release checklist](CONTRIBUTING.md#release-definition-of-done). If a bump is needed, propose the exact next version and get the maintainer's agreement before applying it. The agent updates the version files, pushes the approved bump to the PR, updates the PR description and verifies CI. Only the maintainer publishes to npm.
+
+OpenClaw sync PRs also follow the [sync checklist](CONTRIBUTING.md#openclaw-sync-code-docs-and-skills).
