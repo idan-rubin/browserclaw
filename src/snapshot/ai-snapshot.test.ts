@@ -106,6 +106,53 @@ describe('snapshotAi hydration retry', () => {
     expect(result.refs).toEqual({});
   });
 
+  it('waits for the committed document to parse before spending the only retry', async () => {
+    let parsed = false;
+    const waitForLoadState = vi.fn<Page['waitForLoadState']>((state, options) => {
+      expect(state).toBe('domcontentloaded');
+      expect(options?.timeout).toBeGreaterThan(0);
+      expect(options?.timeout).toBeLessThanOrEqual(1500);
+      expect(commits()).toBe(0);
+      expect(mockTakeAiSnapshotText).toHaveBeenCalledTimes(1);
+      parsed = true;
+      return Promise.resolve();
+    });
+    const page = Object.assign(makeMockPage(['https://example.test/']), { waitForLoadState });
+    mockGetPageForTargetId.mockResolvedValue(page);
+    mockTakeAiSnapshotText
+      .mockImplementationOnce(() => {
+        (page as unknown as EventEmitter).emit('framenavigated', page.mainFrame());
+        return Promise.resolve('- button "Old" [ref=e1]');
+      })
+      .mockImplementationOnce(() => Promise.resolve(parsed ? '- button "New" [ref=e2]' : 'Loading'));
+    const result = await snapshotAi({ cdpUrl: 'test', timeoutMs: 2000 });
+    expect(waitForLoadState).toHaveBeenCalledTimes(1);
+    expect(result.refs).toEqual({ e2: { role: 'button', name: 'New' } });
+    expect(commits()).toBe(1);
+  });
+
+  it.each(['timeout', 'abort'])('publishes no refs on %s while the new document is parsing', async (outcome) => {
+    const controller = new AbortController();
+    const reason = new Error('cancelled');
+    const page = Object.assign(makeMockPage(['https://example.test/']), {
+      waitForLoadState: () => {
+        if (outcome === 'abort') controller.abort(reason);
+        return Promise.reject(Object.assign(new Error('wait expired'), { name: 'TimeoutError' }));
+      },
+    });
+    mockGetPageForTargetId.mockResolvedValue(page);
+    mockTakeAiSnapshotText.mockImplementationOnce(() => {
+      (page as unknown as EventEmitter).emit('framenavigated', page.mainFrame());
+      return Promise.resolve('- button "Old" [ref=e1]');
+    });
+    const pending = snapshotAi({ cdpUrl: 'test', signal: controller.signal });
+    if (outcome === 'abort') await expect(pending).rejects.toBe(reason);
+    else await expect(pending).rejects.toBeInstanceOf(NavigationRaceError);
+    expect(mockTakeAiSnapshotText).toHaveBeenCalledTimes(1);
+    expect(commits()).toBe(0);
+    expect((page as unknown as EventEmitter).listenerCount('framenavigated')).toBe(0);
+  });
+
   it('retries a child frame change and identifies it if it happens during both attempts', async () => {
     const page = makeMockPage(['https://example.test/']);
     mockGetPageForTargetId.mockResolvedValue(page);

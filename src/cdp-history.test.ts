@@ -9,7 +9,7 @@ const tree = { frame, childFrames: [{ frame: child }] };
 const world = '__playwright_utility_world_test';
 
 function setup() {
-  const emit = vi.fn();
+  const emit = vi.fn<(message: Record<string, unknown>) => void>();
   const resetRefs = vi.fn();
   const readTree = vi.fn((_session: string, receive: (tree: FrameTree | undefined) => void) => () => {
     receive(undefined);
@@ -27,7 +27,7 @@ function setup() {
   const restore = () => {
     send('Page.frameNavigated', { frame, type: 'BackForwardCacheRestore' });
   };
-  return { send, restore, emit, resetRefs, readTree };
+  return { send, restore, emit, resetRefs, readTree, receive: history.receive };
 }
 
 it('adds no commands or events to normal, same-document or subframe navigation', () => {
@@ -75,6 +75,45 @@ it('only clears refs in the registered isolated world and finishes children befo
     method: 'Page.lifecycleEvent',
     params: { frameId: frame.id, loaderId: frame.loaderId, name: 'load' },
   });
+});
+
+it.each(['before', 'after'])('restores live child contexts announced %s the parent commit', (order) => {
+  const { send, restore, emit, resetRefs, readTree, receive } = setup();
+  const sessionId = 'child-session';
+  send('Target.attachedToTarget', { sessionId, targetInfo: { type: 'iframe', targetId: child.id } });
+  const nested = { id: 'nested', parentId: child.id, loaderId: 'nested-loader' };
+  const context = {
+    id: 1,
+    uniqueId: 'utility',
+    name: world,
+    auxData: { frameId: child.id, type: 'isolated', isDefault: false },
+  };
+  const inner = {
+    id: 2,
+    uniqueId: 'nested',
+    name: '',
+    auxData: { frameId: nested.id, type: 'default', isDefault: true },
+  };
+  if (order === 'after') restore();
+  for (const item of [context, inner, { ...context, id: 3, uniqueId: 'gone' }]) {
+    receive({ sessionId, method: 'Runtime.executionContextCreated', params: { context: item } });
+  }
+  receive({ sessionId, method: 'Runtime.executionContextDestroyed', params: { executionContextId: 3 } });
+  if (order === 'before') restore();
+  readTree.mock.calls[1][1]({ frame: child, childFrames: [{ frame: nested }] });
+  expect(emit).not.toHaveBeenCalled();
+  readTree.mock.calls[0][1]({ frame });
+  const replayed = emit.mock.calls
+    .map(([message]) => message)
+    .filter((message) => message.method === 'Runtime.executionContextCreated');
+  expect(replayed).toEqual(
+    [context, inner].map((item) => ({
+      sessionId,
+      method: 'Runtime.executionContextCreated',
+      params: { context: item },
+    })),
+  );
+  expect(resetRefs).toHaveBeenCalledExactlyOnceWith(sessionId, 'utility');
 });
 
 it.each(['pending', 'complete'])('finishes the live page when a child detaches with its tree read %s', (state) => {

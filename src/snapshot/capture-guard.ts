@@ -125,11 +125,11 @@ export function withSnapshotNavigationRetry<T>(opts: SnapshotAttempts<T>): Promi
 
 async function captureAcrossNavigation<T>(opts: SnapshotAttempts<T>): Promise<T> {
   const sensitiveValues = new Set<string>();
-  let committed = false;
+  const navigation = { committed: false };
   let onCommitted: () => void = () => undefined;
   const onFrameNavigated = (frame: Frame) => {
     if (frame !== opts.page.mainFrame()) return;
-    committed = true;
+    navigation.committed = true;
     onCommitted();
   };
   opts.page.on('framenavigated', onFrameNavigated);
@@ -144,18 +144,31 @@ async function captureAcrossNavigation<T>(opts: SnapshotAttempts<T>): Promise<T>
       first = error;
       // Runtime.executionContextDestroyed reaches us before Page.frameNavigated.
       const waitMs = Math.min(COMMIT_WAIT_MS, opts.deadline - Date.now() - MIN_RETRY_BUDGET_MS);
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Set by the framenavigated listener.
-      if (commitRace && !committed && waitMs > 0) {
+      if (commitRace && !navigation.committed && waitMs > 0) {
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, waitMs);
           onCommitted = () => {
             clearTimeout(timer);
+            opts.signal?.removeEventListener('abort', onCommitted);
             resolve();
           };
+          const timer = setTimeout(onCommitted, waitMs);
+          opts.signal?.addEventListener('abort', onCommitted, { once: true });
         });
       }
-      if (opts.deadline - Date.now() < MIN_RETRY_BUDGET_MS) throw asRaceError(error);
       opts.signal?.throwIfAborted();
+      if (navigation.committed) {
+        const timeout = opts.deadline - Date.now() - MIN_RETRY_BUDGET_MS;
+        if (timeout <= 0) throw asRaceError(error);
+        try {
+          await opts.page.waitForLoadState('domcontentloaded', { timeout, signal: opts.signal });
+        } catch (failure) {
+          opts.signal?.throwIfAborted();
+          if (failure instanceof Error && failure.name === 'TimeoutError') throw asRaceError(error);
+          throw failure;
+        }
+      }
+      opts.signal?.throwIfAborted();
+      if (opts.deadline - Date.now() < MIN_RETRY_BUDGET_MS) throw asRaceError(error);
     }
     try {
       return await opts.attempt(opts.deadline - Date.now(), sensitiveValues);
