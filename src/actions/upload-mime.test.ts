@@ -21,6 +21,21 @@ describe('bounded upload MIME inference', () => {
     expect(await detectUploadMime(Buffer.from('zip'), 'image.png')).toBe('application/zip');
   });
 
+  it.each([
+    ['report.HWPX', 'application/hwp+zip'],
+    ['library.jar', 'application/java-archive'],
+    ['app.apk', 'application/vnd.android.package-archive'],
+    ['extension.xpi', 'application/x-xpinstall'],
+  ])('uses the container type for %s unless the bytes identify a specific format', async (name, mime) => {
+    const bytes = Buffer.from('payload');
+    mocks.sniff.mockResolvedValueOnce(undefined);
+    expect(await detectUploadMime(bytes, name)).toBe(mime);
+    mocks.sniff.mockResolvedValueOnce({ mime: 'application/zip' });
+    expect(await detectUploadMime(bytes, name)).toBe(mime);
+    mocks.sniff.mockResolvedValueOnce({ mime: 'application/pdf' });
+    expect(await detectUploadMime(bytes, name)).toBe('application/pdf');
+  });
+
   it('preserves audio container hints and falls back for unsupported formats', async () => {
     mocks.sniff.mockResolvedValue({ mime: 'video/mp4' });
     expect(await detectUploadMime(Buffer.from('mp4'), 'audio.m4a')).toBe('audio/x-m4a');

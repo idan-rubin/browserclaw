@@ -450,7 +450,9 @@ await page.click('e3'); // triggers the file chooser
 await done;
 ```
 
-Upload methods accept `timeoutMs` and `signal`. Remote payloads must total less than 50 MiB; source modification times are not preserved by Playwright's browser transport. The default remains local-file paths, including when an SSRF policy is configured.
+Upload methods accept `timeoutMs` and `signal`. By default they pass local file paths, even when an SSRF policy is configured. With `browserFilesystemLocal: false`, the files must total less than 50 MiB. Playwright’s browser transport discards source modification times.
+
+For remote uploads, BrowserClaw checks up to the first 1 MiB of each file to determine its MIME type. When the bytes identify only a generic ZIP archive, BrowserClaw uses the filename extension to recognize HWPX, JAR, APK, XPI, DOCX, XLSX and PPTX files.
 
 Atomic `upload()` accepts a chooser only from the exact frame and document containing the clicked ref. A chooser from another frame, including an existing same-origin frame, is rejected before any file is sent. Use `uploadFile()` with the actual file-input ref when the trigger and file input belong to different frames.
 

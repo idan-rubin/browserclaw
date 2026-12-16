@@ -1,6 +1,15 @@
 import { extname } from 'node:path';
 
 const SNIFF_MAX_BYTES = 1024 * 1024;
+const ZIP_CONTAINER_MIME_BY_EXTENSION: Readonly<Partial<Record<string, string>>> = {
+  '.hwpx': 'application/hwp+zip',
+  '.jar': 'application/java-archive',
+  '.apk': 'application/vnd.android.package-archive',
+  '.xpi': 'application/x-xpinstall',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
 const MIME_BY_EXTENSION: Readonly<Partial<Record<string, string>>> = {
   '.avif': 'image/avif',
   '.heic': 'image/heic',
@@ -47,9 +56,6 @@ const MIME_BY_EXTENSION: Readonly<Partial<Record<string, string>>> = {
   '.doc': 'application/msword',
   '.xls': 'application/vnd.ms-excel',
   '.ppt': 'application/vnd.ms-powerpoint',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   '.csv': 'text/csv',
   '.txt': 'text/plain',
   '.md': 'text/markdown',
@@ -76,7 +82,9 @@ const MIME_SYNONYMS: Readonly<Partial<Record<string, string>>> = {
 
 /** Bytes win over extensions, except useful ZIP/opaque container and ambiguous audio hints. */
 export async function detectUploadMime(buffer: Buffer, filePath: string): Promise<string> {
-  const extensionMime = MIME_BY_EXTENSION[extname(filePath).toLowerCase()];
+  const extension = extname(filePath).toLowerCase();
+  const zipContainerMime = ZIP_CONTAINER_MIME_BY_EXTENSION[extension];
+  const extensionMime = zipContainerMime ?? MIME_BY_EXTENSION[extension];
   let sniffed: string | undefined;
   try {
     const { fileTypeFromBuffer } = await import('file-type');
@@ -87,11 +95,8 @@ export async function detectUploadMime(buffer: Buffer, filePath: string): Promis
   }
   if (sniffed === undefined && buffer.toString('ascii', 0, 4) === 'caff') sniffed = 'audio/x-caf';
   let inferred = sniffed ?? extensionMime;
-  if (
-    sniffed === 'application/zip' &&
-    extensionMime?.startsWith('application/vnd.openxmlformats-officedocument.') === true
-  ) {
-    inferred = extensionMime;
+  if (sniffed === 'application/zip' && zipContainerMime !== undefined) {
+    inferred = zipContainerMime;
   } else if (
     sniffed === 'application/octet-stream' &&
     extensionMime !== undefined &&

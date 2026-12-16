@@ -72,6 +72,18 @@ describe.skipIf(executablePath === undefined)('upload payloads (real Chromium)',
     });
   });
 
+  it('preserves the HWPX type when remote upload bytes identify a generic ZIP', async () => {
+    const paths = ['report.hwpx', 'archive.zip'].map((name) => join(directory, name));
+    const emptyZip = Buffer.from('504b0506000000000000000000000000000000000000', 'hex');
+    await Promise.all(paths.map((file) => writeFile(file, emptyZip)));
+    await page.setContent('<input id="file" type="file" multiple>');
+    await setInputFilesViaPlaywright({ cdpUrl: 'test', element: '#file', paths, browserFilesystemLocal: false });
+    const types = await page
+      .locator('#file')
+      .evaluate((input: HTMLInputElement) => Array.from(input.files ?? [], (file) => file.type));
+    expect(types).toEqual(['application/hwp+zip', 'application/zip']);
+  });
+
   it('keeps direct local-path uploads working without the remote option', async () => {
     await page.setContent('<input id="file" type="file">');
     await setInputFilesViaPlaywright({ cdpUrl: 'test', element: '#file', paths: [path] });
