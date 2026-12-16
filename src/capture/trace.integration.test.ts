@@ -14,13 +14,16 @@ it.skipIf(realBrowserExecutable === undefined).each([1, undefined])(
     try {
       const page = await browser.currentPage();
       const path = join(root, 'trace.zip');
-      await page.traceStart();
-      await page.snapshot();
-      if (maxTraceBytes === undefined) {
+      const record = async () => {
+        await page.traceStart();
+        await page.snapshot();
         await page.traceStop(path);
+      };
+      if (maxTraceBytes === undefined) {
+        await record();
         expect((await stat(path)).size).toBeGreaterThan(0);
       } else {
-        await expect(page.traceStop(path)).rejects.toThrow('maxTraceBytes');
+        await expect(record()).rejects.toThrow('maxTraceBytes');
         expect(await readdir(root)).toEqual([]);
       }
     } finally {

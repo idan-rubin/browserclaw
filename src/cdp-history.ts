@@ -172,6 +172,7 @@ export function createHistoryRestore(transport: Transport) {
         id,
         target: target.targetId,
         children: new Set(),
+        contexts: session ? new Map() : undefined,
         parent: session,
         parentFrameId: target.parentFrameId,
         utilityWorld: session?.utilityWorld,

@@ -375,8 +375,9 @@ describe.skipIf(executablePath === undefined)('stable refs (real Chromium)', () 
         await snapshotAi({ cdpUrl: 'test', timeoutMs: 5000, ssrfPolicy: ALLOW_LOCAL }).catch((error: unknown) => {
           expect(error).toBeInstanceOf(Error);
         });
+        await page.waitForURL(`${base}/b`, { timeout: 5000 });
       }
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await new Promise((resolve) => setImmediate(resolve));
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);

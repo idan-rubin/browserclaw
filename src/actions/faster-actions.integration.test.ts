@@ -175,19 +175,34 @@ describe.skipIf(realBrowserExecutable === undefined)('faster actions (real Chrom
           ),
         );
     });
-    site.page('/timer-back', html(`<button id="back" onclick="setTimeout(() => history.back(), 50)">Back</button>`), {
-      cacheable: true,
+    let release!: () => void;
+    const clicked = new Promise<void>((resolve) => {
+      release = resolve;
     });
+    site.route('/after-click', (_request, response) => {
+      void clicked.then(() => response.end());
+    });
+    site.page(
+      '/timer-back',
+      html(
+        `<button id="back" onclick="fetch('/after-click').then(() => setTimeout(() => history.back(), 0))">Back</button>`,
+      ),
+      { cacheable: true },
+    );
     const tab = await browser.open(`${site.crossOrigin}/timer-cached`);
     await tab.goto(`${site.origin}/timer-back`);
     const strict = { allowedHostnames: ['127.0.0.1'] };
     await expect(
       clickViaPlaywright({ cdpUrl, targetId: tab.id, selector: '#back', ssrfPolicy: strict }),
     ).resolves.toEqual({});
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    release();
+    await expect
+      .poll(async () => (await browser.tabs()).find((entry) => entry.targetId === tab.id))
+      .toMatchObject({
+        url: `${site.crossOrigin}/timer-cached`,
+        title: 'restored',
+      });
     expect(hits).toBe(1);
-    const listed = (await browser.tabs()).find((entry) => entry.targetId === tab.id);
-    expect(listed).toMatchObject({ url: `${site.crossOrigin}/timer-cached`, title: 'restored' });
     await expect(getPageForTargetId({ cdpUrl, targetId: tab.id, ssrfPolicy: strict })).rejects.toMatchObject({
       name: 'InvalidBrowserNavigationUrlError',
     });
