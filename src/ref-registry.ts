@@ -1,7 +1,7 @@
 // Adapted from ego lite (MIT): src/page-ref-registry.ts
 import type { Frame, JSHandle } from 'playwright-core';
 
-import { StaleRefError, type StaleRefReason } from './errors.js';
+import { isDocumentGoneError, StaleRefError, type StaleRefReason } from './errors.js';
 import type { RoleRefInfo } from './types.js';
 
 /**
@@ -71,7 +71,6 @@ interface FrameRecord {
 }
 
 const MAX_INACTIVE_REFS = 10_000;
-const DOCUMENT_GONE = /Execution context was destroyed|Frame was detached|Cannot find context with specified id/i;
 
 // One counter for every tab and connection, so an id never names two elements.
 let nextRefNumber = 1;
@@ -208,7 +207,7 @@ export class RefRegistry {
     if (record.doc) {
       const current = await race(record.doc.evaluate((doc) => doc === document)).catch((error: unknown) => {
         // A deadline or an abort says nothing about the document, so only a lost context counts as replaced.
-        if (error instanceof Error && DOCUMENT_GONE.test(error.message)) return false;
+        if (isDocumentGoneError(error)) return false;
         if (
           error instanceof Error &&
           error.message.includes('Target page, context or browser has been closed') &&

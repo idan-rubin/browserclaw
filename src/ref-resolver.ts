@@ -1,7 +1,13 @@
 import type { ElementHandle, Frame, JSHandle, Locator, Page } from 'playwright-core';
 
 import { waitForTargetPresence } from './actions/target-presence.js';
-import { AmbiguousTargetError, StaleRefError, formatAmbiguousCandidates } from './errors.js';
+import {
+  AmbiguousTargetError,
+  formatAmbiguousCandidates,
+  isDocumentGoneError,
+  NavigationRaceError,
+  StaleRefError,
+} from './errors.js';
 import { resolveLocatorHint } from './locator-hint.js';
 import { nativeRefLocator } from './native-ref-identity.js';
 import { ensurePageState, getPageState } from './page-utils.js';
@@ -165,10 +171,13 @@ export async function raceDeadline<T>(
         opts.onLate?.(value);
       },
       (late: unknown) => {
-        if (late !== error)
-          console.warn(
-            `[browserclaw] a page query failed after its deadline (${late instanceof Error ? late.name : 'error'})`,
-          );
+        if (late === error) return;
+        const navigated = error instanceof NavigationRaceError;
+        if (navigated && isDocumentGoneError(late)) return;
+        const reason = navigated ? 'navigation' : 'its deadline';
+        console.warn(
+          `[browserclaw] a page query failed after ${reason} (${late instanceof Error ? late.name : 'error'})`,
+        );
       },
     );
     throw error;

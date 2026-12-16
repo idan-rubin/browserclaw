@@ -1,6 +1,6 @@
 import type { Frame, Page } from 'playwright-core';
 
-import { NavigationRaceError } from '../errors.js';
+import { isDocumentGoneError, NavigationRaceError } from '../errors.js';
 
 import { withinSnapshotBudget } from './capture-budget.js';
 
@@ -12,7 +12,10 @@ export function snapshotOrigin(url: string): string {
 
 const MIN_RETRY_BUDGET_MS = 500;
 const COMMIT_WAIT_MS = 1000;
-const COMMIT_RACE = /Execution context was destroyed|Frame was detached|Cannot find context with specified id/i;
+
+export function isSnapshotNavigationError(error: unknown): boolean {
+  return error instanceof NavigationRaceError || isDocumentGoneError(error);
+}
 
 /** Keep every stage of a capture bound to the same document, including same-URL reloads. */
 export async function withSnapshotFrameGuard<T>(opts: {
@@ -136,7 +139,7 @@ async function captureAcrossNavigation<T>(opts: SnapshotAttempts<T>): Promise<T>
       return await opts.attempt(Math.max(1, opts.deadline - Date.now()), sensitiveValues);
     } catch (error) {
       if (opts.signal?.aborted === true) throw error;
-      const commitRace = error instanceof Error && COMMIT_RACE.test(error.message);
+      const commitRace = isDocumentGoneError(error);
       if (!(error instanceof NavigationRaceError) && !commitRace) throw error;
       first = error;
       // Runtime.executionContextDestroyed reaches us before Page.frameNavigated.
@@ -157,9 +160,10 @@ async function captureAcrossNavigation<T>(opts: SnapshotAttempts<T>): Promise<T>
     try {
       return await opts.attempt(opts.deadline - Date.now(), sensitiveValues);
     } catch (error) {
-      if (error instanceof Error && !(error instanceof NavigationRaceError) && COMMIT_RACE.test(error.message))
-        throw asRaceError(error, first);
-      throw error;
+      if (!isSnapshotNavigationError(error)) throw error;
+      opts.signal?.throwIfAborted();
+      console.warn('[browserclaw] discarded the snapshot because the page changed during both attempts');
+      throw asRaceError(error, first);
     }
   } finally {
     opts.page.off('framenavigated', onFrameNavigated);

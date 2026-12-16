@@ -1,7 +1,7 @@
 import type { Frame, Page } from 'playwright-core';
 import { describe, it, expect, vi } from 'vitest';
 
-import { AmbiguousTargetError, StaleRefError } from './errors.js';
+import { AmbiguousTargetError, NavigationRaceError, StaleRefError } from './errors.js';
 import { nativeRefLocator } from './native-ref-identity.js';
 import { ensurePageState } from './page-utils.js';
 import { allocateRefId, type RefSpec } from './ref-registry.js';
@@ -523,6 +523,20 @@ describe('raceDeadline', () => {
     });
     controller.abort(reason);
     await expect(pending).rejects.toBe(reason);
+  });
+
+  it('still warns for unrelated failures after navigation cancels a query', async () => {
+    const controller = new AbortController();
+    const reason = new NavigationRaceError({ fromUrl: 'about:blank', toUrl: 'https://example.test/' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      controller.abort(reason);
+      const work = Promise.reject(new Error('Browser connection closed'));
+      await expect(raceDeadline(work, createActionDeadline(1000), { signal: controller.signal })).rejects.toBe(reason);
+      expect(warn).toHaveBeenCalledWith('[browserclaw] a page query failed after navigation (Error)');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('with an already-aborted signal observes the in-flight work', async () => {

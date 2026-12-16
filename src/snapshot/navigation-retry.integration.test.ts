@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import type * as Connection from '../connection.js';
 import { NavigationRaceError } from '../errors.js';
+import { createActionDeadline, resolveRefLocator } from '../ref-resolver.js';
 
 const mocks = vi.hoisted(() => ({ page: vi.fn<() => Promise<Page>>() }));
 vi.mock('../connection.js', async (importOriginal) => ({
@@ -73,6 +74,44 @@ describe.skipIf(executablePath === undefined)('snapshot retry across navigation 
       expect(mark).toHaveBeenCalledTimes(2);
     } finally {
       mark.mockRestore();
+    }
+  });
+
+  it('retries quietly if the document changes while checking data attributes', async () => {
+    await page.setContent(
+      '<input type="password" value="previous-field-value"><button data-testid="next">Next</button>',
+    );
+    const before = await snapshotAi(localFixture);
+    const oldRef = Object.entries(before.refs).find(([, info]) => info.name === 'Next')?.[0];
+    expect(oldRef).toBeDefined();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const frame = page.mainFrame();
+    const locate = frame.locator.bind(frame);
+    const lookup = vi.spyOn(frame, 'locator').mockImplementation((selector, options) => {
+      const locator = locate(selector, options);
+      if (selector.startsWith('css:light=[data-bc-ref=')) {
+        lookup.mockRestore();
+        vi.spyOn(locator, 'count').mockImplementationOnce(async () => {
+          await page.goto(base + '/next');
+          throw new Error('locator.count: Execution context was destroyed, most likely because of a navigation');
+        });
+      }
+      return locator;
+    });
+    try {
+      const result = await snapshotAi(localFixture);
+      expect(page.url()).toBe(base + '/next');
+      expect(result.snapshot).toContain('[redacted]');
+      expect(JSON.stringify(result)).not.toContain('previous-field-value');
+      const [ref] = Object.keys(result.refs);
+      const locateRef = (id: string) => resolveRefLocator(page, id, { deadline: createActionDeadline(2000) });
+      await expect(locateRef(oldRef ?? '')).rejects.toMatchObject({ name: 'StaleRefError' });
+      const { locator } = await locateRef(ref);
+      expect(await locator.innerText()).toContain('Continue');
+      expect(warn.mock.calls).toEqual([]);
+    } finally {
+      lookup.mockRestore();
+      warn.mockRestore();
     }
   });
 

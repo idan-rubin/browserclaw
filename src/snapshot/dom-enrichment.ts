@@ -41,6 +41,7 @@ import {
 import type { RoleRefs } from '../types.js';
 
 import { checkEnrichment } from './capture-budget.js';
+import { isSnapshotNavigationError } from './capture-guard.js';
 import { PASSWORD_FIELD_MARKER_ATTRIBUTE } from './field-descriptor.js';
 import { isSensitiveFieldDescriptor, ORDINARY_FIELD_SELECTOR, REDACTED_FIELD_VALUE } from './sensitive-field-values.js';
 
@@ -518,6 +519,7 @@ export async function enrichSnapshotFromDom(
       const found = await Promise.resolve()
         .then(() => race(context.locator(`${engine}=${selector}`).count()))
         .catch((error: unknown) => {
+          if (isSnapshotNavigationError(error)) throw error;
           // The message can quote the selector, which carries the data values.
           if (!warned)
             console.warn(
@@ -533,7 +535,10 @@ export async function enrichSnapshotFromDom(
   const withData = elements.filter((el) => el.dataAttrs.length > 0);
   const verified =
     frame === page.mainFrame() && withData.length > 4
-      ? await race(verifyMainFrameAttributes(page, withData, deadline.remaining())).catch(() => undefined)
+      ? await race(verifyMainFrameAttributes(page, withData, deadline.remaining())).catch((error: unknown) => {
+          if (isSnapshotNavigationError(error)) throw error;
+          return undefined;
+        })
       : undefined;
   if (verified) {
     for (const [i, element] of withData.entries()) {

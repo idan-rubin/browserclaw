@@ -1,5 +1,7 @@
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+import { NavigationRaceError } from '../errors.js';
 
 import { collectLocatorHints, type HintLine } from './locator-hints.js';
 
@@ -32,6 +34,29 @@ async function hints(lines: HintLine[], page = fakePage()) {
 }
 
 describe('collectLocatorHints', () => {
+  it.each(['scan', 'confirmation'])('passes navigation during %s back to the snapshot retry', async (stage) => {
+    const element = { id: 'save', dataAttrs: [] } as unknown as HintLine['element'];
+    const page = fakePage({ '#save': 1 });
+    const error =
+      stage === 'scan'
+        ? new Error('frame.evaluate: Execution context was destroyed')
+        : new NavigationRaceError({ fromUrl: 'about:blank', toUrl: 'https://example.test/' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let queries = 0;
+    try {
+      await expect(
+        collectLocatorHints({
+          page,
+          lines: [line({ role: 'button', element })],
+          race: (work) => (++queries === (stage === 'scan' ? 1 : 2) ? Promise.reject(error) : work),
+        }),
+      ).rejects.toBe(error);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('role hint needs a unique role+name in the full capture', async () => {
     const save = line({ role: 'button', name: 'Save' });
     const copies = [line({ role: 'button', name: 'Add' }), line({ role: 'button', name: 'Add', printed: false })];
