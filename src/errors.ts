@@ -128,6 +128,13 @@ export class SnapshotHydrationError extends Error {
   }
 }
 
+export function isDocumentGoneError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /Execution context was destroyed|Frame was detached|Cannot find context with specified id/i.test(error.message)
+  );
+}
+
 /**
  * Thrown when an operation detects that the page navigated away (or the
  * target URL changed unexpectedly) while the operation was in flight.

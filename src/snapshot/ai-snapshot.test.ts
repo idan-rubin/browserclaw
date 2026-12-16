@@ -240,15 +240,23 @@ describe('snapshotAi hydration retry', () => {
     mockGetPageForTargetId.mockResolvedValue(makeMockPage(urls));
     mockTakeAiSnapshotText.mockResolvedValue('- button "OK" [ref=e1]');
 
-    await expect(
-      snapshotAi({
-        cdpUrl: 'http://localhost:9222',
-        targetId: 't1',
-        options: { waitForHydration: 2000 },
-      }),
-    ).rejects.toBeInstanceOf(NavigationRaceError);
-
-    expect(commits()).toBe(0);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(
+        snapshotAi({
+          cdpUrl: 'http://localhost:9222',
+          targetId: 't1',
+          options: { waitForHydration: 2000 },
+        }),
+      ).rejects.toBeInstanceOf(NavigationRaceError);
+      expect(mockTakeAiSnapshotText).toHaveBeenCalledTimes(2);
+      expect(commits()).toBe(0);
+      expect(warn.mock.calls).toEqual([
+        ['[browserclaw] discarded the snapshot because the page changed during both attempts'],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('publishes refs only for the returned snapshot, not for hydration retries', async () => {

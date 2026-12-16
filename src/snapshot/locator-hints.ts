@@ -3,6 +3,7 @@ import type { Page } from 'playwright-core';
 
 import { cssString, durableId, formatCssHint, formatRoleHint } from '../locator-hint.js';
 
+import { isSnapshotNavigationError } from './capture-guard.js';
 import type { DomEnrichedElement } from './dom-enrichment.js';
 import { INTERACTIVE_ROLES } from './ref-map.js';
 import { ORDINARY_FIELD_SELECTOR, REDACTED_FIELD_VALUE } from './sensitive-field-values.js';
@@ -130,6 +131,7 @@ export async function collectLocatorHints(opts: {
         }, selectors),
       )
       .catch((error: unknown) => {
+        if (isSnapshotNavigationError(error)) throw error;
         console.warn(`[browserclaw] locator hints skipped (${error instanceof Error ? error.name : 'error'})`);
         return [] as number[];
       });
@@ -138,6 +140,7 @@ export async function collectLocatorHints(opts: {
   const out = new Map<HintLine, { hint: string; repeats?: string }>();
   let warned = false;
   const unconfirmed = (error: unknown): number => {
+    if (isSnapshotNavigationError(error)) throw error;
     if (!warned)
       console.warn(`[browserclaw] some locator hints were left out (${error instanceof Error ? error.name : 'error'})`);
     warned = true;
