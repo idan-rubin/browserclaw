@@ -31,7 +31,7 @@
   <a href="#security">
     <picture>
       <source media="(max-width: 620px)" srcset="assets/security-narrow.svg" />
-      <img src="assets/security.svg" width="626" alt="No findings reported in the linked Daybreak commit scan. OpenAI Daybreak monitors commits and Claude Code helps with security reviews." />
+      <img src="assets/security.svg" width="626" alt="Protected by OpenAI Daybreak through automated commit monitoring." />
     </picture>
   </a>
 </p>
@@ -312,10 +312,9 @@ If your agent needs to sign in, see [Keep credentials out of model history](./do
 
 ## Security
 
-We use [Claude Code’s Security Guidance plugin](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/security-guidance)
-to review changes during development. [OpenAI Daybreak Defense Factory](https://help.openai.com/en/articles/20001107-codex-security)
-automatically scans new commits to `main`. Daybreak reported no findings for the
-[scanned release commit](https://github.com/idan-rubin/browserclaw/commit/a1c85db1fb3ba8d8ac51827d2cb91ac1d9aed78c).
+[OpenAI Daybreak](https://help.openai.com/en/articles/20001107-codex-security) monitors
+commits to `main` for potential security issues. We prioritize fixes for findings
+rated **High** or **Critical**.
 
 To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 
