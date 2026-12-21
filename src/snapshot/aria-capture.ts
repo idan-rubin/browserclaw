@@ -32,7 +32,13 @@ import {
   type ParsedSnapshotLine,
 } from './ref-map.js';
 import { cutSubtree, filterToViewport, readViewportMetrics, viewportOverflowHint, type Rect } from './scope.js';
-import { fieldRedactor, REDACTED_FIELD_VALUE, takeRedactedAiSnapshotText } from './sensitive-field-values.js';
+import {
+  fieldRedactor,
+  REDACTED_FIELD_VALUE,
+  takeRedactedAiSnapshotText,
+  unquotedYamlValue,
+} from './sensitive-field-values.js';
+import { SnapshotLabelFragments } from './snapshot-labels.js';
 
 const ATTRIBUTE_RUN = /^(?:\s+\[[^\][]*\])*/;
 const BOX_TOKEN = /^\[box=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\]$/;
@@ -382,15 +388,43 @@ export async function captureAriaSnapshot(opts: {
   assertCurrent();
   await registerLines(registry, capture, lines, race);
   if (sensitiveValues.size) {
+    const labels = new SnapshotLabelFragments(sensitiveValues);
+    const parents: string[] = [];
     for (const line of lines) {
-      const name = line.parsed?.name;
-      if (line.parsed && name !== undefined && redact(name) !== name) {
-        line.parsed.name = REDACTED_FIELD_VALUE;
-        line.head = undefined;
+      const { parsed, indent } = line;
+      const role = parsed?.role ?? '';
+      parents.length = indent;
+      const parentRole = parents.at(-1);
+      parents.push(role);
+      labels.enter(indent, role, parsed?.name !== undefined);
+      if (!parsed) {
+        const placeholder = /^(\s*- \/placeholder: )(.+)$/.exec(line.raw);
+        if (placeholder && labels.matches(unquotedYamlValue(placeholder[2])))
+          line.raw = placeholder[1] + REDACTED_FIELD_VALUE;
       }
-      if (line.rest.startsWith(': ')) line.rest = ': ' + redact(line.rest.slice(2));
+      if (parsed?.name !== undefined) {
+        const maskName = () => {
+          parsed.name = REDACTED_FIELD_VALUE;
+          line.head = undefined;
+          line.raw = REDACTED_FIELD_VALUE;
+        };
+        labels.add(indent, parsed.name, maskName);
+        if (redact(parsed.name) !== parsed.name) maskName();
+      }
+      if (line.rest.startsWith(': ')) {
+        const text = line.rest.slice(2);
+        // A field's value is separate from its label, even when printed as a child line.
+        if (!/^(?:textbox|searchbox|spinbutton)$/.test(role === 'text' ? (parentRole ?? '') : role)) {
+          labels.add(indent, unquotedYamlValue(text), () => {
+            line.rest = ': ' + REDACTED_FIELD_VALUE;
+            line.raw = REDACTED_FIELD_VALUE;
+          });
+        }
+        line.rest = ': ' + redact(text);
+      }
       line.raw = redact(line.raw);
     }
+    labels.flush();
   }
   assertCurrent();
 

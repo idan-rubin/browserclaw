@@ -18,6 +18,7 @@ export async function captureNativeRoleSnapshot(opts: {
   sensitiveValues: Set<string>;
   frame?: Frame;
   locator: Locator;
+  selectorFrame?: Frame;
   remaining: () => number;
   assertCurrent: () => void;
   options?: Pick<SnapshotOptions, 'interactive' | 'compact' | 'maxDepth'>;
@@ -30,6 +31,8 @@ export async function captureNativeRoleSnapshot(opts: {
   const root = await opts.locator.elementHandle({ timeout: opts.remaining() });
   let captureOwnsRoot = false;
   try {
+    if (opts.selectorFrame && (await root.ownerFrame()) !== opts.selectorFrame)
+      throw new Error('Snapshot selector crossed a frame boundary. Select the frame explicitly.');
     return await withPlaywrightPageCdpSession(
       opts.page,
       async (session) => {

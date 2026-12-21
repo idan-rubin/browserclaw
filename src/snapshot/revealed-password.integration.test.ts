@@ -132,6 +132,46 @@ describe.skipIf(executablePath === undefined)('a revealed password field (real C
     }
   });
 
+  it.each(['ai', 'aria refs', 'role', 'aria tree'])('masks split and spaced labels in %s snapshots', async (format) => {
+    const capture = () => {
+      const opts = { cdpUrl: 'test' };
+      if (format === 'aria tree') return snapshotAria(opts);
+      if (format === 'role') return snapshotRole(opts);
+      if (format === 'aria refs') return snapshotRole({ ...opts, refsMode: 'aria' });
+      return snapshotAi({ ...opts, options: { locators: true } });
+    };
+    const labels =
+      '<button aria-label="Verify 8643 2917" aria-description="Copy 8643 2917">Verify</button>' +
+      '<input aria-label="Note" placeholder="Copy 8643 2917">' +
+      '<p><span>8643</span><strong>2917</strong></p>' +
+      '<p>Order 18643 29170</p><button>Next</button>';
+    await page.setContent(labels);
+    const plain = JSON.stringify(await capture());
+    expect(plain).toContain('Verify 8643 2917');
+    await page.setContent('<input autocomplete="one-time-code" value="86432917">' + labels);
+    const result = JSON.stringify(await capture());
+    expect(result).toContain('Order 18643 29170');
+    expect(result).toContain('Next');
+    expect(result.replaceAll('18643 29170', '')).not.toMatch(/8643|2917/);
+  });
+
+  it('keeps ordinary field values separate from their labels', async () => {
+    await page.setContent(
+      '<input autocomplete="one-time-code" value="1234">' +
+        '<input aria-label="Room 12" value="34">' +
+        '<textarea aria-label="Address" placeholder="Street">12 34 Main</textarea>',
+    );
+    for (const result of [
+      await snapshotAi({ cdpUrl: 'test' }),
+      await snapshotRole({ cdpUrl: 'test', refsMode: 'aria' }),
+    ]) {
+      expect(result.snapshot).toContain('Room 12');
+      expect(result.snapshot).toMatch(/: "?34"?/);
+      expect(result.snapshot).toContain('12 34 Main');
+      expect(result.snapshot).not.toContain('1234');
+    }
+  });
+
   it('uses only the origin for snapshot metadata', async () => {
     await page.route('http://93.184.216.34/**', (route) =>
       route.fulfill({ contentType: 'text/html', body: '<p>Ready</p>' }),

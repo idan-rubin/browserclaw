@@ -254,6 +254,7 @@ export async function snapshotRole(
               page,
               frame: rootFrame,
               locator,
+              selectorFrame: selector ? nativeFrame : undefined,
               remaining,
               assertCurrent,
               options: opts.options,
