@@ -87,6 +87,17 @@ describe.skipIf(executablePath === undefined)('native snapshot capture (real Chr
     expect((await snapshotRole({ ...opts, frameSelector: '#inline' })).snapshot).toContain('Inline');
   });
 
+  it('requires an explicit frame when a selector enters an iframe', async () => {
+    await page.setContent('<iframe id="frame" srcdoc="<section><button>Inside</button></section>"></iframe>');
+    const opts = { cdpUrl: 'test', ssrfPolicy: {} };
+    await page.frameLocator('#frame').locator('section').waitFor();
+    await expect(
+      snapshotRole({ ...opts, selector: '#frame >> internal:control=enter-frame >> section' }),
+    ).rejects.toThrow('Snapshot selector crossed a frame boundary');
+    const result = await snapshotRole({ ...opts, frameSelector: '#frame', selector: 'section' });
+    expect(result.snapshot).toContain('Inside');
+  });
+
   it('returns a selector no-match promptly and does not capture unrelated controls', async () => {
     await page.setContent('<button>Outside</button>');
     const start = Date.now();

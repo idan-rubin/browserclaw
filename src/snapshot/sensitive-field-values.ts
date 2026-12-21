@@ -13,6 +13,7 @@ import {
 import { axValue, type AXNode } from './native-tree.js';
 import { getIndentLevel, parseAiSnapshotRef, parseSnapshotLine } from './ref-map.js';
 import { SnapshotFormChangedError, withPageFieldSensitivity } from './sensitivity-guard.js';
+import { SnapshotLabelFragments } from './snapshot-labels.js';
 
 export { isSensitiveFieldDescriptor, SENSITIVE_FIELD_SELECTOR } from './field-descriptor.js';
 
@@ -54,11 +55,34 @@ export function fieldRedactor(values: ReadonlySet<string>): (text: string) => st
 export function scrubAXMetadata(nodes: AXNode[], values: ReadonlySet<string>): void {
   if (!values.size) return;
   const redact = fieldRedactor(values);
-  for (const node of nodes) {
+  const labels = new SnapshotLabelFragments(values);
+  const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+  const seen = new Set<string>();
+  const pending = nodes.map((node) => ({ node, depth: 0 })).reverse();
+  for (let entry = pending.pop(); entry; entry = pending.pop()) {
+    const { node, depth } = entry;
+    if (seen.has(node.nodeId)) continue;
+    seen.add(node.nodeId);
     for (const attr of [node.name, node.description, node.value]) {
       if (attr && typeof attr.value === 'string') attr.value = redact(attr.value);
     }
+    const role = axValue(node.role).toLowerCase();
+    const name = axValue(node.name);
+    const children = node.childIds?.map((id) => byId.get(id)).filter((child) => child !== undefined) ?? [];
+    labels.enter(depth, role, role !== 'statictext' && role !== 'inlinetextbox' && Boolean(name));
+    if (role !== 'inlinetextbox') {
+      labels.add(depth, name, () => {
+        node.name = { value: REDACTED_FIELD_VALUE };
+        for (const child of children)
+          if (axValue(child.role) === 'InlineTextBox') child.name = { value: REDACTED_FIELD_VALUE };
+      });
+    }
+    if (labels.matches(axValue(node.description))) node.description = { value: REDACTED_FIELD_VALUE };
+    if (/^(?:option|combobox|listbox)$/.test(role) && labels.matches(axValue(node.value)))
+      node.value = { value: REDACTED_FIELD_VALUE };
+    for (let i = children.length - 1; i >= 0; i--) pending.push({ node: children[i], depth: depth + 1 });
   }
+  labels.flush();
 }
 
 function repeatsPrintedText(name: string, printed: ReadonlySet<string>): boolean {
@@ -202,7 +226,7 @@ const YAML_ESCAPES = new Map([
   ['t', '\t'],
 ]);
 
-function unquotedYamlValue(raw: string): string {
+export function unquotedYamlValue(raw: string): string {
   if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
   return raw
     .slice(1, -1)

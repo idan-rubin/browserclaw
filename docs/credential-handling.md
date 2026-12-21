@@ -18,7 +18,7 @@ Your application decides which accounts the user may use, which site may receive
 
 ## What can still appear in a snapshot?
 
-[BrowserClaw snapshots](./api.md#snapshot-core-feature) show `[redacted]` for values in recognized password, one-time-code and card fields. The same text can still appear elsewhere on the page. For example, an error message might repeat a value the user entered.
+[BrowserClaw snapshots](./api.md#snapshot-core-feature) show `[redacted]` for values in recognized password, one-time-code and card fields. BrowserClaw also checks labels and refs for copies of these values, including text split across elements. The same text can still appear elsewhere on the page. For example, an error message might repeat a value the user entered.
 
 Once the report loads, use `page.snapshot({ root: reportRef })` to capture just the report container. Check its contents before sharing them with the model.
 

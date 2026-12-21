@@ -46,6 +46,6 @@ The code originates in OpenClaw's browser tool. Mirrored low-level functions (`*
 
 ## Releases
 
-Every PR that changes shipped code or runtime dependencies must meet the [release checklist](CONTRIBUTING.md#release-definition-of-done). If a bump is needed, propose the exact next version and get the maintainer's agreement before applying it. The agent updates the version files, pushes the approved bump to the PR, updates the PR description and verifies CI. Only the maintainer publishes to npm.
+Every PR that changes shipped code or runtime dependencies must meet the [release checklist](CONTRIBUTING.md#release-definition-of-done). Apply any required version bump in the PR without asking for approval. Include the published and next versions in the PR description and verify CI. Only the maintainer publishes to npm.
 
 OpenClaw sync PRs also follow the [sync checklist](CONTRIBUTING.md#openclaw-sync-code-docs-and-skills).

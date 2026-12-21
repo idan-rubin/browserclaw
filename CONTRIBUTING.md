@@ -17,9 +17,9 @@ The pre-push hook runs `format:check` and `lint`; `git push --no-verify` skips i
 Apply this checklist to every PR that changes shipped code or runtime dependencies, including OpenClaw syncs. Documentation-only changes need no version bump.
 
 1. Compare `package.json` with `npm view browserclaw version`. If the package is already ahead of npm, keep that unreleased version and skip the bump.
-2. When a bump is needed, propose the exact next version and explain why. For a compatible fix, propose a patch release. Get the maintainer's agreement on that version before changing any version files.
-3. Once approved, run `npm version <approved-version> --no-git-tag-version`. The version script syncs the plugin and marketplace manifests. Verify that they match the package and lockfile.
-4. Include the approved bump in the PR, state the published and next versions in its description, and verify CI on the latest commit. A proposal alone does not complete the PR.
+2. When a bump is needed, choose the next version and apply it in the PR without asking for approval. Use a patch release for compatible fixes.
+3. Run `npm version <patch|minor|major> --no-git-tag-version`. The version script syncs the plugin and marketplace manifests. Verify that they match the package and lockfile.
+4. State the published and next versions in the PR description, explain the version choice and verify CI on the latest commit.
 
 Only the maintainer publishes to npm.
 
