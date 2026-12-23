@@ -178,6 +178,18 @@ The skill has the agent run `npx browserclaw skill`, which prints the guide for 
 
 browserclaw starts its own browser with a separate profile, or `connect()`s to one you started with remote debugging. It is not a desktop browser that works inside your everyday signed-in tabs; for that, see ego lite in the comparison below.
 
+### Roar (CEF browser)
+
+Roar is a CEF browser for macOS. Its CDP endpoint is always on at `127.0.0.1:9222`, gated behind an `X-Roar-Token` header, and it never writes `DevToolsActivePort`: every launch records the browser URL in the newest `*.cdp.json` under `~/Library/Application Support/Roar/agent-mcp/`. Auto-discovery therefore finds nothing; give `connect()` the origin and allow the private network:
+
+```typescript
+const browser = await BrowserClaw.connect('http://127.0.0.1:9222', {
+  ssrfPolicy: { dangerouslyAllowPrivateNetwork: true },
+});
+```
+
+The token is the open piece, verified live on 2026-12-23: Roar answers `/json/version` with 200 for `X-Roar-Token` and with 403 for `Authorization: Bearer`, `Authorization: Basic` and no header at all, which are the three auth shapes `connect()` can send today (`authToken` becomes Bearer, URL credentials become Basic). So `connect()` reaches Roar's door and stops at its 403 until `ConnectOptions` grows a header option (or Roar starts accepting `Authorization`). The websocket side has the same gap: the dial sends the same auth headers, and Roar's upgrade answer is 101 with `X-Roar-Token`, 403 without.
+
 ## Bring your own agent loop, or use ours
 
 browserclaw never calls an LLM or decides anything; you do. Here is the whole loop wired to a real model. Install `@anthropic-ai/sdk` and set `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` to a model available to your account:
