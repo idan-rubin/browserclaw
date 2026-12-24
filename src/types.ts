@@ -325,6 +325,8 @@ export interface SnapshotOptions {
   compact?: boolean;
   /** Maximum tree depth to include */
   maxDepth?: number;
+  /** Maximum number of nodes after filtering and enrichment. Defaults to unlimited. */
+  limit?: number;
   /** Maximum character count after snapshot enrichment */
   maxChars?: number;
   /** CSS selector to scope the snapshot to a specific element (role mode only — throws in aria mode) */

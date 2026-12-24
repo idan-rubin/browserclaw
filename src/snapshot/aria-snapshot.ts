@@ -146,6 +146,7 @@ export async function snapshotRole(
     root?: string;
     locators?: boolean;
     maxChars?: number;
+    limit?: number;
     options?: Pick<SnapshotOptions, 'interactive' | 'compact' | 'maxDepth'>;
   },
 ): Promise<SnapshotResult> {
@@ -204,6 +205,7 @@ export async function snapshotRole(
               capture,
               options: { ...opts.options, scope: opts.scope, root: opts.root, locators: opts.locators },
               maxChars: opts.maxChars,
+              limit: opts.limit,
               deadline: actionDeadline,
               signal: captureSignal,
               sensitiveValues,
@@ -246,6 +248,7 @@ export async function snapshotRole(
                 opts.options?.interactive === true ? '(no interactive elements)' : '(empty)',
                 {},
                 opts.maxChars,
+                opts.limit,
               );
               return { ...empty, ...meta() };
             }
@@ -289,7 +292,7 @@ export async function snapshotRole(
             });
             assertCurrent();
             const merged = mergeSnapshotWithEnrichment(built, enriched);
-            const finalized = finalizeSnapshot(merged.snapshot, merged.refs, opts.maxChars);
+            const finalized = finalizeSnapshot(merged.snapshot, merged.refs, opts.maxChars, opts.limit);
             assertCurrent();
             capture.commit();
             return {

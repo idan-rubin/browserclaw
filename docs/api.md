@@ -121,7 +121,7 @@ For an existing browser, `connect()` cannot control DNS. It defaults to `ssrfPol
 
 Set `ssrfPolicy.blockWorkers` to `false` to allow workers without enabling private-network access for pages. Worker requests in an external browser are outside page interception, so use this setting only with independent network controls. Set it to `true` to block new workers even when private-network access is enabled. Use a new tab when changing the setting. Existing document policies, workers and connections can remain active.
 
-The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. Tabs the page opens — `window.open`, `target="_blank"` links and forms, Ctrl/Cmd-, middle- and Shift-clicks — follow the same policy from their first request, redirects and iframes included: a tab that would open onto a blocked address is closed, and the action that opened it fails with `InvalidBrowserNavigationUrlError` (between actions, the tab is closed with a warning). If several pages request new tabs at the same time and Chromium omits their opener IDs, browserclaw closes tabs whose opener it cannot identify. To catch tabs opened by modifier clicks, browserclaw briefly holds every page load in the browser while it has a tab under the policy; in a browser you also use yourself through `connect()`, page loads wait while your Node process is paused (for example at a breakpoint) and continue when browserclaw disconnects. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then, and neither are the tabs it opens; tabs opened by another CDP client or by a person using a headed browser are not intercepted either, and neither is a page that reaches through `window.opener` into a tab browserclaw is not intercepting. Each read validates the tab’s current URL. Frame-scoped role snapshots also validate the selected frame and its ancestors. Whole-page AI snapshots, screenshots and PDFs check the network addresses of embedded documents. Captures support inline frames, document blobs, Chromium’s failed-load frames, and extension frames such as the built-in PDF viewer. Managed tabs also check HTTP(S) subresources, preflights and new page WebSockets against the destination policy. If you set a hostname filter, include the asset and API hosts the page needs.
+The policy follows the tab, not just the URL you pass. Every redirect hop is checked before its request is sent. Once browserclaw has navigated or interacted with a tab (`goto`, `reload`, `goBack`, `goForward`, a click, a keypress), a document the page asks for on its own between your actions — a script redirect, a meta refresh, an iframe — is stopped when it points at a blocked address, leaving the current page in place. Tabs the page opens — `window.open`, `target="_blank"` links and forms, Ctrl/Cmd-, middle- and Shift-clicks — follow the same policy from their first request, redirects and iframes included: a tab that would open onto a blocked address is closed, and the action that opened it fails with `InvalidBrowserNavigationUrlError` (between actions, the tab is closed with a warning). If several pages request new tabs at the same time and Chromium omits their opener IDs, browserclaw closes tabs whose opener it cannot identify. When Chromium reports a child-frame document only through the browser session, BrowserClaw checks it against the owning tab’s policy. To catch these requests and tabs opened by modifier clicks, browserclaw briefly holds every page load in the browser while it has a tab under the policy; in a browser you also use yourself through `connect()`, page loads wait while your Node process is paused (for example at a breakpoint) and continue when browserclaw disconnects. A tab you attached to and have only read from (snapshot, screenshot, text) is not intercepted until then, and neither are the tabs it opens; tabs opened by another CDP client or by a person using a headed browser are not intercepted either, and neither is a page that reaches through `window.opener` into a tab browserclaw is not intercepting. Each read validates the tab’s current URL. Frame-scoped role snapshots also validate the selected frame and its ancestors. Whole-page AI snapshots, screenshots and PDFs check the network addresses of embedded documents. Captures support inline frames, document blobs, Chromium’s failed-load frames, and extension frames such as the built-in PDF viewer. Managed tabs also check HTTP(S) subresources, preflights and new page WebSockets against the destination policy. If you set a hostname filter, include the asset and API hosts the page needs.
 
 To reach private or loopback hosts on purpose (local development, a dev tunnel, an internal dashboard), opt out explicitly:
 
@@ -237,6 +237,8 @@ try {
 
 ## Snapshot (Core Feature)
 
+Use `page.snapshot({ limit: 50 })` to return up to 50 nodes after filtering and enrichment in either snapshot mode. Nodes without refs count toward the limit. Property lines and viewport hints do not. The default is unlimited. Positive finite limits round down to whole nodes, and values below one have no effect. Combine `limit` with `maxChars` to cap both nodes and characters. When either budget cuts off output, `truncated` is true and the returned ref map contains only refs shown in the text.
+
 `maxChars` controls how much text you receive. BrowserClaw stops a capture if an intermediate tree, text or metadata collection exceeds 200,000 entries or 8 MiB of text. All stages and navigation attempts share a budget of 500,000 entries and 24 MiB of text. BrowserClaw accepts up to 64 MiB for DOM trees, accessibility trees and evaluation replies. Other structured replies are limited to 8 MiB. BrowserClaw discards individual console, log and exception events over 8 MiB. Images, PDFs and response bodies have separate limits. An incoming browser protocol message over 128 MiB can close the connection. A navigation retry keeps the sensitive values from the first document.
 
 Here's a real snapshot of a signup page — the exact text the model reads (trimmed to the interactive rows), with the `[ref=eN]` markers it points back at:
@@ -272,14 +274,17 @@ const result = await page.snapshot({
   interactive: true, // Only interactive elements (buttons, links, inputs, and clickable elements with a pointer cursor)
   compact: true, // Remove structural containers without refs
   maxDepth: 6, // Unnamed generic wrappers do not count toward this depth
+  limit: 50, // Return up to 50 nodes after filtering
   maxChars: 80000, // Truncate if snapshot exceeds this size
   mode: 'aria', // 'aria' (default) or 'role'
   waitForHydration: 5000, // retry until refs appear (or ms budget); throws SnapshotHydrationError if empty
   minInteractiveRefs: 1, // minimum refs required when waitForHydration is set
   scope: 'viewport', // only what is on screen, plus a line saying whether more is above or below
-  root: 'e12', // one container and its descendants (a ref from an earlier snapshot)
   locators: true, // print a validated, durable loc=… locator next to each element (larger output)
 });
+
+// To inspect one subtree, pass a ref from an earlier snapshot and omit scope.
+const subtree = await page.snapshot({ root: 'e12', limit: 50 });
 
 // Raw ARIA accessibility tree (structured data, not text)
 const { nodes } = await page.ariaSnapshot({ limit: 500 });
@@ -640,7 +645,7 @@ await page.storageGet('local', undefined, { timeoutMs: 15000 }); // storage call
 
 ## Downloads
 
-Downloads and trace archives are staged privately. BrowserClaw uses one Node helper to publish files in verified destination directories. With explicit output directories the helper starts when the browser handle is created. Otherwise it starts on demand. It exits once the last handle closes and pending saves finish. A directory change during staging prevents publication.
+Downloads and trace archives are staged privately. On Windows, cleanup removes junctions and symbolic links without descending into their targets. BrowserClaw uses one Node helper to publish files in verified destination directories. With explicit output directories the helper starts when the browser handle is created. Otherwise it starts on demand. It exits once the last handle closes and pending saves finish. A directory change during staging prevents publication.
 
 BrowserClaw cancels downloads with no active waiter or navigation capture and removes their temporary files. Arm `waitForDownload()` before triggering a download, or use `download()`. This also applies to other tabs in the same observed browser context.
 

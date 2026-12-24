@@ -4,6 +4,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { clickViaPlaywright } from '../actions/interaction.js';
+import { CrawlPage } from '../browser.js';
 import type * as Connection from '../connection.js';
 import type { SnapshotResult } from '../types.js';
 
@@ -96,6 +97,34 @@ describe.skipIf(executablePath === undefined)('snapshot scope (real Chromium)', 
     await page.setContent('<button>Only</button>');
     const viewport = await snapshotAi({ cdpUrl: 'test', options: { scope: 'viewport' } });
     expect(viewport.snapshot).not.toContain('more content');
+  });
+
+  it.each([{}, { mode: 'role' }, { mode: 'role', refsMode: 'aria' }] as const)(
+    'applies the node limit after filtering and keeps stable refs in %j',
+    async (mode) => {
+      await page.setContent('<h1>Heading</h1><button>First</button><button>Second</button>');
+      const target = new CrawlPage('test', 'target');
+      const opts = { ...mode, interactive: true };
+      const full = await target.snapshot(opts);
+      const id = refOf(full, 'First');
+      const result = await target.snapshot({ ...opts, limit: 1 });
+      expect(result.snapshot).toContain('First');
+      expect(result.snapshot).not.toContain('Second');
+      expect(result.truncated).toBe(true);
+      expect(Object.keys(result.refs)).toEqual([id]);
+      expect(result.stats?.refs).toBe(1);
+      expect(refOf(await target.snapshot(opts), 'Second')).toBe(refOf(full, 'Second'));
+    },
+  );
+
+  it('preserves the viewport hint with a node limit and character budget', async () => {
+    await page.setContent(ROWS);
+    const target = new CrawlPage('test', 'target');
+    const result = await target.snapshot({ scope: 'viewport', interactive: true, limit: 1, maxChars: 240 });
+    expect(result.truncated).toBe(true);
+    expect(result.snapshot.length).toBeLessThanOrEqual(240);
+    expect(Object.keys(result.refs)).toHaveLength(1);
+    expect(lastLine(result.snapshot)).toContain('more content below');
   });
 
   it('counts the hint toward maxChars', async () => {

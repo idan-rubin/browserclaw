@@ -47,6 +47,8 @@ const { snapshot, refs } = await page.snapshot({ interactive: true, compact: tru
 
 Use `{ interactive: true, compact: true }` when choosing an action: it lists only actionable elements, including ones that only have a pointer cursor (custom dropdowns, sortable headers). For reading page content, use a fuller snapshot or `page.text()`.
 
+To cap the output, use `snapshot({ limit: 50, maxChars: 8000 })`. The node limit applies after filtering. Check `truncated` before treating the result as complete.
+
 On long pages, act from `snapshot({ scope: 'viewport', interactive: true, compact: true })`: it lists what is on screen, and its last line tells you if there is more above or below. Read or extract with the default full page. Use `snapshot({ root: 'eN' })` to look inside one container or iframe.
 
 If you will reuse a target later (a script, a saved skill, a retry after reload), add `locators: true` and keep the `loc=…` value: it survives reloads. For one-off actions, refs are shorter.

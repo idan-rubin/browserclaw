@@ -30,6 +30,7 @@ export async function snapshotAi(opts: {
   cdpUrl: string;
   targetId?: string;
   maxChars?: number;
+  limit?: number;
   timeoutMs?: number;
   options?: SnapshotOptions;
   ssrfPolicy?: SsrfPolicy;
@@ -94,6 +95,7 @@ export async function snapshotAi(opts: {
                   capture,
                   options: opts.options ?? {},
                   maxChars: opts.maxChars,
+                  limit: opts.limit,
                   deadline: createActionDeadline(Math.min(captureTimeoutMs, Math.max(1, deadline - Date.now()))),
                   signal: captureSignal,
                   sensitiveValues,

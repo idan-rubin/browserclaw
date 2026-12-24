@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type * as Fs from 'node:fs';
-import { lstat, mkdtemp, opendir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, opendir, realpath, rm, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+
+import { hasWindowsPathAlias } from './file-safety.js';
 
 interface Publication {
   parent: string;
@@ -115,6 +117,74 @@ function startPublisher() {
   };
 }
 
+function sameStagingEntry(current: Fs.BigIntStats, expected: Fs.BigIntStats): boolean {
+  return current.dev !== 0n && current.ino !== 0n && current.dev === expected.dev && current.ino === expected.ino;
+}
+
+function missing(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+// Some Windows runtimes follow junctions during recursive rm.
+async function removeWindowsStaging(
+  path: string,
+  initial: Fs.BigIntStats,
+  checkParent?: () => Promise<void>,
+): Promise<void> {
+  const check = async (): Promise<void> => {
+    await checkParent?.();
+    const current = await lstat(path, { bigint: true });
+    if (
+      !sameStagingEntry(current, initial) ||
+      !current.isDirectory() ||
+      current.isSymbolicLink() ||
+      (await realpath(path)) !== path
+    ) {
+      throw new Error('Output staging directory changed during cleanup.');
+    }
+  };
+  await check();
+  const directory = await opendir(path);
+  for await (const entry of directory) {
+    await check();
+    const child = join(path, entry.name);
+    if (hasWindowsPathAlias(child)) throw new Error('Unsafe staging entry.');
+    try {
+      const file = await lstat(child, { bigint: true });
+      if (file.isDirectory() && !file.isSymbolicLink()) await removeWindowsStaging(child, file, check);
+      else {
+        await check();
+        const current = await lstat(child, { bigint: true });
+        if (!sameStagingEntry(current, file)) throw new Error('Output staging entry changed during cleanup.');
+        await unlink(child);
+      }
+    } catch (error) {
+      if (!missing(error)) throw error;
+    }
+  }
+  await check();
+  await rmdir(path);
+}
+
+async function prepareStaging(root: string) {
+  const windows = process.platform === 'win32';
+  const dir = await mkdtemp(join(windows ? await realpath(tmpdir()) : root, 'output-'));
+  const identity = windows ? await lstat(dir, { bigint: true }) : undefined;
+  return {
+    source: join(dir, 'content.part'),
+    async cleanup() {
+      if (!identity) return rm(dir, { recursive: true, force: true });
+      try {
+        const current = await lstat(dir, { bigint: true });
+        if (!sameStagingEntry(current, identity)) return;
+        await removeWindowsStaging(dir, identity);
+      } catch (error) {
+        if (!missing(error)) throw error;
+      }
+    },
+  };
+}
+
 export async function publishOutput(
   target: string,
   root: string,
@@ -122,12 +192,12 @@ export async function publishOutput(
 ): Promise<void> {
   const parent = dirname(target);
   const handle = await opendir(parent);
-  let staging: string | undefined;
+  let staging: Awaited<ReturnType<typeof prepareStaging>> | undefined;
   try {
     const directory = await lstat(parent, { bigint: true });
     if (!directory.isDirectory() || (await realpath(parent)) !== parent) throw new Error(changed);
-    staging = await mkdtemp(join(process.platform === 'win32' ? tmpdir() : root, 'output-'));
-    const source = join(staging, 'content.part');
+    staging = await prepareStaging(root);
+    const { source } = staging;
     await write(source);
     if ((await realpath(parent)) !== parent) throw new Error(changed);
     const { send } = (publisher ??= startPublisher());
@@ -143,9 +213,6 @@ export async function publishOutput(
     if (result === 'invalid') throw new Error('Unsafe temporary output file.');
     if (result !== 'saved') throw new Error('Could not publish output.');
   } finally {
-    await Promise.all([
-      handle.close(),
-      staging === undefined ? undefined : rm(staging, { recursive: true, force: true }),
-    ]);
+    await Promise.all([handle.close(), staging?.cleanup()]);
   }
 }
