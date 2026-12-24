@@ -182,6 +182,7 @@ export const OPTION_SPECS = {
         interactive: '?',
         compact: '?',
         maxDepth: '?',
+        limit: '?',
         maxChars: '?',
         selector: '?',
         frameSelector: '?',

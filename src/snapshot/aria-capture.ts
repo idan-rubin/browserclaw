@@ -354,6 +354,7 @@ export async function captureAriaSnapshot(opts: {
   capture: RefCapture;
   options: AriaCaptureOptions;
   maxChars?: number;
+  limit?: number;
   deadline: ActionDeadline;
   signal?: AbortSignal;
   sensitiveValues?: Set<string>;
@@ -554,12 +555,12 @@ export async function captureAriaSnapshot(opts: {
     lines: enrichedItems.map((item) => item.line),
     refs: Object.fromEntries(Object.entries(enriched.refs).filter(([ref]) => keptRefs.has(ref))),
   });
-  const limit = opts.maxChars === undefined ? undefined : Math.floor(opts.maxChars);
-  if (hint === '' || (limit !== undefined && limit >= 1 && limit <= hint.length + 1)) {
-    return { result: finalizeSnapshot(merged.snapshot, merged.refs, opts.maxChars), interactive };
+  const chars = opts.maxChars === undefined ? undefined : Math.floor(opts.maxChars);
+  if (hint === '' || (chars !== undefined && chars >= 1 && chars <= hint.length + 1)) {
+    return { result: finalizeSnapshot(merged.snapshot, merged.refs, opts.maxChars, opts.limit), interactive };
   }
-  const budget = limit === undefined ? undefined : limit - hint.length - 1;
-  const finalized = finalizeSnapshot(merged.snapshot, merged.refs, budget);
+  const budget = chars === undefined ? undefined : chars - hint.length - 1;
+  const finalized = finalizeSnapshot(merged.snapshot, merged.refs, budget, opts.limit);
   const snapshot = `${finalized.snapshot}\n${hint}`;
   return {
     result: { ...finalized, snapshot, stats: getRoleSnapshotStats(snapshot, finalized.refs) },

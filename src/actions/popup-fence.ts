@@ -10,6 +10,7 @@ import {
   isRetiredFetchInterceptionError,
   popupFenceRegistries,
   type FenceSession,
+  type PausedRequest,
   type PopupFenceRegistry,
   type PopupOpener,
   type TabFence,
@@ -167,6 +168,7 @@ export function createPopupFence(link: PopupFenceLink) {
   };
 
   const registry: PopupFenceRegistry = {
+    send: (method, params) => link.send(method, params, browserSessionId),
     register: (targetId, opener) => {
       openers.set(targetId, opener);
       return syncNet();
@@ -459,6 +461,19 @@ export function createPopupFence(link: PopupFenceLink) {
         if (target?.entry) target.entry.sawDocument = true;
       }
       if (!target) {
+        if (frameId !== undefined && params.resourceType === 'Document') {
+          const event = params as unknown as PausedRequest;
+          const ownerId = frameOwners.get(frameId);
+          if (ownerId !== undefined) {
+            if (openers.get(ownerId)?.interceptChild(event) === true) return;
+          } else {
+            for (const opener of openers.values()) if (opener.interceptChild(event)) return;
+          }
+          if (event.responseStatusCode !== undefined || event.responseErrorReason !== undefined) {
+            stopNet(requestId);
+            return;
+          }
+        }
         decideUnplaced(requestId, params, frameId);
         return;
       }

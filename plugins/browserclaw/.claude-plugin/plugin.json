@@ -1,6 +1,6 @@
 {
   "name": "browserclaw",
-  "version": "0.23.4",
+  "version": "0.23.5",
   "description": "Drive a Chromium browser from Node.js with snapshot refs: the browserclaw skill for coding agents",
   "author": {
     "name": "Idan Rubin"

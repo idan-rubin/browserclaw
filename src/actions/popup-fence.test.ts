@@ -1,7 +1,8 @@
 import type { Browser } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
-import { popupFenceRegistries, type PopupOpener } from './navigation-fence.js';
+import { createTabFence, popupFenceRegistries, type PopupOpener } from './navigation-fence.js';
+import { createFakeNavigationFence, FAKE_MAIN_FRAME_ID } from './navigation-fence.test-support.js';
 import { createPopupFence, type PopupFence } from './popup-fence.js';
 
 type Message = Record<string, unknown>;
@@ -43,6 +44,7 @@ function setup(handlers: Partial<Record<string, Handler>> = {}) {
 
 function opener(): PopupOpener & { reportClosedPopup: ReturnType<typeof vi.fn<(error: unknown) => void>> } {
   return {
+    interceptChild: () => false,
     detached: () => false,
     claimers: () => [],
     standingPolicy: () => ({ standingSsrfPolicy: { allowedHostnames: ['localhost'] } }),
@@ -103,6 +105,131 @@ describe('createPopupFence', () => {
     announce(fixture.fence, 'S-OPENER', 'OPENER');
     return { ...fixture, tab };
   };
+
+  const childFixture = async () => {
+    const fixture = setup();
+    active = fixture.fence;
+    const page = createFakeNavigationFence({ url: () => 'http://localhost/' });
+    let close!: () => void;
+    const tab = createTabFence(
+      {
+        isClosed: () => false,
+        onClose: (listener) => {
+          close = listener;
+          return () => undefined;
+        },
+      },
+      page.session,
+      { targetId: 'TAB', registry: fixture.registry },
+    );
+    await tab.ready;
+    tab.standing.set({ standingSsrfPolicy: { allowedHostnames: ['localhost'] } });
+    page.emit('Page.frameAttached', { frameId: 'child', parentFrameId: FAKE_MAIN_FRAME_ID });
+    return { ...fixture, page, tab, close };
+  };
+
+  it('applies the owning tab policy to browser-only child document events until detachment', async () => {
+    const { page, fence, sent, close } = await childFixture();
+    paused(fence, 'allowed', 'child', 'http://localhost/ok');
+    paused(fence, 'blocked', 'child', SECRET);
+    page.emit('Page.frameDetached', { frameId: 'child', reason: 'swap' });
+    paused(fence, 'swap', 'child', SECRET);
+    page.emit('Page.frameDetached', { frameId: 'child', reason: 'remove' });
+    paused(fence, 'removed', 'child', SECRET);
+    paused(fence, 'main', FAKE_MAIN_FRAME_ID, SECRET);
+    await vi.waitFor(() => {
+      expect(sent('Fetch.failRequest', 'blocked')).toMatchObject([{ sessionId: 'BROWSER' }]);
+      expect(sent('Fetch.failRequest', 'swap')).toHaveLength(1);
+      for (const id of ['allowed', 'removed', 'main']) expect(sent('Fetch.continueRequest', id)).toHaveLength(1);
+    });
+    expect(sent('Fetch.continueRequest', 'blocked')).toHaveLength(0);
+    close();
+  });
+
+  it('keeps worker restrictions on child responses paused in the browser session', async () => {
+    const { fence, sent, tab, close } = await childFixture();
+    await tab.restrictWorkers();
+    tab.standing.seed({
+      frame: { id: FAKE_MAIN_FRAME_ID, url: 'http://localhost/' },
+      childFrames: [{ frame: { id: 'seeded', url: 'about:blank' } }],
+    });
+    const params = {
+      requestId: 'browser-response',
+      networkId: 'net',
+      frameId: 'seeded',
+      resourceType: 'Document',
+      request: { url: 'http://localhost/frame', headers: {} },
+    };
+    fence.receive({ sessionId: 'BROWSER', method: 'Fetch.requestPaused', params });
+    await vi.waitFor(() => {
+      expect(sent('Fetch.continueRequest', params.requestId)).toMatchObject([
+        { sessionId: 'BROWSER', params: { interceptResponse: true } },
+      ]);
+    });
+    const original = { name: 'Content-Security-Policy', value: "script-src 'self'" };
+    fence.receive({
+      sessionId: 'BROWSER',
+      method: 'Fetch.requestPaused',
+      params: { ...params, responseStatusCode: 200, responseHeaders: [original] },
+    });
+    expect(sent('Fetch.continueResponse', params.requestId)).toMatchObject([
+      {
+        sessionId: 'BROWSER',
+        params: { responseHeaders: [original, { name: 'Content-Security-Policy', value: "worker-src 'none'" }] },
+      },
+    ]);
+    close();
+    paused(fence, 'after-close', 'seeded', SECRET);
+    expect(sent('Fetch.continueRequest', 'after-close')).toHaveLength(1);
+  });
+
+  it('routes browser-only child documents through active action checks exactly once', async () => {
+    const { page, fence, sent, tab, close } = await childFixture();
+    const fail = vi.fn();
+    const check = vi.fn();
+    tab.invocations.add({
+      policy: {},
+      inFlight: new Set(),
+      admitsDocuments: () => true,
+      isOpen: () => true,
+      assertTargetCurrent: () => undefined,
+      fail,
+      handleDocument: async (controls, request) => {
+        check(request.url(), request.isTopLevel());
+        if (request.url() === SECRET) await controls.abort();
+        else await controls.continue();
+      },
+    });
+    const request = {
+      frameId: 'child',
+      resourceType: 'Document',
+      request: { url: 'http://localhost/ok', headers: {} },
+    };
+    page.emit('Fetch.requestPaused', { ...request, networkId: 'n1', requestId: 'tab' });
+    await vi.waitFor(() => {
+      expect(page.session.send).toHaveBeenCalledWith('Fetch.continueRequest', { requestId: 'tab' });
+    });
+    for (const networkId of ['n1', 'n2']) {
+      fence.receive({
+        sessionId: 'BROWSER',
+        method: 'Fetch.requestPaused',
+        params: { ...request, networkId, requestId: networkId },
+      });
+    }
+    paused(fence, 'denied', 'child', SECRET);
+    await vi.waitFor(() => {
+      expect(sent('Fetch.failRequest', 'denied')).toHaveLength(1);
+      expect(sent('Fetch.continueRequest', 'n1')).toHaveLength(1);
+      expect(sent('Fetch.continueRequest', 'n2')).toHaveLength(1);
+    });
+    expect(check.mock.calls).toEqual([
+      [request.request.url, false],
+      [request.request.url, false],
+      [SECRET, false],
+    ]);
+    expect(fail).not.toHaveBeenCalled();
+    close();
+  });
 
   it('watches document requests browser-wide while it holds a fenced tab, and continues the ones it cannot place at once', async () => {
     const { fence, registry, sent, tab } = await start();

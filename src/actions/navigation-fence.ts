@@ -14,6 +14,7 @@ import {
 
 export const NAVIGATION_AUTHORITY_TIMEOUT_MS = 20_000;
 export const MAX_CHECKED_ORIGINS = 256;
+const MAX_HANDLED_DOCUMENTS = 256;
 const RESPONSIVE_PROBE_MS = 500;
 const RECOVERY_COMMAND_MS = 1000;
 
@@ -24,7 +25,7 @@ interface FrameTree {
   childFrames?: FrameTree[];
 }
 
-interface PausedRequest {
+export interface PausedRequest {
   requestId: string;
   request: { url: string; headers: Record<string, string> };
   frameId?: string;
@@ -94,7 +95,10 @@ export interface FenceOwner {
   onClose: (listener: () => void) => () => void;
 }
 
+type Interceptor = Pick<FenceTarget, 'send'>;
+
 export interface PopupOpener {
+  interceptChild: (event: PausedRequest) => boolean;
   detached: () => boolean;
   claimers: () => FenceInvocation[];
   standingPolicy: () => BrowserNavigationPolicyOptions | undefined;
@@ -105,7 +109,7 @@ export interface PopupOpener {
   tabSettled: (tab: object) => void;
 }
 
-export interface PopupFenceRegistry {
+export interface PopupFenceRegistry extends Interceptor {
   register: (targetId: string, opener: PopupOpener) => Promise<void>;
   unregister: (targetId: string, opener: PopupOpener) => void;
   hasBirthFences: () => boolean;
@@ -180,12 +184,14 @@ function createStandingNavigationPolicy() {
   let policy: BrowserNavigationPolicyOptions | undefined;
   let policyKey: string | undefined;
   let warned = false;
+  const frames = new Set<string>();
   const committedOrigins = new Map<string, string>();
   // A frame can already sit at an origin when the tab is fenced; only a passed check makes that origin exempt.
   const checkedOrigins = new Set<string>();
   const requestedNavigations = new Map<string, string>();
   const requestedHops = new Map<string, string>();
   const frameCommitted = (frameId: string, url: string): void => {
+    frames.add(frameId);
     const origin = networkOrigin(url);
     if (origin !== undefined) committedOrigins.set(frameId, origin);
     else committedOrigins.delete(frameId);
@@ -213,7 +219,11 @@ function createStandingNavigationPolicy() {
     },
     frameCommitted,
     seed,
+    hasFrame: (frameId: string) => frames.has(frameId),
     observe(events: EventEmitter): () => void {
+      const onAttached = (event: { frameId: string }): void => {
+        frames.add(event.frameId);
+      };
       const onNavigated = (event: { frame: { id: string; url: string } }): void => {
         frameCommitted(event.frame.id, event.frame.url);
       };
@@ -222,15 +232,18 @@ function createStandingNavigationPolicy() {
       };
       const onDetached = (event: { frameId: string; reason?: string }): void => {
         if (event.reason !== 'swap') {
+          frames.delete(event.frameId);
           committedOrigins.delete(event.frameId);
           requestedNavigations.delete(event.frameId);
           requestedHops.delete(event.frameId);
         }
       };
+      events.on('Page.frameAttached', onAttached);
       events.on('Page.frameNavigated', onNavigated);
       events.on('Page.frameRequestedNavigation', onRequested);
       events.on('Page.frameDetached', onDetached);
       return () => {
+        events.off('Page.frameAttached', onAttached);
         events.off('Page.frameNavigated', onNavigated);
         events.off('Page.frameRequestedNavigation', onRequested);
         events.off('Page.frameDetached', onDetached);
@@ -299,7 +312,7 @@ function createStandingNavigationPolicy() {
   };
 }
 
-async function settleInterception(target: FenceTarget, method: string, params: Record<string, unknown>): Promise<void> {
+async function settleInterception(target: Interceptor, method: string, params: Record<string, unknown>): Promise<void> {
   try {
     await target.send(method, params);
   } catch (error) {
@@ -549,13 +562,32 @@ export function createTabFence(
     };
     await Promise.race([settled, held()]);
   };
-  const continueDocument = (target: FenceTarget, event: PausedRequest) =>
-    settleInterception(target, 'Fetch.continueRequest', {
+  const handled = new Map<string, { frameId: string; url: string }>();
+  const continueDocument = (responder: Interceptor, event: PausedRequest) => {
+    // Chromium can pause one document in both sessions. A later visit to the same URL needs a fresh check.
+    const { networkId, frameId } = event;
+    if (
+      registry &&
+      responder !== registry &&
+      networkId !== undefined &&
+      networkId !== '' &&
+      frameId !== undefined &&
+      frameId !== mainFrameId
+    ) {
+      handled.set(networkId, { frameId, url: event.request.url });
+      if (handled.size > MAX_HANDLED_DOCUMENTS) {
+        const oldest = handled.keys().next();
+        if (oldest.done !== true) handled.delete(oldest.value);
+      }
+    }
+    return settleInterception(responder, 'Fetch.continueRequest', {
       requestId: event.requestId,
       ...(guardWorkers ? { interceptResponse: true } : {}),
     });
+  };
   const decideStanding = async (
     target: FenceTarget,
+    responder: Interceptor,
     event: PausedRequest,
     frameId: string | undefined,
     pageRequested: boolean,
@@ -569,8 +601,8 @@ export function createTabFence(
     });
     await (
       errorReason === undefined
-        ? continueDocument(target, event)
-        : settleInterception(target, 'Fetch.failRequest', { requestId: event.requestId, errorReason })
+        ? continueDocument(responder, event)
+        : settleInterception(responder, 'Fetch.failRequest', { requestId: event.requestId, errorReason })
     ).catch((error: unknown) => {
       if (states.has(target))
         console.warn(
@@ -633,9 +665,13 @@ export function createTabFence(
     const onFrameStoppedLoading = (event: { frameId: string }): void => {
       if (hostsFrame(event.frameId)) setDocumentPending(false);
     };
-    const decide = async (event: PausedRequest, remaining: FenceInvocation[]): Promise<void> => {
+    const decide = async (
+      event: PausedRequest,
+      remaining: FenceInvocation[],
+      responder: Interceptor,
+    ): Promise<void> => {
       if (remaining.length === 0) {
-        await continueDocument(target, event);
+        await continueDocument(responder, event);
         return;
       }
       const [invocation, ...rest] = remaining;
@@ -659,21 +695,21 @@ export function createTabFence(
             };
             const next = async (): Promise<void> => {
               invocation.assertTargetCurrent();
-              await decide(event, rest);
+              await decide(event, rest, responder);
             };
             await handleDocument(
               {
                 continue: next,
                 fallback: next,
                 abort: async () => {
-                  await settleInterception(target, 'Fetch.failRequest', {
+                  await settleInterception(responder, 'Fetch.failRequest', {
                     requestId: event.requestId,
                     errorReason: 'Failed',
                   });
                   retireDocument();
                 },
                 preserve: async () => {
-                  await settleInterception(target, 'Fetch.failRequest', {
+                  await settleInterception(responder, 'Fetch.failRequest', {
                     requestId: event.requestId,
                     errorReason: 'Aborted',
                   });
@@ -688,7 +724,7 @@ export function createTabFence(
             await assertBrowserNavigationAllowed({ url: event.request.url, ...policy });
           if (!states.has(target)) return;
           if (invocation.isOpen()) {
-            await decide(event, rest);
+            await decide(event, rest, responder);
             return;
           }
         }
@@ -697,20 +733,20 @@ export function createTabFence(
         invocation.fail(error);
       }
       if (!states.has(target)) return;
-      await settleInterception(target, 'Fetch.failRequest', {
+      await settleInterception(responder, 'Fetch.failRequest', {
         requestId: event.requestId,
         errorReason: 'Aborted',
       }).catch((error: unknown) => {
         if (states.has(target)) invocation.fail(error);
       });
     };
-    const onRequestPaused = (event: PausedRequest): void => {
+    const onRequestPaused = (event: PausedRequest, responder: Interceptor = target): void => {
       if (event.responseStatusCode !== undefined || event.responseErrorReason !== undefined) {
         const { requestId, responseStatusCode, responseStatusText, responseHeaders } = event;
         const response =
           responseStatusCode === undefined
-            ? settleInterception(target, 'Fetch.continueRequest', { requestId })
-            : settleInterception(target, 'Fetch.continueResponse', {
+            ? settleInterception(responder, 'Fetch.continueRequest', { requestId })
+            : settleInterception(responder, 'Fetch.continueResponse', {
                 requestId,
                 responseCode: responseStatusCode,
                 ...(responseStatusText !== undefined && responseStatusText !== ''
@@ -723,7 +759,7 @@ export function createTabFence(
               });
         void response.catch(async (error: unknown) => {
           failInvocations(error);
-          await settleInterception(target, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(
+          await settleInterception(responder, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(
             failInvocations,
           );
         });
@@ -733,8 +769,8 @@ export function createTabFence(
         const { requestId } = event;
         void admitResource(event.request.url)
           .then(
-            () => settleInterception(target, 'Fetch.continueRequest', { requestId }),
-            () => settleInterception(target, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }),
+            () => settleInterception(responder, 'Fetch.continueRequest', { requestId }),
+            () => settleInterception(responder, 'Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }),
           )
           .catch((error: unknown) => {
             if (
@@ -749,7 +785,7 @@ export function createTabFence(
         return;
       }
       if (hostsFrame(event.frameId)) setDocumentPending(true);
-      if (event.networkId !== undefined && event.networkId !== '')
+      if (responder === target && event.networkId !== undefined && event.networkId !== '')
         onRequestWillBeSent({ requestId: event.networkId, type: event.resourceType, frameId: event.frameId });
       const frameId = event.frameId ?? (target.parent ? target.frameId : mainFrameId);
       const pageRequested = standing.pageRequested(frameId, event);
@@ -768,9 +804,9 @@ export function createTabFence(
           },
           standing,
           {
-            continue: () => continueDocument(target, event),
+            continue: () => continueDocument(responder, event),
             stop: async () => {
-              await settleInterception(target, 'Fetch.failRequest', {
+              await settleInterception(responder, 'Fetch.failRequest', {
                 requestId: event.requestId,
                 errorReason: 'Aborted',
               });
@@ -781,7 +817,9 @@ export function createTabFence(
         return;
       }
       const operation = (
-        claiming.length > 0 ? decide(event, claiming) : decideStanding(target, event, frameId, pageRequested)
+        claiming.length > 0
+          ? decide(event, claiming, responder)
+          : decideStanding(target, responder, event, frameId, pageRequested)
       ).catch((error: unknown) => {
         console.warn(
           `[browserclaw] navigation fence decision failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -876,6 +914,7 @@ export function createTabFence(
     'Network.loadingFinished',
     'Network.loadingFailed',
     'Fetch.requestPaused',
+    'Page.frameAttached',
     'Page.frameNavigated',
     'Page.frameStoppedLoading',
     'Page.frameRequestedNavigation',
@@ -1163,6 +1202,22 @@ export function createTabFence(
   };
   let stopOwning = owner.onClose(onPageClose);
   const opener: PopupOpener = {
+    interceptChild: (event) => {
+      const { frameId, networkId } = event;
+      if (!registry || frameId === undefined || frameId === mainFrameId || !standing.hasFrame(frameId)) return false;
+      if (
+        networkId !== undefined &&
+        event.responseStatusCode === undefined &&
+        event.responseErrorReason === undefined
+      ) {
+        const prior = handled.get(networkId);
+        if (prior?.frameId === frameId && prior.url === event.request.url) {
+          handled.delete(networkId);
+          return false;
+        }
+      }
+      return rootEvents.emit('Fetch.requestPaused', event, registry);
+    },
     detached: () => !states.has(rootTarget),
     claimers: () => {
       const own = [...invocations].filter((invocation) => invocation.admitsDocuments());

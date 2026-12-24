@@ -281,7 +281,7 @@ export class CrawlPage {
    * Returns a text tree with numbered refs (`e1`, `e2`, ...) that map to
    * interactive elements. Use these refs with actions like `click()` and `type()`.
    *
-   * @param opts - Snapshot options (mode, filtering, depth limits)
+   * @param opts - Snapshot options (mode, filtering, node, depth and character limits)
    * @returns Snapshot text, ref map, and statistics
    *
    * @example
@@ -318,6 +318,7 @@ export class CrawlPage {
         signal: opts.signal,
         timeoutMs: opts.timeoutMs,
         maxChars: opts.maxChars,
+        limit: opts.limit,
         options: {
           interactive: opts.interactive,
           compact: opts.compact,
@@ -339,6 +340,7 @@ export class CrawlPage {
       targetId: this._targetId,
       signal: opts?.signal,
       maxChars: opts?.maxChars,
+      limit: opts?.limit,
       timeoutMs: opts?.timeoutMs,
       options: {
         interactive: opts?.interactive,
