@@ -1001,10 +1001,11 @@ export class CrawlPage {
 
   /**
    * Execute multiple browser actions in sequence.
+   * If a target navigates or closes, the first action skipped as a result receives an error.
    *
    * @param actions - Array of actions to execute
    * @param opts - Options (stopOnError: stop on first failure, default true)
-   * @returns Array of per-action results
+   * @returns An object with a `results` array of per-action outcomes
    */
   async batch(
     actions: BatchAction[],

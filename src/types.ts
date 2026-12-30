@@ -167,7 +167,7 @@ export interface LaunchOptions {
    */
   allowInternal?: boolean;
   /**
-   * Record video for all pages. Requires a directory to save video files.
+   * Record the launch URL and tabs created with `browser.open()` in a separate browser context.
    * Videos are saved when the page or context is closed.
    */
   recordVideo?: { dir: string; size?: { width: number; height: number } };
@@ -211,7 +211,7 @@ export interface ConnectOptions {
    */
   authToken?: string;
   /**
-   * Record video for all pages. Requires a directory to save video files.
+   * Record tabs created with `browser.open()` in a separate browser context. Existing tabs stay outside it.
    * Videos are saved when the page or context is closed.
    */
   recordVideo?: { dir: string; size?: { width: number; height: number } };

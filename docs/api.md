@@ -23,7 +23,7 @@ Everything `BrowserClaw` and its pages can do, with defaults and edge cases. New
 ```typescript
 // Launch a new Chrome instance (auto-detects Chrome/Brave/Edge/Chromium)
 const browser = await BrowserClaw.launch({
-  url: 'https://demo.playwright.dev/todomvc', // navigate initial tab (no extra tabs)
+  url: 'https://demo.playwright.dev/todomvc', // load this page on launch
   headless: false, // default: false (visible window)
   executablePath: '...', // optional: specific browser path
   cdpPort: 9222, // authenticated CDP gateway; a busy explicit port throws
@@ -37,7 +37,7 @@ const browser = await BrowserClaw.launch({
   stealth: false, // default: false — inject JS patches (navigator.webdriver, plugins, WebGL vendor, …)
   ciDefaults: false, // default: false — adds CI-deterministic Chrome flags (may fingerprint as automation)
   allowedOutputRoots: ['./out'], // optional: directories download/waitForDownload/traceStop may write to
-  recordVideo: { dir: './videos' }, // optional: record every page; videos flushed on page/context close
+  recordVideo: { dir: './videos' }, // optional: record the launch URL and tabs created by browser.open()
 });
 
 // Connect to an already-running Chrome instance and work in the tab that is in front
@@ -54,7 +54,9 @@ const browser = await BrowserClaw.connect('https://chrome.example.com', { authTo
 const browser = await BrowserClaw.connect();
 ```
 
-`connect()` checks that Chrome is reachable, then the internal CDP connection retries 3 times with increasing timeouts (5 s, 7 s, 9 s) — safe for Docker/CI where Chrome starts slowly. If an attempt times out because a tab never answered during initialization, the retries stop and `connect()` throws `UnresponsiveCdpTargetError` naming that tab (`err.targetIds`): close the tab or restart the browser.
+`connect()` checks that Chrome is reachable, then uses up to three rounds of CDP connection attempts with timeouts of 5, 7 and 9 seconds. If BrowserClaw identifies an unresponsive tab during initialization, it stops retrying and throws `UnresponsiveCdpTargetError`. Close the tabs listed in `err.targetIds` or restart the browser.
+
+With `recordVideo` on `launch()` or `connect()`, `browser.open()` creates tabs in a separate recording context. Passing a launch URL also opens it in that context. Existing tabs, including the initial blank tab, stay outside it. Close the recorded page or its context to finish writing the video.
 
 An authenticated connection can only reuse its bearer through the owning handle. URL-only helpers cannot borrow it. Loopback CDP endpoints work by default. For a Chrome endpoint on a private network, pass its exact hostname in `ssrfPolicy.allowedHostnames`. After BrowserClaw normalizes Chrome’s advertised WebSocket URL for the gateway, the resolved endpoint must match the configured host, port and TLS setting by default.
 
@@ -319,7 +321,7 @@ Options are checked: an unknown key throws `UnknownOptionError` with the expecte
 
 Actions that accept an abort `signal` stop waiting during page selection and before input dispatch. Policy checks already in progress continue in the background so a late denial still quarantines an unsafe document. Once input starts, navigation guards retain ownership until browser work and its policy checks settle.
 
-> **Default timeouts:** 8000 ms for actions (click, type, fill, select, drag), 20000 ms for waits and navigation.
+> **Default timeouts** are 8 seconds for `click()`, `type()`, `select()`, `drag()` and each field in `fill()`. `waitFor()`, `goto()`, `reload()`, `goBack()` and `goForward()` default to 20 seconds. `browser.open()` allows 30 seconds for navigation and `browser.waitForTab()` waits up to 30 seconds by default.
 
 After a click, BrowserClaw checks whether the input requested navigation. If it did, BrowserClaw waits up to 250 ms for that navigation to settle. When your next action needs the destination, use `await page.waitFor({ url: '**/dashboard' })` with the expected URL. A selector, text or role that matches nothing fails in about a second with `TargetNotFoundError` once the page is idle (no DOM changes, no requests in flight) instead of waiting out the timeout; `waitFor` an element a timer or a slow response adds later. When a click is covered, the error names the covering element by tag, `id`, `role`, `aria-label`, `aria-modal` and `title`, never its text or other attributes.
 
@@ -383,7 +385,7 @@ const { results } = await page.batch([
 
 A step carries `receipt` only when it is non-empty; an `evaluate` step carries its `result`, and a nested `batch` carries `result: { results }`.
 
-Batches always stop when an action navigates or closes its page, even with `stopOnError: false`. Only dispatched actions appear in `results`; take a fresh snapshot before acting on the new document. Navigation-policy denials are thrown rather than returned as ordinary action failures.
+Batches stop when a target navigates or closes, even with `stopOnError: false`. If that stops the next action from running, `results` includes an error for that first skipped action. Take a fresh snapshot before acting on the new document. Navigation-policy denials throw an exception.
 
 ### No-snapshot actions
 

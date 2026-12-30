@@ -174,7 +174,7 @@ if (popups?.[0]) {
 // fileChoosers: [{ multiple: false }] — nothing was uploaded; use page.upload(ref, paths) instead
 ```
 
-A receipt reports what the browser did, not whether the site accepted it: re-snapshot to confirm. In `batch`, each step's result carries `receipt` only when it is non-empty, and `evaluate` steps carry `result`.
+Take a fresh snapshot to confirm the site accepted the action. In `batch`, steps include nonempty receipts and `evaluate` steps include `result`.
 
 ### `evaluate` — use it for _reading_, not _acting_
 
@@ -290,9 +290,9 @@ Stage local files in the directory that `ensureUploadStagingDirectory()` from `b
 
 ## Launch options
 
-`npx browserclaw help BrowserClaw.launch` lists every option. The window is visible by default; pass `headless: true` to hide it. Without `isolated: true` or `userDataDir`, every launch reuses one persistent `browserclaw` profile.
+`npx browserclaw help BrowserClaw.launch` lists all options. Chrome opens visibly with the persistent `browserclaw` profile by default. Use `headless: true` to hide it, `profileName` or `userDataDir` to choose a profile, or `isolated: true` for a fresh one.
 
-To attach to an already-running Chrome and work in the tab that is in front:
+To use the focused tab in a running Chrome window, connect first.
 
 ```typescript
 const browser = await BrowserClaw.connect('https://chrome.example.com', {
@@ -311,7 +311,9 @@ Navigation to private and loopback addresses is blocked by default. When the use
 
 **`StaleRefError`** — the element is gone or the page navigated (`err.reason` says which: `removed`, `document-replaced`, `frame-detached`, `expired`). Re-snapshot and use a new ref. A ref for a zero-size or `pointer-events: none` control lasts only until the next snapshot.
 
-**Click didn't work** — try a different ref, `scrollIntoView(ref)` then click, or fall back to `clickByText(...)` / `clickByRole(...)`.
+**Action timed out** — check a fresh snapshot before retrying. A form may already have been submitted.
+
+**Click missed the target** — try `scrollIntoView(ref)` first, or use `clickByText(...)` or `clickByRole(...)`.
 
 **Snapshot threw `NavigationRaceError`** — the page kept navigating after one automatic retry. `waitFor({ loadState: 'domcontentloaded' })`, then snapshot again.
 
@@ -319,7 +321,7 @@ Navigation to private and loopback addresses is blocked by default. When the use
 
 **`FieldValueRejectedError`** — the field did not keep the text (it stayed empty, kept its old value, appended, or hit `maxlength`). Try `type(ref, text, { slowly: true })`, click the field first, or shorten the text.
 
-**Repeated action isn't making progress** — you may be stuck in a loop. Check `page.url()` / `page.title()`, try a different element or navigate away and back.
+**Stuck in a loop** — check `page.url()` and `page.title()`, try another element or navigate away and back.
 
 **Form submitted but nothing happened** — check the next snapshot for errors, check `page.consoleLogs()` / `page.pageErrors()`, then `waitFor({ loadState: 'networkidle' })` and re-snapshot.
 
