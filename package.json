@@ -1,6 +1,6 @@
 {
   "name": "browserclaw",
-  "version": "0.23.5",
+  "version": "0.23.6",
   "description": "Efficient browsing for AI agents. Snapshot in, ref out: no selectors, no vision model.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -75,7 +75,7 @@
     "file-type": "^22.3.0",
     "ipaddr.js": "^2.5.0",
     "playwright-core": "^1.63.0",
-    "ws": "^8.23.1"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^25.2.1",
